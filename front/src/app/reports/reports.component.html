@@ -82,6 +82,13 @@
         <strong>{{ formatCurrency(r.summary.average_revenue_per_order_cents) }}</strong>
         <small>{{ r.summary.total_orders }} order{{ r.summary.total_orders === 1 ? '' : 's' }} in this range</small>
       </article>
+      @if ((r.summary.verified_refunds_by_date_cents || 0) > 0) {
+        <article class="handover-card">
+          <span>{{ 'VERIFIED_REFUNDS.REPORT_DATE' | translate }}</span>
+          <strong>{{ formatCurrency(r.summary.verified_refunds_by_date_cents || 0) }}</strong>
+          <small>{{ 'VERIFIED_REFUNDS.REPORT_NOTE' | translate }}</small>
+        </article>
+      }
       @if (canViewAttendance()) {
         <article class="handover-card" [class.handover-card--attention]="attendancePayrollTotals().openSessions || attendancePayrollTotals().missingPhotos">
           <span>Attendance audit</span>

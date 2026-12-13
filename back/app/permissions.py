@@ -55,6 +55,7 @@ class Permission(str, Enum):
     ORDER_REMOVE_ITEM = "order:remove_item"
     ORDER_DELETE = "order:delete"  # Soft-delete: remove from list and book-keeping
     RECEIPT_ADJUST = "receipt:adjust"  # Manager-only paid receipt voids/refunds
+    RECEIPT_REFUND = "receipt:refund"  # Money movement; separate from void rights
     
     # Inventory
     INVENTORY_READ = "inventory:read"
@@ -145,6 +146,7 @@ ROLE_PERMISSIONS: dict[UserRole, set[Permission]] = {
         Permission.ORDER_REMOVE_ITEM,
         Permission.ORDER_DELETE,
         Permission.RECEIPT_ADJUST,
+        Permission.RECEIPT_REFUND,
         Permission.BILLING_CUSTOMER_READ,
         Permission.BILLING_CUSTOMER_WRITE,
         # Inventory

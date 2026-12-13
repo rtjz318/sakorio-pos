@@ -1460,6 +1460,8 @@ export interface Order {
   refunded_cents?: number;
   net_total_cents?: number;
   receipt_adjustments?: ReceiptAdjustment[];
+  verified_refunds_enabled?: boolean;
+  refund_attempts?: ReceiptRefund[];
   /** Waiter marked urgent â€” guest waiting (kitchen/bar). */
   staff_urgent?: boolean;
   /** When set, joined tables label e.g. "T1 + T2" for staff context */
@@ -1476,6 +1478,36 @@ export interface ReceiptAdjustment {
   created_at: string;
   created_by_user_id?: number | null;
   created_by_name?: string | null;
+}
+
+export interface ReceiptRefundSelection {
+  item_id?: number;
+  quantity?: number;
+}
+
+export interface ReceiptRefundBreakdown {
+  amount_cents: number;
+  subtotal_cents: number;
+  service_charge_cents: number;
+  tax_cents: number;
+  tip_cents: number;
+  tax_inclusive: boolean;
+  tender: 'hitpay' | 'cash' | 'terminal';
+  currency: string;
+}
+
+export interface ReceiptRefundPreview extends ReceiptRefundBreakdown {
+  paid_cents: number;
+  refunded_cents: number;
+}
+
+export interface ReceiptRefund extends ReceiptRefundBreakdown {
+  id: number;
+  state: 'pending' | 'manual_required' | 'succeeded' | 'failed';
+  reason: string;
+  reference?: string | null;
+  note?: string | null;
+  created_at: string;
 }
 
 export interface MenuResponse {
@@ -1662,6 +1694,7 @@ export interface SalesReport {
     total_profit_cents?: number;
     total_tips_cents?: number;
     total_collected_cents?: number;
+    verified_refunds_by_date_cents?: number;
     total_orders: number;
     average_revenue_per_order_cents: number;
     daily: {
@@ -2541,10 +2574,11 @@ export class ApiService {
   }
 
   // Orders
-  getOrders(includeRemoved = false, forKitchen = false): Observable<Order[]> {
+  getOrders(includeRemoved = false, forKitchen = false, includeRefunds = false): Observable<Order[]> {
     const params: Record<string, string> = {};
     if (includeRemoved) params['include_removed'] = 'true';
     if (forKitchen) params['for_kitchen'] = 'true';
+    if (includeRefunds) params['include_refunds'] = 'true';
     return this.http.get<Order[]>(`${this.apiUrl}/orders`, { params });
   }
 
@@ -2666,6 +2700,20 @@ export class ApiService {
 
   deleteOrder(orderId: number): Observable<{ status: string; order_id: number }> {
     return this.http.delete<{ status: string; order_id: number }>(`${this.apiUrl}/orders/${orderId}`);
+  }
+
+  previewReceiptRefund(orderId: number, selection: ReceiptRefundSelection) {
+    return this.http.post<ReceiptRefundPreview>(`${this.apiUrl}/receipts/${orderId}/refund-preview`, selection);
+  }
+
+  startReceiptRefund(orderId: number, body: ReceiptRefundSelection & { reason: string; request_key: string; expected_cents: number }) {
+    return this.http.post<ReceiptRefund>(`${this.apiUrl}/receipts/${orderId}/refunds`, body);
+  }
+
+  resolveReceiptRefund(orderId: number, refundId: number, reference: string, abandonManual = false) {
+    return this.http.post<ReceiptRefund>(`${this.apiUrl}/receipts/${orderId}/refunds/${refundId}/resolve`, {
+      reference, abandon_manual: abandonManual,
+    });
   }
 
   refundReceiptItem(

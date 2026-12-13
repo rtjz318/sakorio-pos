@@ -239,6 +239,16 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
     total_tips_cents = 0
     paid_orders_summary: list[dict] = []
     tenant = session.get(models.Tenant, tenant_id)
+    confirmed_refunds = session.exec(select(models.ReceiptRefund).where(
+        models.ReceiptRefund.tenant_id == tenant_id, models.ReceiptRefund.state == "succeeded",
+    )).all()
+    refunds_by_order = defaultdict(list)
+    refunds_by_date = defaultdict(int)
+    for refund in confirmed_refunds:
+        refunds_by_order[refund.order_id].append(refund)
+        if _in_range(refund.resolved_at, from_date, to_date, report_timezone):
+            refund_day = _local_report_date(refund.resolved_at, report_timezone).isoformat()
+            refunds_by_date[refund_day] += refund.amount_cents
     orders_for_tips = session.exec(
         select(models.Order)
         .where(models.Order.tenant_id == tenant_id)
@@ -256,6 +266,7 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
             select(models.OrderItem)
             .where(models.OrderItem.order_id == order.id)
             .where(models.OrderItem.removed_by_customer == False)
+            .where(models.OrderItem.removed_by_user_id.is_(None))
             .where(models.OrderItem.status != models.OrderItemStatus.cancelled)
         ).all()
         original_order_items = list(order_items)
@@ -287,14 +298,26 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
         gross_collected_cents = totals.total_cents if totals else order_revenue_cents + tip
         net_collected_cents = max(0, gross_collected_cents)
         effective_tip = min(tip, net_collected_cents)
+        service_cents = totals.service_charge_cents if totals else 0
+        tax_cents = totals.tax_cents if totals else 0
+        verified = refunds_by_order.get(order.id)
+        if order.refund_basis and (verified or not any(i.refunded_quantity for i in original_order_items)):
+            basis = order.refund_basis
+            verified = verified or []
+            net_collected_cents = max(0, basis["paid_cents"] - sum(r.amount_cents for r in verified))
+            effective_tip = max(0, basis["tip_cents"] - sum(r.allocation["tip_cents"] for r in verified))
+            service_cents, tax_cents = (
+                sum(line[key] for line in basis["lines"].values()) - sum(r.allocation[key] for r in verified)
+                for key in ("service_charge_cents", "tax_cents")
+            )
         payment_method = _normalize_payment_method(getattr(order, "payment_method", None))
         paid_orders_summary.append(
             {
                 "payment_method": payment_method,
                 "revenue_cents": order_revenue_cents,
                 "tips_cents": effective_tip,
-                "service_charge_cents": totals.service_charge_cents if totals else 0,
-                "tax_cents": totals.tax_cents if totals else 0,
+                "service_charge_cents": service_cents,
+                "tax_cents": tax_cents,
                 "collected_cents": net_collected_cents,
             }
         )
@@ -609,6 +632,7 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
             "total_profit_cents": total_profit_cents,
             "total_tips_cents": total_tips_cents,
             "total_collected_cents": total_collected_cents,
+            "verified_refunds_by_date_cents": sum(refunds_by_date.values()),
             "total_orders": total_orders,
             "average_revenue_per_order_cents": average_revenue_per_order_cents,
             "daily": summary_daily,
@@ -616,6 +640,9 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
         "reservations": reservations_summary,
         "queue": queue_summary,
         "by_payment_method": by_payment_method_list,
+        "verified_refunds_by_date": [
+            {"date": day, "amount_cents": cents} for day, cents in sorted(refunds_by_date.items())
+        ],
         "by_product": by_product_list,
         "by_category": by_category_list,
         "by_table": by_table_list,

@@ -24,6 +24,7 @@ services:
       - ROOT_PATH=/api
       - MORINAGA_LUNCH_PRICING_TENANT_ID
       - PAID_FIRST_TENANT_ID
+      - VERIFIED_REFUNDS_TENANT_ID
       - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
       - SMTP_PORT=${SMTP_PORT:-587}
       - SMTP_USER=${SMTP_USER:-}

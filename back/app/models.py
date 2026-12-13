@@ -980,6 +980,7 @@ class Order(TenantMixin, table=True):
     hitpay_expected_cents: int | None = None
     hitpay_expected_currency: str | None = None
     hitpay_charge_id: str | None = None
+    refund_basis: dict | None = Field(default=None, sa_column=_json_column())
     tip_percent_applied: int | None = None  # Preset % charged as tip when staff marked paid (null = no tip)
     tip_amount_cents: int | None = None  # Tip amount in cents (gross; VAT split uses tenant tip_tax_rate_percent)
     tip_attributed_user_id: int | None = Field(default=None, foreign_key="user.id")
@@ -1027,6 +1028,32 @@ class ReceiptAdjustment(TenantMixin, table=True):
     reason: str = Field(max_length=500)
     created_by_user_id: int | None = Field(default=None, foreign_key="user.id")
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc), index=True)
+
+
+class ReceiptRefund(TenantMixin, table=True):
+    """Durable money-movement intent. Only success creates accounting adjustments."""
+
+    __tablename__ = "receiptrefund"
+    id: int | None = Field(default=None, primary_key=True)
+    order_id: int = Field(foreign_key="order.id", index=True)
+    request_key: str = Field(max_length=36)
+    state: str = Field(max_length=32)
+    tender: str = Field(max_length=16)
+    currency: str = Field(max_length=3)
+    payment_id: str | None = Field(default=None, max_length=64)
+    provider_mode: str | None = Field(default=None, max_length=16)
+    provider_refund_id: str | None = Field(default=None, max_length=64)
+    manual_reference: str | None = Field(default=None, max_length=120)
+    order_item_id: int | None = Field(default=None, foreign_key="orderitem.id")
+    quantity: int | None = Field(default=None)
+    allocation: dict = Field(sa_column=_json_column(nullable=False))
+    amount_cents: int
+    reason: str = Field(max_length=500)
+    note: str | None = Field(default=None, max_length=500)
+    created_by_user_id: int = Field(foreign_key="user.id")
+    resolved_by_user_id: int | None = Field(default=None, foreign_key="user.id")
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc), sa_column=Column(DateTime(timezone=True), nullable=False))
+    resolved_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
 
 
 class OrderItemStatus(str, Enum):

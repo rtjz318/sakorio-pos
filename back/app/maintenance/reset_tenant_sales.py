@@ -54,6 +54,7 @@ TRANSACTION_COUNT_QUERIES = {
         '(SELECT id FROM "order" WHERE tenant_id = :tenant_id)'
     ),
     "receipt_adjustments": "SELECT COUNT(*) FROM receiptadjustment WHERE tenant_id = :tenant_id",
+    "verified_refund_attempts": "SELECT COUNT(*) FROM receiptrefund WHERE tenant_id = :tenant_id",
     "fiscal_invoices": "SELECT COUNT(*) FROM fiscal_invoice WHERE tenant_id = :tenant_id",
     "print_jobs": "SELECT COUNT(*) FROM print_job WHERE tenant_id = :tenant_id",
     "inventory_links": (
@@ -243,6 +244,9 @@ def reset_tenant_sales(
         text('SELECT id FROM "order" WHERE tenant_id = :tenant_id FOR UPDATE'),
         {"tenant_id": tenant_id},
     ).all()
+    if _counts(session, TRANSACTION_COUNT_QUERIES, tenant_id)["verified_refund_attempts"]:
+        session.rollback()
+        raise ValueError("Sales reset refused: this tenant has verified refund audit records.")
     backup = _build_backup(session, tenant_id, tenant_name)
     _write_backup(backup_file, backup)
 

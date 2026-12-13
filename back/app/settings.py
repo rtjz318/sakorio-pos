@@ -60,6 +60,7 @@ class Settings(BaseSettings):
         default=None, gt=0, validation_alias="MORINAGA_LUNCH_PRICING_TENANT_ID"
     )
     paid_first_tenant_id: int | None = Field(default=None, gt=0, validation_alias="PAID_FIRST_TENANT_ID")
+    verified_refunds_tenant_id: int | None = Field(default=None, gt=0, validation_alias="VERIFIED_REFUNDS_TENANT_ID")
 
     # CORS configuration
     cors_origins: str = Field(

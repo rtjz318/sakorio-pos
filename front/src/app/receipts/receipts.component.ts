@@ -2,12 +2,15 @@ import { CommonModule } from '@angular/common';
 import { Component, OnInit, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
+import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import { finalize, forkJoin } from 'rxjs';
 
 import {
   ApiService,
   Order,
   OrderItem,
+  ReceiptRefund,
+  ReceiptRefundPreview,
   TenantSettings,
 } from '../services/api.service';
 import { PermissionService } from '../services/permission.service';
@@ -15,12 +18,12 @@ import { SidebarComponent } from '../shared/sidebar.component';
 import { StaffPosToolbarComponent } from '../shared/staff-pos-toolbar.component';
 
 type ReceiptFilter = 'all' | 'open' | 'paid' | 'adjusted' | 'voided';
-type AdjustmentMode = 'refund' | 'void' | 'remove' | null;
+type AdjustmentMode = 'refund' | 'refund_all' | 'resolve_refund' | 'void' | 'remove' | null;
 
 @Component({
   selector: 'app-receipts',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, StaffPosToolbarComponent],
+  imports: [CommonModule, FormsModule, RouterLink, TranslatePipe, SidebarComponent, StaffPosToolbarComponent],
   template: `
     <app-sidebar>
       <div class="page-shell">
@@ -173,9 +176,9 @@ type AdjustmentMode = 'refund' | 'void' | 'remove' | null;
                             }
                             <button type="button" class="danger-link" (click)="openRemove(receipt, item)" [disabled]="busy()">Remove</button>
                           </div>
-                        } @else if (canAdjust() && isPaid(receipt) && (item.refundable_quantity || 0) > 0) {
+                        } @else if (canRefund(receipt) && isPaid(receipt) && (item.refundable_quantity || 0) > 0) {
                           <div class="line-actions">
-                            <button type="button" class="refund-button" (click)="openRefund(receipt, item)" [disabled]="busy()">
+                            <button type="button" class="refund-button" (click)="openRefund(receipt, item)" [disabled]="busy() || hasOpenRefund(receipt)">
                               Refund item
                             </button>
                           </div>
@@ -210,7 +213,7 @@ type AdjustmentMode = 'refund' | 'void' | 'remove' | null;
                       <div class="audit-row">
                         <span class="audit-icon">{{ adjustment.type === 'receipt_void' ? 'V' : 'R' }}</span>
                         <div>
-                          <strong>{{ adjustment.type === 'receipt_void' ? 'Receipt voided' : 'Item refunded' }}</strong>
+                          <strong>{{ adjustment.type === 'receipt_void' ? 'Receipt voided' : ('VERIFIED_REFUNDS.ADJUSTMENT' | translate) }}</strong>
                           <p>{{ adjustment.reason }}</p>
                           <small>{{ adjustment.created_at | date: 'medium' }} · {{ adjustment.created_by_name || 'Manager' }}</small>
                         </div>
@@ -220,14 +223,37 @@ type AdjustmentMode = 'refund' | 'void' | 'remove' | null;
                   </section>
                 }
 
+                @for (attempt of receipt.refund_attempts || []; track attempt.id) {
+                  <div class="audit-row">
+                    <span class="audit-icon">R</span>
+                    <div>
+                      <strong>{{ ('VERIFIED_REFUNDS.STATE_' + attempt.state.toUpperCase()) | translate }} · {{ money(attempt.amount_cents) }}</strong>
+                      <p>#{{ attempt.id }} · {{ tenderLabel(attempt.tender) }} · {{ attempt.reason }}</p>
+                      <small>{{ attempt.created_at | date: 'medium' }} @if (attempt.reference) { · {{ attempt.reference }} }</small>
+                      @if (attempt.note) { <p>{{ attempt.note }}</p> }
+                    </div>
+                    @if (attempt.state === 'pending' || attempt.state === 'manual_required') {
+                      <button type="button" class="button secondary" [disabled]="busy()" (click)="openResolution(receipt, attempt)">
+                        {{ (attempt.state === 'pending' ? 'VERIFIED_REFUNDS.CHECK_STATUS' : 'VERIFIED_REFUNDS.RECORD_RETURN') | translate }}
+                      </button>
+                    }
+                  </div>
+                }
                 <footer class="receipt-actions">
-                  @if (canAdjust() && !isVoided(receipt)) {
+                  @if (receipt.verified_refunds_enabled && canRefund(receipt) && isPaid(receipt)) {
+                    <button type="button" class="button danger" [disabled]="busy() || hasOpenRefund(receipt)" (click)="openRemainingRefund(receipt)">
+                      {{ 'VERIFIED_REFUNDS.REMAINING' | translate }}
+                    </button>
+                  }
+                  @if (canAdjust() && !isVoided(receipt) && (!receipt.verified_refunds_enabled || isOpen(receipt)) && !receipt.refund_attempts?.length) {
                     <button type="button" class="button danger" (click)="openVoid(receipt)" [disabled]="busy()">
                       Void receipt
                     </button>
                   }
                   @if (!canAdjust()) {
                     <p>Only an owner or administrator can refund or void paid receipts.</p>
+                  } @else if (receipt.verified_refunds_enabled || receipt.refund_attempts?.length) {
+                    <p>{{ 'VERIFIED_REFUNDS.KITCHEN_NOTICE' | translate }}</p>
                   } @else {
                     <p>Refunds are recorded in Sakorio. Reverse the payment in HitPay or the terminal when required.</p>
                   }
@@ -251,24 +277,53 @@ type AdjustmentMode = 'refund' | 'void' | 'remove' | null;
                   min="1"
                   [max]="item.refundable_quantity || 1"
                   [ngModel]="refundQuantity()"
-                  (ngModelChange)="refundQuantity.set(+$event)" />
+                  (ngModelChange)="setRefundQuantity(+$event)" [disabled]="busy()" />
                 <small>{{ item.refundable_quantity || 0 }} unit(s) available</small>
               </label>
             }
+            @if (verifiedSelection()) {
+              @if (quote(); as preview) {
+                <div class="modal-warning">
+                  <strong>{{ money(preview.amount_cents) }} · {{ tenderLabel(preview.tender) }}</strong>
+                  <div>{{ 'VERIFIED_REFUNDS.PAID' | translate }}: {{ money(preview.paid_cents) }} · {{ 'VERIFIED_REFUNDS.ALREADY_REFUNDED' | translate }}: {{ money(preview.refunded_cents) }}</div>
+                  <div>{{ 'VERIFIED_REFUNDS.ITEMS' | translate }}: {{ money(preview.subtotal_cents) }} · {{ 'VERIFIED_REFUNDS.SERVICE' | translate }}: {{ money(preview.service_charge_cents) }}</div>
+                  <div>{{ (preview.tax_inclusive ? 'VERIFIED_REFUNDS.INCLUDED_TAX' : 'VERIFIED_REFUNDS.TAX') | translate }}: {{ money(preview.tax_cents) }} · {{ 'VERIFIED_REFUNDS.TIP' | translate }}: {{ money(preview.tip_cents) }}</div>
+                </div>
+              }
+              @if (quoteError()) { <p role="alert">{{ quoteError() }}</p> }
+              <button type="button" class="button secondary" (click)="loadRefundPreview()" [disabled]="busy() || !validRefundSelection()">
+                {{ 'VERIFIED_REFUNDS.PREVIEW' | translate }}
+              </button>
+            }
+            @if (resolution(); as attempt) {
+              <strong>{{ money(attempt.amount_cents) }} · {{ tenderLabel(attempt.tender) }}</strong>
+              @if (attempt.state === 'manual_required' || !attempt.reference) {
+                <label>
+                  {{ (attempt.state === 'manual_required' ? 'VERIFIED_REFUNDS.RETURN_REFERENCE' : 'VERIFIED_REFUNDS.PROVIDER_ID') | translate }}
+                  <input maxlength="120" [ngModel]="resolutionReference()" (ngModelChange)="resolutionReference.set($event)" [disabled]="busy()" />
+                </label>
+              }
+            } @else {
             <label>
               Reason
               <textarea
                 rows="3"
                 maxlength="500"
                 [ngModel]="reason()"
-                (ngModelChange)="reason.set($event)"
+                (ngModelChange)="reason.set($event)" [disabled]="busy()"
                 placeholder="Required for the audit trail"></textarea>
             </label>
+            }
             <div class="modal-warning">
               This action is audited and cannot be silently removed from receipt history.
             </div>
             <div class="modal-actions">
               <button type="button" class="button secondary" (click)="closeModal()" [disabled]="busy()">Keep receipt</button>
+              @if (resolution()?.state === 'manual_required') {
+                <button type="button" class="button secondary" (click)="cancelManualRefund()" [disabled]="busy() || !modalValid()">
+                  {{ 'VERIFIED_REFUNDS.NO_RETURN' | translate }}
+                </button>
+              }
               <button type="button" class="button danger" (click)="confirmAdjustment()" [disabled]="!modalValid() || busy()">
                 {{ busy() ? 'Saving…' : modalConfirmLabel() }}
               </button>
@@ -394,6 +449,7 @@ type AdjustmentMode = 'refund' | 'void' | 'remove' | null;
 export class ReceiptsComponent implements OnInit {
   private api = inject(ApiService);
   private permissions = inject(PermissionService);
+  private translate = inject(TranslateService);
 
   readonly receipts = signal<Order[]>([]);
   readonly selected = signal<Order | null>(null);
@@ -410,6 +466,11 @@ export class ReceiptsComponent implements OnInit {
   readonly refundQuantity = signal(1);
   readonly reason = signal('');
   readonly tenant = signal<TenantSettings | null>(null);
+  readonly quote = signal<ReceiptRefundPreview | null>(null);
+  readonly quoteError = signal('');
+  readonly resolution = signal<ReceiptRefund | null>(null);
+  readonly resolutionReference = signal('');
+  private requestKey = '';
 
   readonly filterOptions: { value: ReceiptFilter; label: string }[] = [
     { value: 'all', label: 'All' },
@@ -464,7 +525,7 @@ export class ReceiptsComponent implements OnInit {
   loadReceipts(): void {
     this.loading.set(true);
     this.error.set('');
-    forkJoin({ receipts: this.api.getOrders(true), tenant: this.api.getTenantSettings() })
+    forkJoin({ receipts: this.api.getOrders(true, false, true), tenant: this.api.getTenantServiceSettings() })
       .pipe(finalize(() => this.loading.set(false)))
       .subscribe({
         next: ({ receipts, tenant }) => {
@@ -483,6 +544,22 @@ export class ReceiptsComponent implements OnInit {
 
   canAdjust(): boolean {
     return this.permissions.hasPermission(this.api.getCurrentUser(), 'receipt:adjust');
+  }
+
+  canRefund(receipt: Order): boolean {
+    if (receipt.verified_refunds_enabled || receipt.refund_attempts?.length) {
+      return !!receipt.verified_refunds_enabled &&
+        this.permissions.hasPermission(this.api.getCurrentUser(), 'receipt:refund');
+    }
+    return this.canAdjust();
+  }
+
+  hasOpenRefund(receipt: Order): boolean {
+    return !!receipt.refund_attempts?.some(row => row.state === 'pending' || row.state === 'manual_required');
+  }
+
+  tenderLabel(tender: string): string {
+    return this.translate.instant('VERIFIED_REFUNDS.TENDER_' + tender.toUpperCase());
   }
 
   isOpen(receipt: Order): boolean {
@@ -559,6 +636,63 @@ export class ReceiptsComponent implements OnInit {
     this.modalItem.set(item);
     this.refundQuantity.set(1);
     this.reason.set('');
+    if (receipt.verified_refunds_enabled) this.loadRefundPreview();
+  }
+
+  openRemainingRefund(receipt: Order): void {
+    this.adjustmentMode.set('refund_all');
+    this.modalReceipt.set(receipt);
+    this.modalItem.set(null);
+    this.reason.set('');
+    this.loadRefundPreview();
+  }
+
+  openResolution(receipt: Order, attempt: ReceiptRefund): void {
+    this.adjustmentMode.set('resolve_refund');
+    this.modalReceipt.set(receipt);
+    this.resolution.set(attempt);
+    this.resolutionReference.set('');
+  }
+
+  verifiedSelection(): boolean {
+    return !!this.modalReceipt()?.verified_refunds_enabled &&
+      (this.adjustmentMode() === 'refund' || this.adjustmentMode() === 'refund_all');
+  }
+
+  validRefundSelection(): boolean {
+    if (this.adjustmentMode() === 'refund_all') return true;
+    const value = this.refundQuantity();
+    return Number.isInteger(value) && value >= 1 && value <= (this.modalItem()?.refundable_quantity || 0);
+  }
+
+  setRefundQuantity(value: number): void {
+    this.refundQuantity.set(value);
+    this.quote.set(null);
+    this.quoteError.set('');
+    this.requestKey = '';
+  }
+
+  private refundSelection() {
+    return this.adjustmentMode() === 'refund'
+      ? { item_id: this.modalItem()?.id, quantity: this.refundQuantity() }
+      : {};
+  }
+
+  loadRefundPreview(): void {
+    const orderId = this.modalReceipt()?.id;
+    if (!orderId || !this.validRefundSelection() || this.busy()) return;
+    this.quote.set(null);
+    this.quoteError.set('');
+    this.busy.set(true);
+    this.api.previewReceiptRefund(orderId, this.refundSelection())
+      .pipe(finalize(() => this.busy.set(false)))
+      .subscribe({
+        next: quote => {
+          this.quote.set(quote);
+          this.requestKey ||= crypto.randomUUID();
+        },
+        error: err => this.quoteError.set(this.errorText(err)),
+      });
   }
 
   openVoid(receipt: Order): void {
@@ -577,19 +711,21 @@ export class ReceiptsComponent implements OnInit {
 
   closeModal(): void {
     if (this.busy()) return;
-    this.adjustmentMode.set(null);
-    this.modalReceipt.set(null);
-    this.modalItem.set(null);
-    this.reason.set('');
+    this.closeModalAfterSave();
   }
 
   modalTitle(): string {
+    if (this.adjustmentMode() === 'refund_all') return this.translate.instant('VERIFIED_REFUNDS.REMAINING');
+    if (this.resolution()) return this.modalConfirmLabel();
     if (this.adjustmentMode() === 'refund') return `Refund ${this.modalItem()?.product_name || 'item'}`;
     if (this.adjustmentMode() === 'remove') return `Remove ${this.modalItem()?.product_name || 'item'}`;
     return `Void ${this.modalReceipt() ? this.receiptNumber(this.modalReceipt()!) : 'receipt'}`;
   }
 
   modalDescription(): string {
+    if (this.resolution()?.state === 'manual_required') return this.translate.instant('VERIFIED_REFUNDS.MANUAL_GUIDE');
+    if (this.resolution()) return this.translate.instant('VERIFIED_REFUNDS.PROVIDER_GUIDE');
+    if (this.verifiedSelection()) return this.translate.instant('VERIFIED_REFUNDS.KITCHEN_NOTICE');
     if (this.adjustmentMode() === 'refund') {
       return 'Choose the quantity being refunded. The service charge and GST share are calculated automatically.';
     }
@@ -600,13 +736,27 @@ export class ReceiptsComponent implements OnInit {
   }
 
   modalConfirmLabel(): string {
+    if (this.resolution()) {
+      return this.translate.instant(this.resolution()?.state === 'pending'
+        ? 'VERIFIED_REFUNDS.CHECK_STATUS' : 'VERIFIED_REFUNDS.RECORD_RETURN');
+    }
+    if (this.verifiedSelection()) {
+      return this.translate.instant(this.quote()?.tender === 'hitpay'
+        ? 'VERIFIED_REFUNDS.SEND' : 'VERIFIED_REFUNDS.START_MANUAL');
+    }
     if (this.adjustmentMode() === 'refund') return 'Record item refund';
     if (this.adjustmentMode() === 'remove') return 'Remove item';
     return 'Void receipt';
   }
 
   modalValid(): boolean {
+    const resolution = this.resolution();
+    if (resolution) {
+      return (resolution.state === 'pending' && !!resolution.reference) ||
+        this.resolutionReference().trim().length >= 3;
+    }
     if (this.reason().trim().length < 3) return false;
+    if (this.verifiedSelection()) return this.validRefundSelection() && !!this.quote();
     if (this.adjustmentMode() === 'refund') {
       const max = this.modalItem()?.refundable_quantity || 0;
       return this.refundQuantity() >= 1 && this.refundQuantity() <= max;
@@ -620,6 +770,24 @@ export class ReceiptsComponent implements OnInit {
     const item = this.modalItem();
     if (!mode || !receipt || !this.modalValid()) return;
     this.busy.set(true);
+
+    const resolution = this.resolution();
+    const quote = this.quote();
+    if (resolution || (this.verifiedSelection() && quote)) {
+      const refund = resolution
+        ? this.api.resolveReceiptRefund(receipt.id, resolution.id, this.resolutionReference().trim())
+        : this.api.startReceiptRefund(receipt.id, {
+          ...this.refundSelection(),
+          reason: this.reason().trim(),
+          request_key: this.requestKey,
+          expected_cents: quote!.amount_cents,
+        });
+      refund.pipe(finalize(() => this.busy.set(false))).subscribe({
+        next: result => this.onRefundResult(result),
+        error: err => this.showToast(this.errorText(err), true),
+      });
+      return;
+    }
 
     if (mode === 'refund' && item?.id) {
       this.api
@@ -672,11 +840,39 @@ export class ReceiptsComponent implements OnInit {
       });
   }
 
+  cancelManualRefund(): void {
+    const receipt = this.modalReceipt();
+    const attempt = this.resolution();
+    if (!receipt || attempt?.state !== 'manual_required' || !this.modalValid() || this.busy()) return;
+    if (!window.confirm(this.translate.instant('VERIFIED_REFUNDS.NO_RETURN_CONFIRM'))) return;
+    this.busy.set(true);
+    this.api.resolveReceiptRefund(receipt.id, attempt.id, this.resolutionReference().trim(), true)
+      .pipe(finalize(() => this.busy.set(false)))
+      .subscribe({
+        next: result => this.onRefundResult(result),
+        error: err => this.showToast(this.errorText(err), true),
+      });
+  }
+
+  private onRefundResult(result: ReceiptRefund): void {
+    this.closeModalAfterSave();
+    this.showToast(
+      `${this.translate.instant('VERIFIED_REFUNDS.STATE_' + result.state.toUpperCase())} · ${this.money(result.amount_cents)}`,
+      result.state !== 'succeeded',
+    );
+    this.loadReceipts();
+  }
+
   private closeModalAfterSave(): void {
     this.adjustmentMode.set(null);
     this.modalReceipt.set(null);
     this.modalItem.set(null);
     this.reason.set('');
+    this.quote.set(null);
+    this.quoteError.set('');
+    this.resolution.set(null);
+    this.resolutionReference.set('');
+    this.requestKey = '';
   }
 
   private showToast(message: string, warning = false): void {

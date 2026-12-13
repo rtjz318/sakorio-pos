@@ -39,6 +39,7 @@ export type Permission =
   | 'order:remove_item'
   | 'order:delete'
   | 'receipt:adjust'
+  | 'receipt:refund'
   // Inventory
   | 'inventory:read'
   | 'inventory:write'
@@ -86,7 +87,7 @@ const ROLE_PERMISSIONS: Record<UserRole, Set<Permission | '*'>> = {
     'floor:read', 'floor:write',
     'order:read', 'order:update_status', 'order:item_status',
     'order:mark_paid', 'order:cancel', 'order:remove_item', 'order:delete',
-    'receipt:adjust',
+    'receipt:adjust', 'receipt:refund',
     'billing_customer:read', 'billing_customer:write',
     'inventory:read', 'inventory:write',
     'translation:read', 'translation:write',

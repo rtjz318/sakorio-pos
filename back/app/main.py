@@ -43,6 +43,8 @@ from .pricing_routes import router as pricing_router
 from .product_bulk_import_routes import router as product_bulk_import_router
 from .tenant_subcategory_routes import router as tenant_subcategory_router
 from .reports_routes import router as reports_router
+from .receipt_refund_routes import refund_public, router as receipt_refund_router
+from .receipt_refund_service import snapshot_refund_basis, verified_refunds_enabled
 from .attendance_routes import router as attendance_router
 from .tenant_lifecycle_routes import router as tenant_lifecycle_router
 from .staff_contract_routes import router as staff_contract_router
@@ -521,6 +523,7 @@ app.include_router(
 )
 # Reports (sales / revenue analysis)
 app.include_router(reports_router, prefix="/reports", tags=["Reports"])
+app.include_router(receipt_refund_router)
 app.include_router(attendance_router, prefix="/reports", tags=["Reports"])
 # Owner-only data export & tenant purge (GitHub #96)
 app.include_router(tenant_lifecycle_router, prefix="/tenant", tags=["Tenant lifecycle"])
@@ -14734,10 +14737,19 @@ def compute_order_status_from_items(items: list[models.OrderItem]) -> models.Ord
 def list_orders(
     current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_READ))],
     include_removed: bool = Query(False, description="Include removed items in response"),
+    include_refunds: bool = Query(False, description="Include refund workflow details for Receipts"),
     for_kitchen: bool = Query(False, description="Only orders released to preparation"),
     session: Session = Depends(get_session)
 ) -> list[dict]:
     kitchen_view = for_kitchen is True or current_user.role in {models.UserRole.kitchen, models.UserRole.bartender}
+    show_refunds = include_refunds is True and not kitchen_view and has_permission(current_user, Permission.RECEIPT_REFUND)
+    refunds_enabled = verified_refunds_enabled(current_user.tenant_id)
+    refunds_by_order = {}
+    if show_refunds:
+        for refund in session.exec(select(models.ReceiptRefund).where(
+            models.ReceiptRefund.tenant_id == current_user.tenant_id,
+        ).order_by(models.ReceiptRefund.id)).all():
+            refunds_by_order.setdefault(refund.order_id, []).append(refund_public(refund))
     orders = session.exec(
         select(models.Order)
         .where(models.Order.tenant_id == current_user.tenant_id)
@@ -14826,6 +14838,14 @@ def list_orders(
         )
         total_cents = order_totals.total_cents if order_totals else subtotal_cents + tip_amt
         receipt_adjustments = adjustments_by_order.get(order.id or 0, [])
+        receipt_service_cents = order_totals.service_charge_cents if order_totals else 0
+        receipt_tax_cents = order_totals.tax_cents if order_totals else 0
+        if order.refund_basis and "paid_cents" in order.refund_basis:
+            total_cents = order.refund_basis["paid_cents"]
+            paid_lines = order.refund_basis["lines"].values()
+            subtotal_cents = sum(line["subtotal_cents"] for line in paid_lines)
+            receipt_service_cents = sum(line["service_charge_cents"] for line in paid_lines)
+            receipt_tax_cents = sum(line["tax_cents"] for line in paid_lines)
         refunded_cents = sum(max(0, int(row.amount_cents or 0)) for row in receipt_adjustments)
         has_void = any(
             row.adjustment_type == models.ReceiptAdjustmentType.receipt_void
@@ -14944,8 +14964,8 @@ def list_orders(
             "items": order_items_json,
             "subtotal_cents": subtotal_cents,
             "service_charge_percent": order_totals.service_charge_percent if order_totals else 0,
-            "service_charge_cents": order_totals.service_charge_cents if order_totals else 0,
-            "tax_cents": order_totals.tax_cents if order_totals else 0,
+            "service_charge_cents": receipt_service_cents,
+            "tax_cents": receipt_tax_cents,
             "tip_percent_applied": getattr(order, "tip_percent_applied", None),
             "tip_amount_cents": getattr(order, "tip_amount_cents", None),
             "tip_attributed_user_id": getattr(order, "tip_attributed_user_id", None),
@@ -14977,6 +14997,10 @@ def list_orders(
         }
         if tg_label:
             row_out["table_group_label"] = tg_label
+        if include_refunds is True and not kitchen_view:
+            row_out["verified_refunds_enabled"] = refunds_enabled
+            if show_refunds:
+                row_out["refund_attempts"] = refunds_by_order.get(order.id, [])
         result.append(row_out)
     
     return result
@@ -15002,6 +15026,8 @@ def update_order_status(
         raise HTTPException(status_code=404, detail="Order not found")
     if order.payment_before_prep:
         raise HTTPException(status_code=409, detail="Use item preparation actions after payment, or the receipt workflow for corrections.")
+    if order.refund_basis and status_update.status in {models.OrderStatus.cancelled, models.OrderStatus.paid}:
+        raise HTTPException(409, "Use the payment or receipt workflow to change financial status.")
 
     # Update order status
     order.status = status_update.status
@@ -15094,6 +15120,8 @@ def mark_order_paid(
     order.tip_amount_cents = tip_amt if tip_amt else None
     order.tip_attributed_user_id = _effective_waiter_for_tip(session, order)
 
+    if order.payment_method in {"cash", "terminal"} and (order.payment_before_prep or verified_refunds_enabled(order.tenant_id)):
+        snapshot_refund_basis(order, tenant, order.items)
     session.add(order)
     table = session.get(models.Table, order.table_id) if order.table_id else None
     _release_paid_first_order(session, tenant, order, table)
@@ -15180,6 +15208,8 @@ def finish_order(
     order.tip_amount_cents = tip_amt if tip_amt else None
     order.tip_attributed_user_id = _effective_waiter_for_tip(session, order)
 
+    if order.payment_method in {"cash", "terminal"} and verified_refunds_enabled(order.tenant_id):
+        snapshot_refund_basis(order, tenant, items)
     session.add(order)
     table = session.get(models.Table, order.table_id) if order.table_id else None
     enqueue_customer_receipt(
@@ -15227,6 +15257,8 @@ def unmark_order_paid(
 
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.refund_basis:
+        raise HTTPException(409, "This payment has a recorded receipt snapshot. Use Receipts to refund it.")
     if order.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.payment_before_prep:
@@ -15249,6 +15281,7 @@ def unmark_order_paid(
 
     # Clear the paid mark only
     order.paid_at = None
+    order.refund_basis = None
     order.paid_by_user_id = None
     order.payment_method = None
     order.tip_percent_applied = None
@@ -15378,10 +15411,14 @@ def refund_receipt_item(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id,
             models.Order.deleted_at.is_(None),
-        )
+        ).with_for_update()
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Receipt not found")
+    if verified_refunds_enabled(order.tenant_id) or session.exec(select(models.ReceiptRefund.id).where(
+        models.ReceiptRefund.tenant_id == order.tenant_id, models.ReceiptRefund.order_id == order.id,
+    )).first() is not None:
+        raise HTTPException(409, "Use the verified refund workflow for this receipt.")
     if order.paid_at is None and order.status != models.OrderStatus.paid:
         raise HTTPException(status_code=409, detail="Only paid receipts can be refunded.")
     if _receipt_has_void(session, current_user.tenant_id, order_id):
@@ -15469,6 +15506,12 @@ def void_receipt(
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Receipt not found")
+    if _order_is_settled(order) and (
+        verified_refunds_enabled(order.tenant_id) or session.exec(select(models.ReceiptRefund.id).where(
+            models.ReceiptRefund.tenant_id == order.tenant_id, models.ReceiptRefund.order_id == order.id,
+        )).first() is not None
+    ):
+        raise HTTPException(409, "Paid receipts must be refunded against the original payment, not voided.")
     if not _order_is_settled(order):
         _guard_frozen_paid_first_order(order)
     if _receipt_has_void(session, current_user.tenant_id, order_id):
@@ -15831,6 +15874,8 @@ def update_order_item_status(
         raise HTTPException(status_code=404, detail="Order not found")
     if order.payment_before_prep and (not order.prep_released_at or not order.paid_at or order.status == models.OrderStatus.cancelled or order.deleted_at):
         raise HTTPException(status_code=409, detail="Preparation is unavailable until payment is confirmed.")
+    if order.refund_basis and status_update.status == models.OrderItemStatus.cancelled:
+        raise HTTPException(409, "Use Receipts to refund paid items. Notify the kitchen separately.")
     
     item = session.exec(
         select(models.OrderItem).where(
@@ -15977,6 +16022,8 @@ def cancel_order_item_staff(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.refund_basis and _order_is_settled(order):
+        raise HTTPException(409, "Paid receipt lines are fixed. Use Receipts to refund and notify the kitchen separately.")
     _guard_frozen_paid_first_order(order)
     
     item = session.exec(
@@ -16753,6 +16800,9 @@ def _mark_order_paid_from_provider(
     order.payment_method = _normalize_order_payment_method(payment_method)
     order.paid_at = datetime.now(timezone.utc)
     order.hitpay_charge_id = provider_charge_id
+    if provider_charge_id and order.payment_method == "hitpay" and (order.payment_before_prep or verified_refunds_enabled(order.tenant_id)):
+        snapshot_refund_basis(order, tenant, order.items, currency=_resolve_tenant_payment_currency(tenant),
+                              provider_mode=_hitpay_mode(tenant))
     order.bill_requested_at = None
     paid_note = f"[PAID: {provider_reference}]"
     if paid_note not in (order.notes or ""):

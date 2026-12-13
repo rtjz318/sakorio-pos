@@ -16309,7 +16309,9 @@ def remove_order_item_staff(
 
 # ============ ORDER MODIFICATION (Public - Customer) ============
 
-@app.delete("/menu/{table_token}/order/{order_id}/items/{item_id}")
+@app.delete("/menu/{table_token}/order/{order_id}/items/{item_id}", responses={
+    200: {"description": "Item removed; any prior checkout for a different total is retired."},
+})
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
 )
@@ -16370,11 +16372,12 @@ def remove_order_item(
             detail=f"Cannot remove items that are {status_label}. Only pending items can be removed."
         )
     
-    # Removing the only remaining line is the same as cancelling the round.
-    active_items = [entry for entry in order.items if _order_item_is_active(entry)]
-    cancelling_last = order.payment_before_prep and len(active_items) == 1
-    if not cancelling_last:
-        _close_hitpay_before_draft_change(session, order, table)
+    # Retire checkout locally in the same transaction as the edit. Keep the
+    # old request and amount until it can be closed, so nobody is sent back
+    # to stale checkout or offered another potentially payable link.
+    if order.payment_before_prep and order.hitpay_checkout_started_at:
+        order.hitpay_checkout_superseded = True
+        order.hitpay_checkout_url = None
     # Soft delete: Mark as removed (NEVER actually delete)
     item.removed_by_customer = True
     item.removed_at = datetime.now(timezone.utc)
@@ -16391,11 +16394,11 @@ def remove_order_item(
     
     session.add(order)
     session.commit()
-    if cancelling_last and order.hitpay_checkout_started_at:
+    if order.hitpay_checkout_superseded:
         background_tasks.add_task(_close_cancelled_hitpay_link, order_id)
     
     # Calculate new total (exclude removed items)
-    active_items = [i for i in all_items if not i.removed_by_customer]
+    active_items = [i for i in all_items if _order_item_is_active(i)]
     new_total = _order_total_cents_for_items(session, order, active_items)
     
     # Publish update
@@ -16959,10 +16962,10 @@ def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: mo
     payment = verified_payment if verified_payment is not None else _verify_paid_first_hitpay(session, tenant, order)
     if not _hitpay_status_is_paid(payment):
         raise HTTPException(status_code=409, detail="HitPay has not confirmed payment. No kitchen ticket has been released.")
-    if order.status == models.OrderStatus.cancelled:
-        logger.error("HitPay payment on a cancelled order; reconcile in merchant dashboard: order=%s request=%s",
+    if order.status == models.OrderStatus.cancelled or order.hitpay_checkout_superseded:
+        logger.error("HitPay payment on a cancelled or edited order; reconcile in merchant dashboard: order=%s request=%s",
                      order.id, order.hitpay_payment_request_id)
-        raise HTTPException(409, "This order was cancelled. A HitPay payment needs review. No receipt or kitchen ticket was issued.")
+        raise HTTPException(409, "This checkout is no longer current. No receipt or kitchen ticket was issued.")
     if not _paid_first_hitpay_matches(payment, tenant, order):
         raise HTTPException(status_code=409, detail="Payment amount, currency or reference needs reconciliation.")
     charges = payment.get("payments")
@@ -17000,45 +17003,50 @@ def _hitpay_no_unresolved_attempts(payment: dict) -> bool:
 
 
 def _close_cancelled_hitpay_link(order_id: int) -> None:
-    """Best effort after cancellation has committed; never settle or print here."""
+    """Best-effort cleanup. Do not hold a row lock during background provider calls."""
+    with Session(engine) as session:
+        order = session.get(models.Order, order_id)
+        if (not order or not order.hitpay_checkout_started_at
+                or not (order.hitpay_checkout_superseded or order.status == models.OrderStatus.cancelled)):
+            return
+        reference = _hitpay_checkout_reference(order)
+        if not _try_close_retired_hitpay_link(order, session.get(models.Tenant, order.tenant_id)):
+            return
+        order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
+        if (order and order.hitpay_checkout_superseded and order.status != models.OrderStatus.cancelled
+                and _hitpay_checkout_reference(order) == reference):
+            _reset_hitpay_checkout(order)
+            session.add(order)
+            session.commit()
+
+
+def _try_close_retired_hitpay_link(order: models.Order, tenant: models.Tenant | None) -> bool:
+    """Confirm closure using the retired checkout's frozen identity, not the edited bill."""
+    api_key = _tenant_hitpay_api_key(tenant)
+    reference = _hitpay_checkout_reference(order)
+    request_id = order.hitpay_payment_request_id
+    mode = _hitpay_mode(tenant)
     try:
-        with Session(engine) as session:
-            order = session.get(models.Order, order_id)
-            if not order or order.status != models.OrderStatus.cancelled or not order.hitpay_checkout_started_at:
-                return
-            tenant = session.get(models.Tenant, order.tenant_id)
-            api_key = _tenant_hitpay_api_key(tenant)
-            if not api_key:
-                logger.warning("Missing HitPay credentials to close cancelled order link: order=%s", order_id)
-                return
-            mode = _hitpay_mode(tenant)
-            reference = _hitpay_checkout_reference(order)
-            request_id = order.hitpay_payment_request_id or _hitpay_find_payment_request(
-                api_key=api_key, mode=mode, reference=reference,
-            )
-            if not request_id:
-                logger.warning("No unique HitPay link found for cancelled order: order=%s", order_id)
-                return
-            payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=mode, request_id=request_id)
-            # Cancellation removes the items from the payable total. Compare with
-            # the frozen amount, not the now-empty bill.
-            if (not isinstance(payment, dict) or payment.get("id") != request_id
-                    or payment.get("reference_number") != reference or order.hitpay_expected_cents is None
-                    or _hitpay_amount_to_cents(payment.get("amount")) != order.hitpay_expected_cents
-                    or str(payment.get("currency") or "").upper() != order.hitpay_expected_currency):
-                logger.warning("HitPay request mismatch for cancelled order: order=%s", order_id)
-                return
-            if _hitpay_closed_unpaid(payment):
-                return
-            if (str(payment.get("status") or "").lower() not in {"pending", "failed"}
-                    or ("payments" in payment and not _hitpay_no_unresolved_attempts(payment))):
-                logger.warning("HitPay request requires review after order cancellation: order=%s request=%s", order_id, request_id)
-                return
-            if not _hitpay_delete_incomplete_request(api_key=api_key, mode=mode, request_id=request_id):
-                logger.warning("HitPay did not confirm closure for cancelled order: order=%s", order_id)
+        if api_key and order.hitpay_expected_cents is not None and order.hitpay_expected_currency:
+            request_id = request_id or _hitpay_find_payment_request(api_key=api_key, mode=mode, reference=reference)
+            if request_id:
+                payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=mode, request_id=request_id)
+                if (isinstance(payment, dict) and payment.get("id") == request_id
+                        and payment.get("reference_number") == reference
+                        and _hitpay_amount_to_cents(payment.get("amount")) == order.hitpay_expected_cents
+                        and str(payment.get("currency") or "").upper() == order.hitpay_expected_currency):
+                    if _hitpay_closed_unpaid(payment):
+                        return True
+                    if (str(payment.get("status") or "").lower() in {"pending", "failed"}
+                            and ("payments" not in payment or _hitpay_no_unresolved_attempts(payment))):
+                        if _hitpay_delete_incomplete_request(api_key=api_key, mode=mode, request_id=request_id):
+                            return True
     except (requests.RequestException, ValueError) as exc:
-        logger.warning("HitPay link cleanup failed for cancelled order: order=%s status=%s", order_id,
+        logger.warning("HitPay link cleanup failed: order=%s reference=%s status=%s", order.id, reference,
                        getattr(getattr(exc, "response", None), "status_code", None))
+        return False
+    logger.warning("Retired HitPay link was not confirmed closed: order=%s reference=%s request=%s", order.id, reference, request_id)
+    return False
 
 
 def _hitpay_delete_incomplete_request(*, api_key: str, mode: str, request_id: str) -> bool:
@@ -17080,6 +17088,8 @@ def _close_hitpay_before_draft_change(session: Session, order: models.Order, tab
         raise HTTPException(409, "This order is no longer editable.")
     if not order.hitpay_checkout_started_at:
         return
+    if order.hitpay_checkout_superseded:
+        raise _retired_hitpay_checkout_pending()
     not_closed = HTTPException(409, detail={
         "code": "HITPAY_LINK_NOT_CLOSED",
         "message": "The payment link could not be closed. Your order was not changed.",
@@ -17122,12 +17132,24 @@ def _close_hitpay_before_draft_change(session: Session, order: models.Order, tab
         logger.warning("HitPay could not close checkout before order change: order=%s status=%s",
                        order.id, getattr(getattr(exc, "response", None), "status_code", None))
         raise not_closed from exc
+    _reset_hitpay_checkout(order)
+
+
+def _reset_hitpay_checkout(order: models.Order) -> None:
     order.hitpay_checkout_reference = f"pos-order-{order.id}-{uuid4().hex}"
     order.hitpay_payment_request_id = None
     order.hitpay_checkout_url = None
     order.hitpay_checkout_started_at = None
     order.hitpay_expected_cents = None
     order.hitpay_expected_currency = None
+    order.hitpay_checkout_superseded = False
+
+
+def _retired_hitpay_checkout_pending() -> HTTPException:
+    return HTTPException(409, detail={
+        "code": "HITPAY_PREVIOUS_LINK_CLOSING",
+        "message": "Your updated order is saved. Don’t use the old payment link. Try Pay with HitPay again shortly.",
+    })
 
 
 def _hitpay_hosted_checkout_url(value: Any, mode: str) -> str | None:
@@ -17232,10 +17254,6 @@ def create_hitpay_payment_request(
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
 
-    items = session.exec(
-        select(models.OrderItem).where(models.OrderItem.order_id == order_id)
-    ).all()
-
     tenant = session.exec(
         select(models.Tenant).where(models.Tenant.id == order.tenant_id)
     ).first()
@@ -17267,6 +17285,17 @@ def create_hitpay_payment_request(
             raise HTTPException(status_code=403, detail="Scan your table QR again to start checkout.")
         if order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id or order.deleted_at or order.status == models.OrderStatus.cancelled:
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
+        if order.hitpay_checkout_superseded:
+            # A retry must not hold the lock while HitPay is being contacted:
+            # it must remain possible to remove another item or cancel.
+            session.commit()
+            _close_cancelled_hitpay_link(order_id)
+            order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
+            session.refresh(table)
+            if order.status == models.OrderStatus.cancelled or order.deleted_at or _order_is_settled(order) or not table.is_active or table.active_order_id != order.id:
+                raise HTTPException(409, "This round is no longer active for payment.")
+            if order.hitpay_checkout_superseded:
+                raise _retired_hitpay_checkout_pending()
         if order.hitpay_checkout_started_at:
             stored_url = _hitpay_hosted_checkout_url(order.hitpay_checkout_url, _hitpay_mode(tenant))
             if not check_only and not (payment_request and payment_request.refresh_link) and order.hitpay_payment_request_id and stored_url:
@@ -17285,6 +17314,7 @@ def create_hitpay_payment_request(
             status_code=403,
             detail=("Online payment is currently unavailable." if order.payment_before_prep else "Online payment is currently unavailable. Please pay at the cashier."),
         )
+    items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).all()
     total_cents = calculate_order_totals(items, tenant=tenant, order=order).total_cents
     if total_cents <= 0:
         raise HTTPException(status_code=400, detail="Order has no items")
@@ -17353,9 +17383,7 @@ def create_hitpay_payment_request(
                 locked = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
                 if (locked and locked.hitpay_checkout_started_at == attempt_started
                         and not locked.hitpay_payment_request_id and not locked.paid_at):
-                    locked.hitpay_checkout_started_at = None
-                    locked.hitpay_expected_cents = None
-                    locked.hitpay_expected_currency = None
+                    _reset_hitpay_checkout(locked)
                     session.add(locked)
                     session.commit()
                     raise HTTPException(502, detail={"code": "HITPAY_REQUEST_REJECTED", "message":
@@ -17370,8 +17398,8 @@ def create_hitpay_payment_request(
     checkout_url = hitpay_request.get("url")
     if order.payment_before_prep:
         order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
-        if order.status == models.OrderStatus.cancelled:
-            # Creation was already in flight when the customer cancelled.
+        if order.status == models.OrderStatus.cancelled or order.hitpay_checkout_superseded:
+            # Creation was already in flight when the customer removed items.
             # Keep its ID for reconciliation, but never return a payable URL.
             if order.hitpay_checkout_started_at == attempt_started:
                 if hitpay_id and not order.hitpay_payment_request_id:
@@ -17379,7 +17407,9 @@ def create_hitpay_payment_request(
                     session.add(order)
                 session.commit()
                 _close_cancelled_hitpay_link(order_id)
-            raise HTTPException(409, "This order was cancelled.")
+            if order.status == models.OrderStatus.cancelled:
+                raise HTTPException(409, "This order was cancelled.")
+            raise _retired_hitpay_checkout_pending()
         if order.paid_at and order.payment_method == "hitpay" and order.prep_released_at:
             return {"status": "paid", "order_id": order_id}
         checkout_url = _hitpay_hosted_checkout_url(checkout_url, _hitpay_mode(tenant))

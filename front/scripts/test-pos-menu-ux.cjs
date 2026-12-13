@@ -213,10 +213,21 @@ async function verifyFreshCustomerCheckout(browser) {
 
 async function verifyCustomerEditsUnpaidOrder(browser) {
   const page = await pageFor(browser, { width: 390, height: 844 }, true);
-  let draft = { ...pendingBill, items: [...pendingBill.items,
+  let draft = { ...pendingBill, total_cents: 1055, subtotal_cents: 880, online_checkout_started: false, items: [...pendingBill.items,
     { id: 2, product_id: tea.id, product_name: tea.name, price_cents: tea.price_cents, quantity: 1, status: 'pending' }] };
   let removed = 0;
+  let checkouts = 0;
+  const original = new URL('/qa-hitpay/original-checkout', base).href;
+  const revised = new URL('/qa-hitpay/revised-checkout', base).href;
   await page.route('**/api/menu/qa-table/order?*', route => route.fulfill({ json: { order: draft } }));
+  await page.route('**/api/orders/41/create-hitpay-payment-request?*', route => {
+    checkouts++;
+    assert.equal(draft.total_cents, checkouts === 1 ? 1055 : 719);
+    draft = { ...draft, online_checkout_started: true };
+    return route.fulfill({ json: { status: 'payable', checkout_url: checkouts === 1 ? original : revised, order_id: 41 } });
+  });
+  await page.route(original, route => route.fulfill({ contentType: 'text/html', body: '<h1>Original hosted checkout</h1>' }));
+  await page.route(revised, route => route.fulfill({ contentType: 'text/html', body: '<h1>Revised hosted checkout</h1>' }));
   await page.route('**/api/menu/qa-table/order/41/items/2?*', route => {
     assert.equal(route.request().method(), 'DELETE');
     assert.equal(new URL(route.request().url()).searchParams.get('qr_access'), 'local-fixture');
@@ -226,11 +237,17 @@ async function verifyCustomerEditsUnpaidOrder(browser) {
   });
   await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
   const tracker = page.getByRole('region', { name: 'Your orders' });
+  await tracker.getByRole('button', { name: 'Pay with HitPay' }).click();
+  await page.getByRole('heading', { name: 'Original hosted checkout' }).waitFor();
+  await page.goBack();
   await tracker.locator('.order-item-row').filter({ hasText: tea.name }).getByRole('button', { name: 'Remove item' }).click();
   await tracker.locator('.order-item-row').filter({ hasText: tea.name }).waitFor({ state: 'detached' });
   assert.equal(removed, 1);
-  await tracker.getByRole('button', { name: 'Pay with HitPay' }).waitFor();
-  console.log('PASS UX-C11 customer: remove an unpaid item with no extra prompt; remaining order is payable');
+  await tracker.locator('.order-item-row').filter({ hasText: chicken.name }).waitFor();
+  await tracker.getByRole('button', { name: 'Pay with HitPay' }).click();
+  await page.getByRole('heading', { name: 'Revised hosted checkout' }).waitFor();
+  assert.equal(checkouts, 2);
+  console.log('PASS UX-C11 customer: HitPay → Back → remove one of two items → open revised checkout');
   await page.close();
 }
 

@@ -980,6 +980,7 @@ class Order(TenantMixin, table=True):
     hitpay_checkout_started_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
     hitpay_checkout_url: str | None = None
     hitpay_checkout_reference: str | None = None
+    hitpay_checkout_superseded: bool = False
     hitpay_expected_cents: int | None = None
     hitpay_expected_currency: str | None = None
     hitpay_charge_id: str | None = None

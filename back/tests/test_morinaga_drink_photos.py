@@ -12,6 +12,7 @@ from app import models
 
 
 SQL = (Path(__file__).resolve().parents[1] / "migrations" / "20261214150000_add_morinaga_drink_photos.sql").read_text(encoding="utf-8")
+LEGACY_SQL = (Path(__file__).resolve().parents[1] / "migrations" / "20261214151000_backfill_morinaga_legacy_drink_photos.sql").read_text(encoding="utf-8")
 
 
 class TestMorinagaDrinkPhotos(PgClientTestCase):
@@ -46,6 +47,24 @@ class TestMorinagaDrinkPhotos(PgClientTestCase):
         self.assertEqual(products["Coca-Cola"]["image_url"], "/uploads/3/products/morinaga-drinks-coca-cola.png")
         other_menu = self.client.get(f"/public/tenants/{other.id}/menu").json()
         self.assertIsNone(other_menu["categories"][0]["products"][0]["image_url"])
+
+    def test_direct_product_has_photo_on_both_public_and_qr_menus(self):
+        if self.session.get(models.Tenant, 3) or self.session.get(models.Product, 321):
+            self.skipTest("Local fixtures already occupy the exact launch IDs")
+        self.session.add(models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False))
+        self.session.flush()
+        self.session.add(models.Product(id=321, tenant_id=3, name="Green Tea", price_cents=280,
+            category="Drinks", subcategory="Soft Drinks"))
+        self.session.add(models.Table(tenant_id=3, name="Photo QA", token="morinaga-drink-photo-qa", is_active=True))
+        self.session.commit()
+        self.session.execute(text(LEGACY_SQL))
+        self.session.commit()
+        public = self.client.get("/public/tenants/3/menu")
+        self.assertEqual(public.json()["categories"][0]["products"][0]["image_url"], "/uploads/3/products/morinaga-drinks-green-tea.webp")
+        from app.main import _sign_public_table_qr_access
+        qr = self.client.get("/menu/morinaga-drink-photo-qa", params={"qr_access": _sign_public_table_qr_access("morinaga-drink-photo-qa")})
+        self.assertEqual(qr.status_code, 200, qr.text)
+        self.assertEqual(qr.json()["products"][0]["image_filename"], "morinaga-drinks-green-tea.webp")
 
     def test_every_bundled_photo_serves_and_decodes(self):
         filenames = re.findall(r"'((?:morinaga-drinks-)[a-z.-]+)'", SQL)

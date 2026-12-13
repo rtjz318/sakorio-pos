@@ -2601,35 +2601,28 @@ export class ApiService {
     });
   }
 
-  removeOrderItem(tableToken: string, orderId: number, itemId: number, sessionId?: string, reason?: string): Observable<any> {
-    let url = `${this.apiUrl}/menu/${tableToken}/order/${orderId}/items/${itemId}`;
-    const params: string[] = [];
-    if (sessionId) {
-      params.push(`session_id=${encodeURIComponent(sessionId)}`);
-    }
-    if (reason) {
-      params.push(`reason=${encodeURIComponent(reason)}`);
-    }
-    if (params.length > 0) {
-      url += `?${params.join('&')}`;
-    }
-    return this.http.delete(url);
+  removeOrderItem(tableToken: string, orderId: number, itemId: number, sessionId?: string, reason?: string, qrAccess?: string, staffAccess?: string): Observable<any> {
+    let params = this.customerOrderEditParams(sessionId, qrAccess, staffAccess);
+    if (reason) params = params.set('reason', reason);
+    return this.http.delete(`${this.apiUrl}/menu/${tableToken}/order/${orderId}/items/${itemId}`, { params });
   }
 
-  updateOrderItemQuantity(tableToken: string, orderId: number, itemId: number, quantity: number, sessionId?: string): Observable<any> {
-    let url = `${this.apiUrl}/menu/${tableToken}/order/${orderId}/items/${itemId}`;
-    if (sessionId) {
-      url += `?session_id=${encodeURIComponent(sessionId)}`;
-    }
-    return this.http.put(url, { quantity });
+  updateOrderItemQuantity(tableToken: string, orderId: number, itemId: number, quantity: number, sessionId?: string, qrAccess?: string, staffAccess?: string): Observable<any> {
+    return this.http.put(`${this.apiUrl}/menu/${tableToken}/order/${orderId}/items/${itemId}`, { quantity },
+      { params: this.customerOrderEditParams(sessionId, qrAccess, staffAccess) });
   }
 
   cancelOrder(tableToken: string, orderId: number, sessionId?: string, qrAccess?: string, staffAccess?: string): Observable<any> {
+    return this.http.delete(`${this.apiUrl}/menu/${tableToken}/order/${orderId}`,
+      { params: this.customerOrderEditParams(sessionId, qrAccess, staffAccess) });
+  }
+
+  private customerOrderEditParams(sessionId?: string, qrAccess?: string, staffAccess?: string): HttpParams {
     let params = new HttpParams();
     if (sessionId) params = params.set('session_id', sessionId);
     if (qrAccess) params = params.set('qr_access', qrAccess);
     if (staffAccess) params = params.set('staff_access', staffAccess);
-    return this.http.delete(`${this.apiUrl}/menu/${tableToken}/order/${orderId}`, { params });
+    return params;
   }
 
   // Restaurant staff endpoints
@@ -2941,7 +2934,7 @@ export class ApiService {
     orderId: number,
     tableToken: string,
     redirectPath?: string | null,
-    access?: { qrAccess?: string | null; staffAccess?: string | null },
+    access?: { qrAccess?: string | null; staffAccess?: string | null; refreshLink?: boolean },
   ): Observable<{ checkout_url?: string; hitpay_payment_request_id?: string; status?: 'payable' | 'paid'; order_id: number }> {
     return this.http.post<{
       checkout_url?: string;
@@ -2954,6 +2947,7 @@ export class ApiService {
         redirect_path: redirectPath ?? null,
         qr_access: access?.qrAccess,
         staff_access: access?.staffAccess,
+        refresh_link: access?.refreshLink || undefined,
       }
     );
   }

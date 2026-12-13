@@ -161,6 +161,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   paymentOptionsStep = signal<'choose' | 'success'>('choose');
   paymentRequestSending = signal(false);
   hitPayCheckoutError = signal<string | null>(null);
+  orderEditError = signal<string | null>(null);
   hitPayConfirmedOrder = signal<number | null>(null);
   paymentRequestSuccess = signal(false);
 
@@ -297,6 +298,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.paymentOptionsStep.set('choose');
     this.paymentRequestSending.set(false);
     this.hitPayCheckoutError.set(null);
+    this.orderEditError.set(null);
     this.hitPayConfirmedOrder.set(null);
     this.paymentRequestSuccess.set(false);
 
@@ -1321,7 +1323,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   // ============================================
   // ORDER STORAGE
   // ============================================
-  loadStoredOrders(checkoutOrderId?: number) {
+  loadStoredOrders(checkoutOrderId?: number, afterLoad?: () => void) {
     // Fetch the table's active shared order from the backend.
     // The backend returns the order linked to table.active_order_id,
     // which is the single shared order for the current table session.
@@ -1368,9 +1370,11 @@ export class MenuComponent implements OnInit, OnDestroy {
           this.placedOrders.set([]);
           this.saveOrders();
         }
+        afterLoad?.();
       },
       error: () => {
         this.loadFromLocalStorageFallback();
+        afterLoad?.();
       }
     });
   }
@@ -1403,74 +1407,50 @@ export class MenuComponent implements OnInit, OnDestroy {
   }
 
   cancelOrder(orderId: number) {
+    if (this.paymentRequestSending()) return;
     if (!confirm('Are you sure you want to cancel this entire order?')) {
       return;
     }
 
+    this.paymentRequestSending.set(true);
+    this.orderEditError.set(null);
     this.api.cancelOrder(this.tableToken, orderId, this.sessionId, this.qrAccess ?? undefined, this.staffAccess ?? undefined).subscribe({
       next: () => {
-        this.placedOrders.set([]);
-        localStorage.removeItem(`orders_${this.tableToken}`);
-        alert('Order cancelled');
+        this.finishOrderEdit();
       },
-      error: (err) => {
-        const errorMsg = err.error?.detail || 'Failed to cancel order';
-        if (errorMsg.includes('delivered')) {
-          alert('Cannot cancel order with delivered items');
-        } else if (errorMsg.includes('preparing') || errorMsg.includes('ready')) {
-          alert('Cannot cancel order with items that are being prepared or ready');
-        } else {
-          alert(errorMsg);
-        }
-      }
+      error: (err) => this.finishOrderEdit(err.error?.detail ?? 'Could not cancel this order.'),
     });
   }
 
   removeItemFromOrder(orderId: number, itemId: number) {
-    if (!confirm('Are you sure you want to remove this item from your order?')) {
-      return;
-    }
-
-    const currentOrder = this.placedOrders().find(o => o.id === orderId);
-    const itemToRemove = currentOrder?.items.find(item => item.itemId === itemId);
-    const productId = itemToRemove?.product.id;
-
-    this.api.removeOrderItem(this.tableToken, orderId, itemId, this.sessionId).subscribe({
-      next: () => {
-        this.loadStoredOrders();
-        if (productId) {
-          this.cart.update(items => items.filter(i => i.product.id !== productId));
-        }
-      },
-      error: (err) => {
-        const errorMsg = err.error?.detail || 'Failed to remove item';
-        if (errorMsg.includes('delivered')) {
-          alert('Cannot remove items that have already been delivered');
-        } else {
-          alert(errorMsg);
-        }
-      }
+    if (this.paymentRequestSending()) return;
+    this.paymentRequestSending.set(true);
+    this.orderEditError.set(null);
+    this.api.removeOrderItem(this.tableToken, orderId, itemId, this.sessionId, undefined,
+      this.qrAccess ?? undefined, this.staffAccess ?? undefined).subscribe({
+      next: () => this.finishOrderEdit(),
+      error: (err) => this.finishOrderEdit(err.error?.detail ?? 'Could not remove this item.'),
     });
   }
 
   updateItemQuantity(orderId: number, itemId: number, quantity: number) {
+    if (this.paymentRequestSending()) return;
     if (quantity <= 0) {
       alert('Quantity must be at least 1');
       return;
     }
-    this.api.updateOrderItemQuantity(this.tableToken, orderId, itemId, quantity, this.sessionId).subscribe({
-      next: () => {
-        this.loadStoredOrders();
-      },
-      error: (err) => {
-        const errorMsg = err.error?.detail || 'Failed to update quantity';
-        if (errorMsg.includes('preparing') || errorMsg.includes('ready') || errorMsg.includes('delivered')) {
-          alert('Cannot modify items that are being prepared, ready, or delivered');
-        } else {
-          alert(errorMsg);
-        }
-      }
+    this.paymentRequestSending.set(true);
+    this.orderEditError.set(null);
+    this.api.updateOrderItemQuantity(this.tableToken, orderId, itemId, quantity, this.sessionId,
+      this.qrAccess ?? undefined, this.staffAccess ?? undefined).subscribe({
+      next: () => this.finishOrderEdit(),
+      error: (err) => this.finishOrderEdit(err.error?.detail ?? 'Could not update this item.'),
     });
+  }
+
+  private finishOrderEdit(detail?: string | { message?: string }): void {
+    this.orderEditError.set(typeof detail === 'string' ? detail : detail?.message ?? null);
+    this.loadStoredOrders(undefined, () => this.paymentRequestSending.set(false));
   }
 
   // ============================================
@@ -1483,6 +1463,9 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.paymentRequestSuccess.set(false);
     this.hitPayCheckoutError.set(null);
     this.showPaymentOptions.set(true);
+    if (order.paymentBeforePrep && (order.onlineCheckoutStarted || this.customerOnlinePaymentEnabled())) {
+      this.selectPayHitPay();
+    }
   }
 
   // --- Payment options handlers ---
@@ -1491,7 +1474,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.selectPayHitPay();
   }
 
-  selectPayHitPay() {
+  selectPayHitPay(refreshLink = false) {
     if (!this.currentOrderId || !this.tableToken || this.paymentRequestSending()) return;
     if (!this.customerOnlinePaymentEnabled() && !this.hasExistingHitPayCheckout()) {
       if (!this.paymentBeforePrep()) {
@@ -1502,7 +1485,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.paymentRequestSending.set(true);
     this.hitPayCheckoutError.set(null);
     this.api.createHitPayPaymentRequest(this.currentOrderId, this.tableToken, null, {
-      qrAccess: this.qrAccess, staffAccess: this.staffAccess,
+      qrAccess: this.qrAccess, staffAccess: this.staffAccess, refreshLink,
     }).subscribe({
       next: (res) => {
         if (res.status === 'paid') {

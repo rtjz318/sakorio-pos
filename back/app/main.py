@@ -14466,6 +14466,7 @@ class HitPayPaymentRequestCreate(_BaseModel):
     qr_access: str | None = None
     staff_access: str | None = None
     check_only: bool = False
+    refresh_link: bool = False
 
 
 @app.post("/menu/{table_token}/call-waiter")
@@ -16018,6 +16019,14 @@ def reset_item_status(
     }
 
 
+def _lock_paid_first_table_for_staff_edit(session: Session, order_id: int, tenant_id: int) -> models.Table | None:
+    # Match the table -> order lock order used by customer edits and order submission.
+    return session.exec(select(models.Table).join(models.Order, models.Order.table_id == models.Table.id).where(
+        models.Order.id == order_id, models.Order.tenant_id == tenant_id,
+        models.Order.payment_before_prep.is_(True), models.Table.tenant_id == tenant_id,
+    ).with_for_update(of=models.Table)).first()
+
+
 @app.put("/orders/{order_id}/items/{item_id}/cancel")
 def cancel_order_item_staff(
     order_id: int,
@@ -16027,6 +16036,7 @@ def cancel_order_item_staff(
     session: Session = Depends(get_session)
 ) -> dict:
     """Cancel order item (restaurant staff) - requires reason if item is ready."""
+    table = _lock_paid_first_table_for_staff_edit(session, order_id, current_user.tenant_id)
     order = session.exec(
         select(models.Order).where(
             models.Order.id == order_id,
@@ -16038,7 +16048,6 @@ def cancel_order_item_staff(
         raise HTTPException(status_code=404, detail="Order not found")
     if order.refund_basis and _order_is_settled(order):
         raise HTTPException(409, "Paid receipt lines are fixed. Use Receipts to refund and notify the kitchen separately.")
-    _guard_frozen_paid_first_order(order)
     
     item = session.exec(
         select(models.OrderItem).where(
@@ -16061,6 +16070,7 @@ def cancel_order_item_staff(
             detail="Reason is required when cancelling ready items (required for tax reporting)"
         )
     
+    _close_hitpay_before_draft_change(session, order, table)
     # Cancel item (soft delete)
     item.removed_by_customer = False  # Removed by staff, not customer
     item.removed_by_user_id = current_user.id
@@ -16075,6 +16085,7 @@ def cancel_order_item_staff(
     all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).all()
     if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
         order.status = compute_order_status_from_items(all_items)
+    _release_empty_paid_first_draft(session, order, table, all_items)
     
     session.add(order)
     session.commit()
@@ -16111,6 +16122,7 @@ def update_order_item_staff(
     session: Session = Depends(get_session)
 ) -> dict:
     """Update order item (restaurant staff) - can modify any item except delivered."""
+    table = _lock_paid_first_table_for_staff_edit(session, order_id, current_user.tenant_id)
     order = session.exec(
         select(models.Order).where(
             models.Order.id == order_id,
@@ -16120,7 +16132,6 @@ def update_order_item_staff(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    _guard_frozen_paid_first_order(order)
     if order.paid_at is not None or order.status in (
         models.OrderStatus.paid,
         models.OrderStatus.cancelled,
@@ -16144,6 +16155,9 @@ def update_order_item_staff(
     if item.status == models.OrderItemStatus.delivered:
         raise HTTPException(status_code=400, detail="Cannot modify delivered items")
     
+    normalized_modifiers = (validate_and_normalize_line_modifiers(item_update.line_modifiers)
+                            if item_update.line_modifiers is not None else None)
+    _close_hitpay_before_draft_change(session, order, table)
     # Update item
     if item_update.quantity is not None:
         if item_update.quantity <= 0:
@@ -16162,8 +16176,8 @@ def update_order_item_staff(
         item.modified_by_user_id = current_user.id
         item.modified_at = datetime.now(timezone.utc)
 
-    if item_update.line_modifiers is not None:
-        norm_lm, lm_summary = validate_and_normalize_line_modifiers(item_update.line_modifiers)
+    if normalized_modifiers is not None:
+        norm_lm, lm_summary = normalized_modifiers
         item.line_modifiers = norm_lm
         item.line_modifiers_summary = lm_summary
         item.modified_by_user_id = current_user.id
@@ -16175,6 +16189,7 @@ def update_order_item_staff(
     all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).all()
     if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
         order.status = compute_order_status_from_items(all_items)
+    _release_empty_paid_first_draft(session, order, table, all_items)
     
     session.add(order)
     session.commit()
@@ -16212,6 +16227,7 @@ def remove_order_item_staff(
     session: Session = Depends(get_session)
 ) -> dict:
     """Remove order item (restaurant staff). Reason required for ready/delivered items (audit/tax)."""
+    table = _lock_paid_first_table_for_staff_edit(session, order_id, current_user.tenant_id)
     order = session.exec(
         select(models.Order).where(
             models.Order.id == order_id,
@@ -16221,7 +16237,6 @@ def remove_order_item_staff(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    _guard_frozen_paid_first_order(order)
     if order.paid_at is not None or order.status in (
         models.OrderStatus.paid,
         models.OrderStatus.cancelled,
@@ -16249,6 +16264,7 @@ def remove_order_item_staff(
                 detail="Reason is required when removing ready or delivered items (for audit and tax reporting)"
             )
     
+    _close_hitpay_before_draft_change(session, order, table)
     # Soft delete
     item.removed_by_customer = False
     item.removed_by_user_id = current_user.id
@@ -16263,6 +16279,7 @@ def remove_order_item_staff(
     all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).all()
     if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
         order.status = compute_order_status_from_items(all_items)
+    _release_empty_paid_first_draft(session, order, table, all_items)
     
     session.add(order)
     session.commit()
@@ -16303,10 +16320,12 @@ def remove_order_item(
     item_id: int,
     session_id: str | None = Query(None, description="Session identifier for order validation"),
     reason: str | None = Query(None, description="Optional reason for removal"),
+    qr_access: str | None = None,
+    staff_access: str | None = None,
     session: Session = Depends(get_session)
 ) -> dict:
     """Remove item from order (soft delete - customer)."""
-    table = session.exec(select(models.Table).where(models.Table.token == table_token)).first()
+    table = session.exec(select(models.Table).where(models.Table.token == table_token).with_for_update()).first()
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
     
@@ -16314,14 +16333,11 @@ def remove_order_item(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.table_id == table.id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.payment_before_prep:
-        raise HTTPException(status_code=409, detail="Paid-first rounds cannot be edited from this link.")
-    
     # Security: Validate that order belongs to this session
     # If order has a session_id, request must provide matching session_id
     if order.session_id and order.session_id != session_id:
@@ -16336,6 +16352,10 @@ def remove_order_item(
     
     if not item:
         raise HTTPException(status_code=404, detail="Order item not found")
+    if order.payment_before_prep:
+        _require_customer_draft_access(table, order, qr_access, staff_access)
+        if not _order_item_is_active(item) or item.status != models.OrderItemStatus.pending:
+            raise HTTPException(409, "This item is no longer editable.")
     
     # Validation: Cannot remove items that are already being prepared or delivered
     if item.status in [models.OrderItemStatus.delivered, models.OrderItemStatus.preparing, models.OrderItemStatus.ready]:
@@ -16349,6 +16369,7 @@ def remove_order_item(
             detail=f"Cannot remove items that are {status_label}. Only pending items can be removed."
         )
     
+    _close_hitpay_before_draft_change(session, order, table)
     # Soft delete: Mark as removed (NEVER actually delete)
     item.removed_by_customer = True
     item.removed_at = datetime.now(timezone.utc)
@@ -16361,6 +16382,7 @@ def remove_order_item(
     all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).all()
     if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
         order.status = compute_order_status_from_items(all_items)
+    _release_empty_paid_first_draft(session, order, table, all_items)
     
     session.add(order)
     session.commit()
@@ -16398,10 +16420,12 @@ def update_order_item_quantity(
     item_id: int,
     item_update: models.OrderItemUpdate,
     session_id: str | None = Query(None, description="Session identifier for order validation"),
+    qr_access: str | None = None,
+    staff_access: str | None = None,
     session: Session = Depends(get_session)
 ) -> dict:
     """Update order item quantity (customer)."""
-    table = session.exec(select(models.Table).where(models.Table.token == table_token)).first()
+    table = session.exec(select(models.Table).where(models.Table.token == table_token).with_for_update()).first()
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
     
@@ -16409,14 +16433,11 @@ def update_order_item_quantity(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.table_id == table.id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.payment_before_prep:
-        raise HTTPException(status_code=409, detail="Paid-first rounds cannot be edited from this link.")
-    
     # Security: Validate that order belongs to this session
     # If order has a session_id, request must provide matching session_id
     if order.session_id and order.session_id != session_id:
@@ -16431,6 +16452,10 @@ def update_order_item_quantity(
     
     if not item:
         raise HTTPException(status_code=404, detail="Order item not found")
+    if order.payment_before_prep:
+        _require_customer_draft_access(table, order, qr_access, staff_access)
+        if not _order_item_is_active(item) or item.status != models.OrderItemStatus.pending:
+            raise HTTPException(409, "This item is no longer editable.")
     
     # Validation: Cannot modify items that are already being prepared or delivered
     if item.status in [models.OrderItemStatus.delivered, models.OrderItemStatus.preparing, models.OrderItemStatus.ready]:
@@ -16444,6 +16469,9 @@ def update_order_item_quantity(
             detail=f"Cannot modify items that are {status_label}. Only pending items can be modified."
         )
     
+    if item_update.quantity == item.quantity:
+        return {"status": "unchanged", "order_id": order.id, "item_id": item.id, "new_quantity": item.quantity}
+    _close_hitpay_before_draft_change(session, order, table)
     # If quantity is 0, remove item (soft delete)
     if item_update.quantity <= 0:
         item.removed_by_customer = True
@@ -16458,6 +16486,7 @@ def update_order_item_quantity(
     all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).all()
     if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
         order.status = compute_order_status_from_items(all_items)
+    _release_empty_paid_first_draft(session, order, table, all_items)
     
     session.add(order)
     session.commit()
@@ -16513,17 +16542,7 @@ def cancel_order(
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.payment_before_prep:
-        if not _has_valid_table_access(table_token, staff_access=staff_access, qr_access=qr_access):
-            raise HTTPException(status_code=403, detail="Scan your table QR again before cancelling.")
-        if not _awaiting_prep_release(order) or _order_is_settled(order) or table.active_order_id != order.id:
-            raise HTTPException(status_code=409, detail="This round cannot be cancelled here.")
-        if order.hitpay_checkout_started_at:
-            tenant = session.get(models.Tenant, order.tenant_id)
-            if not tenant:
-                raise HTTPException(status_code=404, detail="Restaurant not found")
-            payment = _verify_paid_first_hitpay(session, tenant, order)
-            if not _paid_first_hitpay_matches(payment, tenant, order) or not _hitpay_closed_unpaid(payment):
-                raise HTTPException(status_code=409, detail="Online checkout is still payable or paid. Check with staff before trying again.")
+        _require_customer_draft_access(table, order, qr_access, staff_access)
     
     # Security: Validate that order belongs to this session
     # If order has a session_id, request must provide matching session_id
@@ -16546,6 +16565,7 @@ def cancel_order(
         else:
             raise HTTPException(status_code=400, detail="Cannot cancel order with items that are being prepared. Only pending items can be cancelled.")
     
+    _close_hitpay_before_draft_change(session, order, table, keep_history=True)
     # Soft delete: Mark order and all items as cancelled
     order.status = models.OrderStatus.cancelled
     order.cancelled_at = datetime.now(timezone.utc)
@@ -16943,13 +16963,94 @@ def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: mo
 
 
 def _hitpay_closed_unpaid(payment: dict) -> bool:
-    payments = payment.get("payments")
     return (
         str(payment.get("status") or "").lower() in {"expired", "canceled", "cancelled", "inactive"}
-        and isinstance(payments, list)
-        and all(isinstance(charge, dict) and str(charge.get("status") or "").lower()
-                in {"failed", "canceled", "cancelled", "void"} for charge in payments)
+        and _hitpay_no_unresolved_attempts(payment)
     )
+
+
+def _hitpay_no_unresolved_attempts(payment: dict) -> bool:
+    payments = payment.get("payments")
+    return isinstance(payments, list) and all(
+        isinstance(charge, dict) and str(charge.get("status") or "").lower() in {"failed", "canceled", "cancelled", "void"}
+        for charge in payments
+    )
+
+
+def _require_customer_draft_access(table: models.Table, order: models.Order, qr_access: str | None,
+                                   staff_access: str | None) -> None:
+    if not _has_valid_table_access(table.token, staff_access=staff_access, qr_access=qr_access):
+        raise HTTPException(403, "Scan your table QR again to edit this order.")
+    if (order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id
+            or order.deleted_at or order.status == models.OrderStatus.cancelled
+            or not _awaiting_prep_release(order) or _order_is_settled(order)):
+        raise HTTPException(409, "This order is no longer editable.")
+
+
+def _release_empty_paid_first_draft(session: Session, order: models.Order, table: models.Table | None,
+                                    items: list[models.OrderItem]) -> None:
+    if not order.payment_before_prep or table is None or table.active_order_id != order.id:
+        return
+    if not any(_order_item_is_active(item) for item in items):
+        order.status = models.OrderStatus.cancelled
+        order.cancelled_at = datetime.now(timezone.utc)
+        table.active_order_id = None
+        session.add(table)
+
+
+def _close_hitpay_before_draft_change(session: Session, order: models.Order, table: models.Table | None,
+                                      *, keep_history: bool = False) -> None:
+    """With the order locked, close its old amount at HitPay before saving edits."""
+    if not order.payment_before_prep:
+        return
+    if (_order_is_settled(order) or not _awaiting_prep_release(order) or order.deleted_at
+            or order.status == models.OrderStatus.cancelled or not table or not table.is_active
+            or table.active_order_id != order.id or table.tenant_id != order.tenant_id):
+        raise HTTPException(409, "This order is no longer editable.")
+    if not order.hitpay_checkout_started_at:
+        return
+    tenant = session.get(models.Tenant, order.tenant_id)
+    api_key = _tenant_hitpay_api_key(tenant)
+    if not tenant or not api_key:
+        raise _paid_first_checkout_review(order)
+    mode = _hitpay_mode(tenant)
+    try:
+        request_id = order.hitpay_payment_request_id or _hitpay_find_payment_request(
+            api_key=api_key, mode=mode, reference=_hitpay_checkout_reference(order),
+        )
+        if not request_id:
+            raise _paid_first_checkout_review(order)
+        payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=mode, request_id=request_id)
+        if (not isinstance(payment, dict) or payment.get("id") != request_id
+                or not _paid_first_hitpay_matches(payment, tenant, order)):
+            raise _paid_first_checkout_review(order)
+        if _hitpay_status_is_paid(payment):
+            order.hitpay_payment_request_id = request_id
+            _settle_paid_first_hitpay(session, tenant, order, table, verified_payment=payment)
+            raise HTTPException(409, "Payment already completed. Your order was not changed.")
+        if not _hitpay_closed_unpaid(payment):
+            if (str(payment.get("status") or "").lower() not in {"pending", "failed"}
+                    or not _hitpay_no_unresolved_attempts(payment)):
+                raise _paid_first_checkout_review(order)
+            response = requests.delete(f"{_hitpay_api_base(mode)}/payment-requests/{quote(request_id, safe='')}",
+                                       headers=_hitpay_headers(api_key), timeout=10, allow_redirects=False)
+            response.raise_for_status()
+            outcome = response.json()
+            if not isinstance(outcome, dict) or outcome.get("success") is not True:
+                raise _paid_first_checkout_review(order)
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("HitPay could not close checkout before order change: order=%s status=%s",
+                       order.id, getattr(getattr(exc, "response", None), "status_code", None))
+        raise _paid_first_checkout_review(order) from exc
+    if keep_history:
+        order.hitpay_payment_request_id = request_id
+        return
+    order.hitpay_checkout_reference = f"pos-order-{order.id}-{uuid4().hex}"
+    order.hitpay_payment_request_id = None
+    order.hitpay_checkout_url = None
+    order.hitpay_checkout_started_at = None
+    order.hitpay_expected_cents = None
+    order.hitpay_expected_currency = None
 
 
 def _hitpay_hosted_checkout_url(value: Any, mode: str) -> str | None:
@@ -17090,6 +17191,10 @@ def create_hitpay_payment_request(
         if order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id or order.deleted_at or order.status == models.OrderStatus.cancelled:
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
         if order.hitpay_checkout_started_at:
+            stored_url = _hitpay_hosted_checkout_url(order.hitpay_checkout_url, _hitpay_mode(tenant))
+            if not check_only and not (payment_request and payment_request.refresh_link) and order.hitpay_payment_request_id and stored_url:
+                return {"status": "payable", "checkout_url": stored_url,
+                        "hitpay_payment_request_id": order.hitpay_payment_request_id, "order_id": order.id}
             recovered = _recover_paid_first_checkout(session, tenant, order, table)
             if check_only or recovered["status"] != "expired":
                 if check_only:

@@ -161,6 +161,9 @@
         <span>{{ 'ORDERS.ORDER_ID' | translate }} {{ paidOrderId }}</span>
       </div>
     }
+    @if (orderEditError(); as editError) {
+      <div class="payment-option-notice" role="alert">{{ editError }}</div>
+    }
     @if (placedOrders().length > 0) {
     <section class="customer-orders-section" aria-label="Your orders">
       <h2 class="customer-orders-heading">{{ 'MENU.CURRENT_ORDER' | translate }}</h2>
@@ -189,10 +192,10 @@
             <div class="order-item-row">
               <div class="item-status-dot" [class]="'status-' + (item.status || 'pending')"></div>
               <span class="item-qty-badge">
-                @if (!isPaid() && !order.paymentBeforePrep && item.status === 'pending' && item.itemId) {
+                @if (canCancelOrder(order) && item.status === 'pending' && item.itemId) {
                 <input type="number" [value]="item.quantity"
                   (change)="updateItemQuantity(order.id, item.itemId!, +$any($event.target).value)" min="1"
-                  class="quantity-input" />
+                  class="quantity-input" [disabled]="paymentRequestSending()" [attr.aria-label]="item.product.name" />
                 } @else {
                 {{ item.quantity }}×
                 }
@@ -209,8 +212,8 @@
                 {{ getItemStatusLabel(item.status) }}
               </span>
               }
-              @if (!isPaid() && !order.paymentBeforePrep && item.itemId && item.status === 'pending') {
-              <button class="remove-item-btn" (click)="removeItemFromOrder(order.id, item.itemId!)" title="Remove item">
+              @if (canCancelOrder(order) && item.itemId && item.status === 'pending') {
+              <button class="remove-item-btn" (click)="removeItemFromOrder(order.id, item.itemId!)" title="Remove item" [disabled]="paymentRequestSending()">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M18 6L6 18M6 6l12 12" />
                 </svg>
@@ -854,8 +857,8 @@
 
         @if (paymentOptionsStep() === 'choose') {
         <div class="modal-header-row">
-          <h3 class="modal-title">{{ 'PAYMENTS.HOW_TO_PAY' | translate }}</h3>
-          <button class="close-btn" (click)="closePaymentOptions()">
+          <h3 class="modal-title">{{ (paymentBeforePrep() ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.HOW_TO_PAY') | translate }}</h3>
+          <button class="close-btn" (click)="closePaymentOptions()" [attr.aria-label]="'COMMON.CLOSE' | translate">
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M18 6L6 18M6 6l12 12" />
             </svg>
@@ -899,6 +902,9 @@
             </svg>
             }
           </button>
+          @if (hasExistingHitPayCheckout() && !paymentRequestSending()) {
+            <button type="button" class="btn-secondary" (click)="selectPayHitPay(true)">Refresh expired link</button>
+          }
           } @else {
           <div class="payment-option-notice" role="status">
             <strong>{{ 'PAYMENTS.ONLINE_PAYMENT_UNAVAILABLE' | translate }}</strong>

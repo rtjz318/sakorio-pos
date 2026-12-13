@@ -166,7 +166,6 @@ async function verifyPendingCustomerOrder(browser) {
   await tracker.getByRole('button', { name: 'Pay with HitPay' }).click();
   const payment = page.locator('.payment-options-sheet');
   const pay = payment.getByRole('button', { name: /Pay with HitPay/ });
-  await pay.click();
   await payment.getByRole('alert').filter({ hasText: 'Ask staff to check HitPay' }).waitFor();
   await pay.click();
   await page.getByRole('status').filter({ hasText: /Paid.*41/s }).waitFor();
@@ -205,11 +204,33 @@ async function verifyFreshCustomerCheckout(browser) {
   await page.getByRole('button', { name: `Add ${tea.name} to cart`, exact: true }).first().click();
   await page.getByRole('button', { name: 'Review current cart' }).click();
   await page.locator('.cart-expanded-content').getByRole('button', { name: 'Pay with HitPay' }).click();
-  await page.locator('.payment-options-sheet').getByRole('button', { name: /Pay with HitPay/ }).click();
   await page.getByRole('heading', { name: 'Simulated hosted checkout' }).waitFor();
   assert.equal(creates, 1);
   assert.equal(linkRequests, 1);
   console.log('PASS UX-C06 customer: fresh cart submits one draft and opens hosted checkout');
+  await page.close();
+}
+
+async function verifyCustomerEditsUnpaidOrder(browser) {
+  const page = await pageFor(browser, { width: 390, height: 844 }, true);
+  let draft = { ...pendingBill, items: [...pendingBill.items,
+    { id: 2, product_id: tea.id, product_name: tea.name, price_cents: tea.price_cents, quantity: 1, status: 'pending' }] };
+  let removed = 0;
+  await page.route('**/api/menu/qa-table/order?*', route => route.fulfill({ json: { order: draft } }));
+  await page.route('**/api/menu/qa-table/order/41/items/2?*', route => {
+    assert.equal(route.request().method(), 'DELETE');
+    assert.equal(new URL(route.request().url()).searchParams.get('qr_access'), 'local-fixture');
+    removed++;
+    draft = { ...pendingBill, online_checkout_started: false };
+    return route.fulfill({ json: { status: 'item_removed', order_id: 41, items_remaining: 1 } });
+  });
+  await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
+  const tracker = page.getByRole('region', { name: 'Your orders' });
+  await tracker.locator('.order-item-row').filter({ hasText: tea.name }).getByRole('button', { name: 'Remove item' }).click();
+  await tracker.locator('.order-item-row').filter({ hasText: tea.name }).waitFor({ state: 'detached' });
+  assert.equal(removed, 1);
+  await tracker.getByRole('button', { name: 'Pay with HitPay' }).waitFor();
+  console.log('PASS UX-C11 customer: remove an unpaid item with no extra prompt; remaining order is payable');
   await page.close();
 }
 
@@ -329,6 +350,7 @@ async function verifyStaffPaymentReturn(browser) {
     }
     await verifyPendingCustomerOrder(browser);
     await verifyFreshCustomerCheckout(browser);
+    await verifyCustomerEditsUnpaidOrder(browser);
     await verifyUnavailableCustomerTable(browser);
     await verifyStaffPaymentReturn(browser);
   } finally { await browser.close(); }

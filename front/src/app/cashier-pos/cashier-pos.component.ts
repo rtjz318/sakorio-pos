@@ -1593,6 +1593,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           [disabled]="!canSubmitCart()">
                           {{ processingCheckout() ? 'Working...' : checkoutPrimaryActionText() }}
                         </button>
+                        @if (payableLiveBillOrder()?.online_checkout_started) {
+                          <button type="button" class="btn btn-ghost btn-sm" (click)="submitCart('hitpay', true)" [disabled]="!canSubmitCart()">
+                            Refresh expired link
+                          </button>
+                        }
                       </div>
                     }
                   </div>
@@ -8137,7 +8142,7 @@ export class CashierPosComponent {
     return false;
   }
 
-  async submitCart(mode: PosCheckoutMode): Promise<void> {
+  async submitCart(mode: PosCheckoutMode, refreshHitPayLink = false): Promise<void> {
     if (this.processingCheckout()) return;
     const table = this.cartBoundTable() || this.effectiveCheckoutTable();
     if (!table?.id) {
@@ -8236,6 +8241,7 @@ export class CashierPosComponent {
             orderId,
             access.table_token,
             this.buildCashierHitPayReturnPath(table.id, orderId),
+            { refreshLink: refreshHitPayLink },
           ).pipe(timeout(25000)),
         );
         if (payment.status === 'paid') {

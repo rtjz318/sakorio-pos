@@ -74,9 +74,10 @@ class TestPaidFirstOrders(PgClientTestCase):
     def _take_cash(self, order_id):
         return self.client.put(f"/orders/{order_id}/mark-paid", json={"payment_method": "cash"}, headers=self.headers)
 
-    def _checkout(self, order_id, access=True):
+    def _checkout(self, order_id, access=True, refresh=False):
         return self.client.post(f"/orders/{order_id}/create-hitpay-payment-request",
-                                params={"table_token": self.token}, json={"qr_access": self.qr} if access else {})
+                                params={"table_token": self.token},
+                                json={"qr_access": self.qr, "refresh_link": refresh} if access else {})
 
     def _confirm(self, order_id):
         return self.client.post(f"/orders/{order_id}/confirm-hitpay-payment", params={"table_token": self.token})
@@ -129,6 +130,9 @@ class TestPaidFirstOrders(PgClientTestCase):
         checkout = {"id": "req-paid-first", "url": HOSTED_URL}
         with patch.object(main, "_hitpay_create_payment_request", return_value=checkout) as create:
             self.assertEqual(self._checkout(order_id).status_code, 200)
+            with patch.object(main, "_hitpay_retrieve_payment_request", side_effect=requests.Timeout) as verify:
+                self.assertEqual(self._checkout(order_id).json()["checkout_url"], HOSTED_URL)
+                verify.assert_not_called()
             provider = self._provider_payment(order_id)
             with patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "status": "pending", "payments": []}):
                 self.assertEqual(self._checkout(order_id).status_code, 200)
@@ -248,10 +252,10 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(result.json(), {"status": "expired", "order_id": order_id})
             create.assert_called_once()
             retrieve.return_value = {**expired, "payments": [{"status": "pending"}]}
-            self.assertEqual(self._checkout(order_id).status_code, 409)
+            self.assertEqual(self._checkout(order_id, refresh=True).status_code, 409)
             create.assert_called_once()
             retrieve.return_value = expired
-            result = self._checkout(order_id)
+            result = self._checkout(order_id, refresh=True)
             self.assertEqual(result.status_code, 200, result.text)
             self.assertEqual(result.json()["hitpay_payment_request_id"], new_link["id"])
         order = self.session.get(models.Order, order_id, populate_existing=True)
@@ -330,6 +334,74 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(late.status_code, 409, late.text)
         self.assertEqual(self._prep_jobs(order_id), [])
         self.assertEqual(self._prep_jobs(next_order), [])
+
+    def test_unpaid_item_edit_closes_link_and_reprices_same_order(self):
+        order_id = self._draft()
+        item = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).one()
+        pending = {**self._provider_payment(order_id), "status": "pending", "payments": []}
+        deleted = requests.Response()
+        deleted.status_code = 200
+        deleted._content = b'{"success":true}'
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=[
+                  {"id": pending["id"], "url": HOSTED_URL}, {"id": "replacement", "url": HOSTED_URL},
+              ]) as create, patch.object(main, "_hitpay_retrieve_payment_request", return_value=pending),
+              patch.object(main.requests, "delete", return_value=deleted) as close):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            path = f"/menu/{self.token}/order/{order_id}/items/{item.id}"
+            self.assertEqual(self.client.put(path, json={"quantity": 1}).status_code, 403)
+            close.assert_not_called()
+            changed = self.client.put(path, json={"quantity": 1}, params={"qr_access": self.qr})
+            self.assertEqual(changed.status_code, 200, changed.text)
+            self.assertEqual(changed.json()["new_total_cents"], 1280)
+            close.assert_called_once()
+            self.assertEqual(self._checkout(order_id).json()["hitpay_payment_request_id"], "replacement")
+            self.assertEqual(create.call_args.kwargs["amount_cents"], 1280)
+        self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_paid_race_keeps_item_and_settles_original_once(self):
+        order_id = self._draft()
+        provider = self._provider_payment(order_id)
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider),
+              patch.object(main.requests, "delete") as close):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            item = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).one()
+            result = self.client.delete(f"/orders/{order_id}/items/{item.id}", headers=self.headers)
+            self.assertEqual(result.status_code, 409, result.text)
+            self.assertEqual(self._checkout(order_id).json()["status"], "paid")
+            close.assert_not_called()
+        self.assertFalse(self.session.get(models.OrderItem, item.id, populate_existing=True).removed_by_customer)
+        self.assertEqual(len(self._prep_jobs(order_id)), 2)
+
+    def test_customer_cancel_closes_pending_link_but_not_an_in_flight_charge(self):
+        order_id = self._draft()
+        provider = {**self._provider_payment(order_id), "status": "pending"}
+        deleted = requests.Response()
+        deleted.status_code = 200
+        deleted._content = b'{"success":true}'
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "payments": [{"status": "pending"}]}) as retrieve,
+              patch.object(main.requests, "delete", return_value=deleted) as close):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            path = f"/menu/{self.token}/order/{order_id}"
+            self.assertEqual(self.client.delete(path, params={"qr_access": self.qr}).status_code, 409)
+            close.assert_not_called()
+            retrieve.return_value = {**provider, "payments": []}
+            result = self.client.delete(path, params={"qr_access": self.qr})
+            self.assertEqual(result.status_code, 200, result.text)
+            close.assert_called_once()
+        self.assertEqual(self._all_print_jobs(order_id), [])
+        self.assertNotEqual(self._draft(key="new-after-cancel"), order_id)
+
+    def test_last_item_removal_leaves_table_orderable_without_payment(self):
+        order_id = self._draft()
+        item = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).one()
+        response = self.client.delete(f"/menu/{self.token}/order/{order_id}/items/{item.id}",
+                                      params={"qr_access": self.qr})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["items_remaining"], 0)
+        self.assertEqual(self._all_print_jobs(order_id), [])
+        self.assertNotEqual(self._draft(key="new-after-remove"), order_id)
 
     def test_mor_d02_confirmed_terminal_payment_and_served_then_close(self):
         order_id = self._draft(staff=True)

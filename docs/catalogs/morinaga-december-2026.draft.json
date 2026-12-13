@@ -1,0 +1,150 @@
+{
+  "tenant_id_expected": 3,
+  "tenant_name_expected": "Morinaga Ramen Izakaya",
+  "revision": "morinaga-menu-2026-12-13-draft",
+  "status": "dry_run_only_not_an_import_payload",
+  "currency": "SGD",
+  "categories_in_order": ["Ready Quick Bites", "Quick Bites", "Stir Fried Menu", "Deep Fried Menu", "Izakaya Menu", "Ramen", "Dry Noodle Menu", "Drinks"],
+  "printer_1_categories": ["Ramen", "Dry Noodle Menu"],
+  "printer_2_categories": ["Ready Quick Bites", "Quick Bites", "Stir Fried Menu", "Deep Fried Menu", "Izakaya Menu", "Drinks"],
+  "kaedama_enabled": false,
+  "lunch_price": {"timezone": "Asia/Singapore", "start_inclusive": "10:00", "end_exclusive": "16:00", "price_cents": 200, "item_codes": ["DR18", "DR19", "DR20", "DR21", "DR22", "DR24"]},
+  "option_group_layout": ["label", "required", "multiple", "choices_as_label_and_surcharge_cents"],
+  "option_groups": {
+    "noodle_size": ["Noodle size", true, false, [["Regular", 0], ["Large", 100], ["Extra Large", 200]]],
+    "ramen_toppings": ["Additional toppings", false, true, [["Boiled seasoned egg", 200], ["Spring onion", 100], ["Kimchi", 200]]],
+    "half_full": ["Portion", true, false, [["Half", 0], ["Full", 600]]],
+    "gyoza_5_8": ["Portion", true, false, [["5 pcs", 0], ["8 pcs", 300]]],
+    "karaage_2_4": ["Portion", true, false, [["2 pcs", 0], ["4 pcs", 500]]],
+    "ichiro": ["Serving", true, false, [["Glass", 0], ["Bottle (700 ml)", 19000]]],
+    "daiyame": ["Serving", true, false, [["Glass", 0], ["Bottle (900 ml)", 10000]]],
+    "mitake": ["Serving", true, false, [["Glass", 0], ["Bottle (900 ml)", 10900]]],
+    "chill_green": ["Serving", true, false, [["Glass", 0], ["Bottle (720 ml)", 9900]]],
+    "green_tea": ["Temperature", true, false, [["Hot", 0], ["Cold", 0]]],
+    "calpis": ["Mixer", true, false, [["Water", 0], ["Soda", 0]]],
+    "fruit_liquor": ["Serving", true, false, [["On the Rocks", 0], ["With Soda", 0]]]
+  },
+  "row_layout": ["menu_code", "display_name", "base_price_cents", "existing_public_staff_names_in_primary_then_consolidation_order", "option_group_keys"],
+  "food": {
+    "Ready Quick Bites": [
+      ["A1", "A1 Kimchi", 400, ["A1 Kimchi"], []],
+      ["A2", "A2 Takowasa (Octopus with Wasabi)", 600, ["A2 Takowasa"], []],
+      ["A3", "A3 Herring and Herring Roe with Malt", 700, ["A3 Herring and Herring Roe with Malt"], []],
+      ["A4", "A4 Salted Squid", 600, ["A4 Salted Squid"], []],
+      ["A5", "A5 Chanja (Spicy Fermented Cod Entrails)", 500, ["A5 Chanja"], []],
+      ["A6", "A6 Shark Cartilage with Plum Paste", 700, ["A6 Shark Cartilage with Plum Paste"], []],
+      ["A7", "A7 Cucumber with Refreshing Ginger Flavor", 500, ["A13 Cucumber with Refreshing Ginger Flavor"], []],
+      ["A8", "A8 Radish Pickles with Yuzu", 500, ["A14 Radish Pickles with Yuzu"], []]
+    ],
+    "Quick Bites": [
+      ["A9", "A9 Cold Tofu", 500, ["A10 Cold Tofu"], []],
+      ["A10", "A10 Tantan Tofu", 700, ["A11 Tantan Tofu"], []],
+      ["A11", "A11 Boiled Seasoned Egg", 200, ["A12 Boiled Seasoned Egg"], []],
+      ["A12", "A12 Edamame", 600, ["A7 Edamame"], []],
+      ["A13", "A13 Seasoned Bamboo Shoots (Menma)", 600, ["A8 Seasoned Bamboo Shoots (Menma)"], []],
+      ["A14", "A14 Boiled Gyoza Dumplings with Ponzu Sauce (3 pcs)", 600, ["A9 Boiled Gyoza Dumplings with Ponzu Sauce (3 pcs)"], []],
+      ["A15", "A15 Spicy Negi Chashu", 700, ["A15 Spicy Negi Chashu"], []],
+      ["A16", "A16 Aburi (Seared) Chashu (5 Slices)", 800, ["A16 Aburi (Seared) Chashu (5 Slices)"], []]
+    ],
+    "Stir Fried Menu": [
+      ["B1", "B1 Stir-Fried Bean Sprouts", 1200, ["B1 Stir-Fried Bean Sprouts"], []],
+      ["B2", "B2 Mapo Tofu", 900, ["B2 (Half)Mapo Tofu", "B2.5 (Full)Mapo Tofu"], ["half_full"]],
+      ["B3", "B3 Stir-Fried Shrimp with Egg and Wood Ear Mushroom", 900, ["B3 (Half)Stir-Fried Shrimp with Egg", "B3.5 (Full)Stir-Fried Shrimp with Egg"], ["half_full"]],
+      ["B4", "B4 Stir-Fried Pork Hearts with Chives and Bean Sprouts", 900, ["B4 Stir fried pork hearts with chives and bean sprouts (Half)", "B4.5 Stir fried pork hearts with chives and bean sprouts (Full)"], ["half_full"]],
+      ["B5", "B5 Stir-Fried Pork Liver with Chives", 900, ["B5 (Half)Stir-Fried Pork Liver", "B5.5 (Full)Stir-Fried Pork Liver"], ["half_full"]],
+      ["B6", "B6 Pan-Fried Gyoza Dumplings", 900, ["B6 (5pcs)Pan-Fried Gyoza", "B6.5 (8pcs)Pan-Fried Gyoza"], ["gyoza_5_8"]]
+    ],
+    "Deep Fried Menu": [
+      ["C1", "C1 Deep Fried Chicken (Karaage)", 600, ["C1 (2pcs)Deep Fried Chicken", "C1.5 (4pcs)Deep Fried Chicken"], ["karaage_2_4"]],
+      ["C2", "C2 Deep Fried Chicken with Yurinchi Sauce", 700, ["C2 (2pcs)Deep Fried Chicken with Yurinchi Sauce", "C2.5 (4pcs)Deep Fried Chicken with Yurinchi Sauce"], ["karaage_2_4"]],
+      ["C3", "C3 Deep Fried Gyoza Dumplings (3 pcs)", 600, ["C3 (3pcs)Deep Fried Gyoza Dumpling"], []],
+      ["C4", "C4 Shrimp with Mayonnaise Sauce", 1600, ["C4 Shrimp with Mayonnaise Sauce"], []],
+      ["C5", "C5 Shrimp in Chili Sauce", 1600, ["C5 Shrimp in Chili Sauce"], []]
+    ],
+    "Izakaya Menu": [
+      ["D1", "D1 French Fries", 500, ["D1 French Fries"], []],
+      ["D2", "D2 Deep Fried Hokkaido Burdock", 800, ["D2 Deep Fried Hokkaido Burdock"], []],
+      ["D3", "D3 Cream Croquette (2 pcs)", 1000, ["D3 Cream Croquette(2pcs)"], []],
+      ["D4", "D4 Deep Fried Octopus", 1000, ["D4 Deep Fried Octopus"], []],
+      ["D5", "D5 Coarsely Minced Sausages (5 pcs)", 1000, ["D5 Coarsely Minced Sausage"], []],
+      ["D6", "D6 Deep Fried Sweet Shrimp", 1000, ["D6 Deep Fried Sweet Shrimp"], []],
+      ["D7", "D7 Deep Fried Small Fish (Mehikari)", 1200, ["D7 Deep Fried Small Fish Mehikari"], []]
+    ],
+    "Ramen": [
+      ["R1", "R1 Tonkotsu Ramen", 1280, ["Tonkotsu Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R2", "R2 Japanese-style (Wafu) Tonkotsu Ramen", 1280, ["Japanese-style Wafu Tonkotsu Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R3", "R3 KOTTERI Collagen Ramen", 1380, ["KOTTERI Collagen Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R4", "R4 Special Tonkotsu Ramen", 1880, ["Special Tonkotsu Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R5", "R5 Special Japanese-style (Wafu) Tonkotsu Ramen", 1880, ["Special Japanese Style Wafu Tonkotsu Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R6", "R6 Special KOTTERI Collagen Ramen", 1980, ["Special KOTTERI Collagen Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R7", "R7 Tonkotsu Shoyu Ramen", 1280, ["Tonkotsu Shoyu Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R8", "R8 Special Tonkotsu Shoyu Ramen", 1880, ["Special Tonkotsu Shoyu Ramen"], ["noodle_size", "ramen_toppings"]]
+    ],
+    "Dry Noodle Menu": [
+      ["T1", "T1 Tsukemen", 1380, ["Tsukemen"], ["noodle_size"]],
+      ["T2", "T2 Spicy Tsukemen", 1480, ["Spicy Tsukemen"], ["noodle_size"]],
+      ["T3", "T3 Savory Dashi Shoyu Tsukemen", 1480, ["Shoyu Tsukemen"], ["noodle_size"]],
+      ["M1", "M1 Mazesoba Dry Noodles", 1280, ["Mazesoba Dry Noodles"], []]
+    ]
+  },
+  "drinks_subsections": {
+    "Beer": [
+      ["DR01", "Asahi Super Dry (330 ml)", 900, ["Asahi Beer/330ml"], []]
+    ],
+    "Whisky": [
+      ["DR02", "Kaku Highball", 1000, ["Kaku Highball"], []],
+      ["DR03", "Suntory Whisky Kaku (700 ml bottle)", 12800, ["Suntory Whisky Kaku/Bottle (700ml)"], []],
+      ["DR04", "Chita Highball", 1300, ["Chita Highball"], []],
+      ["DR05", "The Chita (700 ml bottle)", 16800, ["THE CHITA/Bottle (700ml)"], []],
+      ["DR06", "Ichiro's Malt & Grain", 1400, ["Ichiro's Malt & Grain/Glass", "Ichiro's Malt & Grain/Bottle"], ["ichiro"]]
+    ],
+    "Shochu": [
+      ["DR07", "DAIYAME", 1000, ["DAIYAME/Glass", "DAIYAME/Bottle (900ml)"], ["daiyame"]],
+      ["DR08", "Mitake", 1100, ["Mitake/Glass", "Mitake/Bottle (900ml)"], ["mitake"]],
+      ["DR09", "Chill Green Spicy & Citrus", 1100, ["Chill Green/Glass", "Chill Green/Bottle (720ml)"], ["chill_green"]],
+      ["DR10", "Kicchomu (720 ml yellow bottle)", 14500, ["Kicchomu/Bottle (720ml Yellow)"], []],
+      ["DR11", "Kicchomu (720 ml pottery bottle)", 15500, ["Kicchomu/Bottle (720ml Pottery)"], []]
+    ],
+    "Shochu Cocktail": [
+      ["DR12", "Lemon Sour", 1100, ["Lemon Sour"], []],
+      ["DR13", "Calpis Sour", 1100, ["Calpis Sour"], []],
+      ["DR14", "Oolong High", 1000, ["Oolong High"], []],
+      ["DR15", "Green Tea High", 1000, ["Green Tea High"], []],
+      ["DR16", "Coke High", 1100, ["Coke High"], []]
+    ],
+    "Plum Wine": [
+      ["DR17", "Beniotome Umeshu", 1000, ["Beniotome Umeshu/Glass"], []]
+    ],
+    "Soft Drinks": [
+      ["DR18", "Oolong Tea", 280, ["Oolong Tea (Cold)"], []],
+      ["DR19", "Green Tea", 280, ["Green Tea (Hot or Cold)"], ["green_tea"]],
+      ["DR20", "Coca-Cola", 280, ["Coca-Cola"], []],
+      ["DR21", "Coca-Cola Zero", 280, ["Coca-Cola Zero"], []],
+      ["DR22", "Sprite", 280, ["Sprite"], []],
+      ["DR23", "Calpis", 380, ["Calpis (Water or Soda)"], ["calpis"]],
+      ["DR24", "Bottled Water", 280, ["Bottle Water"], []]
+    ],
+    "Sake": [
+      ["DR25", "Mogamigawa (300 ml)", 4300, ["Mogamigawa 300ml"], []],
+      ["DR26", "Hanauyou Dewasansan (300 ml)", 4300, ["Hanauyou Dewasansan 300ml"], []],
+      ["DR27", "Iwaki Kotobuki (720 ml)", 9800, ["Iwaki Kotobuki 720ml"], []],
+      ["DR28", "Yamatoya Zennai (720 ml)", 9800, ["Yamatoya Zennai 720ml"], []],
+      ["DR29", "Kankiku (720 ml)", 11800, ["Kankiku Gohyakumangoku 720ml"], []],
+      ["DR30", "Danchigai Karakuchi (Super Dry, 720 ml)", 11800, ["Danchigai Karakuchi (Super Dry) 720ml"], []],
+      ["DR31", "Yume no Kaori (180 ml)", 1800, ["(Promo) Sake Yume no Kaori 180ml $18", "Yume no Kaori 180ml"], []]
+    ],
+    "Fruit Liquor & Wine": [
+      ["DR32", "Peach Liquor", 1100, [], ["fruit_liquor"]],
+      ["DR33", "Yuzu Wine", 1300, [], ["fruit_liquor"]]
+    ]
+  },
+  "hold_from_sellable_preview": {"DR29": "Limited availability on the photo; staff must verify stock before QR sale."},
+  "retire_from_new_sales_if_unchanged": [
+    "Test", "98WINES SOU 2024 WHITE", "add (1pcs)Boiled Gyoza", "Kaedama add noodle",
+    "add (1pcs)Deep Fried Gyoza", "Nori seaweed 3pcs", "Rice", "add(1pc)Cream Croquette",
+    "Pork Chashu Fried Rice", "R3 Kimchi Fried Rice", "Add Kimchi $2", "Add Spring Onion Negi $1",
+    "Char Siu 1pc", "Harusame Salad (Vermicelli)", "Steamed Chicken", "R4 Aburi Pork Chashu Don",
+    "B7 Ramen Izakaya Style Omelette", "T4 Stir Fried Noodle", "Shrimp Fried Rice", "98WINES SOU 2024 ROSE",
+    "Arugabranca Clareza 2024", "Aruga-no Fuego", "Umeshu/Bottle", "Flat Noodle Rich Soy Sauce Ramen"
+  ]
+}

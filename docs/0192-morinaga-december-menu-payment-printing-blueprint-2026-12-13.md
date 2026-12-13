@@ -6,6 +6,8 @@
 
 **Sources:** the 11 menu photos supplied on 13 December; the Sakorio `development` checkout at `932f6cd0`; official HitPay references linked below. The photos supply menu data. Operating decisions come from the owner's request and the decision log in this document.
 
+**Phase A follow-up:** [Live catalog dry run and owner decisions](0193-morinaga-catalog-replacement-dry-run-2026-12-13.md). That follow-up supersedes pending assumptions about bottled water, Kaedama and pictured drink offers below, and clarifies the $155 bottle match.
+
 ## 1. What needs to work at the restaurant
 
 1. QR guests and staff see only the December menu. Old products disappear from new sales, but past bills, orders, sales reports and refund records remain intact.

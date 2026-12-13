@@ -13,6 +13,7 @@ from app import models
 
 SQL = (Path(__file__).resolve().parents[1] / "migrations" / "20261214150000_add_morinaga_drink_photos.sql").read_text(encoding="utf-8")
 LEGACY_SQL = (Path(__file__).resolve().parents[1] / "migrations" / "20261214151000_backfill_morinaga_legacy_drink_photos.sql").read_text(encoding="utf-8")
+ADJUST_SQL = (Path(__file__).resolve().parents[1] / "migrations" / "20261214152000_adjust_morinaga_water_and_calpis_photos.sql").read_text(encoding="utf-8")
 
 
 class TestMorinagaDrinkPhotos(PgClientTestCase):
@@ -66,9 +67,44 @@ class TestMorinagaDrinkPhotos(PgClientTestCase):
         self.assertEqual(qr.status_code, 200, qr.text)
         self.assertEqual(qr.json()["products"][0]["image_filename"], "morinaga-drinks-green-tea.webp")
 
+    def test_photo_adjustment_preserves_menu_items_and_custom_uploads(self):
+        products = [
+            (296, "Calpis", 380, "morinaga-drinks-calpis.jpg"),
+            (298, "Bottled Water", 280, "morinaga-drinks-bottled-water.png"),
+            (258, "Calpis Sour", 1100, "morinaga-drinks-calpis-sour.jpg"),
+        ]
+        if self.session.get(models.Tenant, 3) or any(self.session.get(models.Product, row[0]) for row in products):
+            self.skipTest("Local fixtures already occupy the exact launch IDs")
+        self.session.add(models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False))
+        catalog = models.ProductCatalog(name="Drink photo adjustment QA", category="Drinks", subcategory="Soft Drinks")
+        self.session.add(catalog)
+        self.session.flush()
+        for product_id, name, cents, filename in products:
+            self.session.add(models.Product(id=product_id, tenant_id=3, name=name, price_cents=cents,
+                category="Drinks", subcategory="Shochu Cocktail" if product_id == 258 else "Soft Drinks",
+                image_filename=filename))
+        self.session.flush()
+        linked_calpis = models.TenantProduct(tenant_id=3, catalog_id=catalog.id, product_id=296,
+            name="Calpis", price_cents=380, image_filename="morinaga-drinks-calpis.jpg")
+        linked_water = models.TenantProduct(tenant_id=3, catalog_id=catalog.id, product_id=298,
+            name="Bottled Water", price_cents=280, image_filename="custom.jpg")
+        self.session.add_all([linked_calpis, linked_water])
+        self.session.commit()
+        for _ in range(2):
+            self.session.execute(text(ADJUST_SQL))
+        self.session.commit()
+        for product_id, name, cents, _ in products:
+            item = self.session.get(models.Product, product_id)
+            self.assertEqual((item.name, item.price_cents), (name, cents))
+        self.assertIsNone(self.session.get(models.Product, 296).image_filename)
+        self.assertIsNone(linked_calpis.image_filename)
+        self.assertEqual(self.session.get(models.Product, 298).image_filename, "morinaga-drinks-water-in-glass.jpg")
+        self.assertEqual(linked_water.image_filename, "custom.jpg")
+        self.assertEqual(self.session.get(models.Product, 258).image_filename, "morinaga-drinks-calpis-sour.jpg")
+
     def test_every_bundled_photo_serves_and_decodes(self):
-        filenames = re.findall(r"'((?:morinaga-drinks-)[a-z.-]+)'", SQL)
-        self.assertEqual(len(set(filenames)), 12)
+        filenames = sorted(set(re.findall(r"'((?:morinaga-drinks-)[a-z.-]+)'", SQL + ADJUST_SQL)))
+        self.assertEqual(len(filenames), 13)
         for filename in filenames:
             with self.subTest(filename=filename):
                 image = self.client.get(f"/uploads/3/products/{filename}")

@@ -395,8 +395,8 @@ async function verifyStaffTerminalAndNavigation(browser) {
   }, otherTable] }));
   await page.route('**/api/orders', route => route.fulfill({ json: [bill] }));
   await page.route('**/api/orders/41/prepare-terminal-payment', route => {
-    if (++terminalAttempts === 1) return route.fulfill({ status: 409, json: { detail: 'Do not charge the terminal yet.' } });
-    bill = { ...bill, staff_terminal_checkout: true, online_checkout_started: false };
+    terminalAttempts++;
+    bill = { ...bill, staff_terminal_checkout: true };
     return route.fulfill({ json: { status: 'terminal_ready', total_cents: 719, order_id: 41 } });
   });
   await page.route('**/api/orders/41/mark-paid', route => {
@@ -417,7 +417,7 @@ async function verifyStaffTerminalAndNavigation(browser) {
   const terminal = drawer.getByRole('button', { name: 'Use terminal instead' });
   await drawer.getByRole('button', { name: /^Bill \/ Pay/ }).click();
   await terminal.click();
-  await drawer.getByRole('alert').filter({ hasText: 'Do not charge the terminal yet' }).waitFor();
+  await drawer.getByText('Ask the guest not to use the old HitPay link.', { exact: false }).waitFor();
   assert.equal(terminalPayments, 0);
   const nav = page.getByRole('button', { name: 'Navigation menu' });
   const sidebar = page.locator('aside.sidebar');
@@ -427,9 +427,10 @@ async function verifyStaffTerminalAndNavigation(browser) {
   await page.waitForURL('**/settings');
   await page.goto(pos);
   await drawer.getByRole('button', { name: /^Bill \/ Pay/ }).click();
-  await terminal.click();
   const record = drawer.getByRole('button', { name: /Record terminal payment/ });
   await record.waitFor();
+  assert.equal(terminalAttempts, 1);
+  assert.equal(await record.isEnabled(), true);
   assert.equal(await drawer.getByRole('button', { name: /Reopen HitPay link/ }).count(), 0);
   assert.equal(terminalPayments, 0);
   page.once('dialog', dialog => dialog.dismiss());

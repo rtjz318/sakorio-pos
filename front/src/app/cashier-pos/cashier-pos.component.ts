@@ -1586,7 +1586,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         </button>
                       }
                       @if (payableLiveBillOrder()?.staff_terminal_checkout) {
-                        <p role="status">Charge {{ checkoutSummaryTotalCopy() }} on the terminal. Record payment only after the terminal approves it.</p>
+                        <p role="status">Ask the guest not to use the old HitPay link. Charge {{ checkoutSummaryTotalCopy() }} on the terminal only if they haven’t already paid online.</p>
                       }
                       <div class="pos-service-paybar">
                         <div>
@@ -6605,7 +6605,7 @@ export class CashierPosComponent {
     this.hasCheckoutWork() &&
     (!this.billUsesHitPayOnly() || this.hitPayConfigured() || !!this.payableLiveBillOrder()?.online_checkout_started || !!this.payableLiveBillOrder()?.staff_terminal_checkout) &&
     !(this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) &&
-    (!this.payableLiveBillOrder()?.online_checkout_started ||
+    (!this.payableLiveBillOrder()?.online_checkout_started || this.payableLiveBillOrder()?.staff_terminal_checkout ||
       (this.primaryCheckoutMode() === 'hitpay' && this.cartItemCount() === 0)) &&
     !this.cartTableConflict() &&
     !this.processingCheckout(),
@@ -8218,7 +8218,7 @@ export class CashierPosComponent {
       this.error.set('Finish the existing round before adding more items.');
       return;
     }
-    if (liveBill?.online_checkout_started && (mode !== 'hitpay' || hasCartLines)) {
+    if (liveBill?.online_checkout_started && !terminalFallback && (mode !== 'hitpay' || hasCartLines)) {
       this.error.set('Check the existing HitPay payment before taking another payment or adding items.');
       return;
     }
@@ -8226,7 +8226,7 @@ export class CashierPosComponent {
       this.error.set('Add at least one item before payment.');
       return;
     }
-    if (terminalFallback && !window.confirm(`Has the terminal approved ${this.formatPrice(checkoutAmountCents)}?`)) return;
+    if (terminalFallback && !window.confirm(`Confirm the terminal approved ${this.formatPrice(checkoutAmountCents)} and the guest hasn’t already paid online.`)) return;
 
     let hitPayCheckoutWindow: Window | null = null;
     if (mode === 'hitpay' && typeof window !== 'undefined') {

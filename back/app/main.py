@@ -12281,7 +12281,7 @@ def close_table(
             select(models.OrderItem).where(models.OrderItem.order_id == order.id)
         ).all()
         active_count = sum(1 for it in all_items if _order_item_is_active(it))
-        if _awaiting_prep_release(order) and order.hitpay_checkout_started_at:
+        if _awaiting_prep_release(order) and order.hitpay_checkout_started_at and not order.staff_terminal_checkout:
             raise HTTPException(status_code=409, detail="Reconcile the pending online checkout before closing this table.")
         if order.payment_before_prep and any(
             _order_item_is_active(it) and it.status != models.OrderItemStatus.delivered
@@ -12444,7 +12444,7 @@ def release_empty_table(
     for order in current_session_orders:
         if not _is_order_in_current_table_session(order, table):
             continue
-        if _awaiting_prep_release(order) and order.hitpay_checkout_started_at:
+        if _awaiting_prep_release(order) and order.hitpay_checkout_started_at and not order.staff_terminal_checkout:
             raise HTTPException(409, "Reconcile the pending online checkout before closing this table.")
 
         all_items = session.exec(
@@ -13588,7 +13588,7 @@ def get_current_order(
             "id": active_order.id,
             "status": computed_status.value,
             "payment_before_prep": active_order.payment_before_prep,
-            "online_checkout_started": active_order.hitpay_checkout_started_at is not None,
+            "online_checkout_started": bool(active_order.hitpay_checkout_started_at and not active_order.staff_terminal_checkout),
             "staff_terminal_checkout": active_order.staff_terminal_checkout,
             "notes": active_order.notes,
             "session_id": active_order.session_id,
@@ -14980,7 +14980,7 @@ def list_orders(
             "payment_before_prep": order.payment_before_prep,
             "requires_hitpay": order.requires_hitpay,
             "prep_released_at": order.prep_released_at.isoformat() if order.prep_released_at else None,
-            "online_checkout_started": bool(order.hitpay_checkout_started_at),
+            "online_checkout_started": bool(order.hitpay_checkout_started_at and not order.staff_terminal_checkout),
             "staff_terminal_checkout": order.staff_terminal_checkout,
             "staff_urgent": bool(getattr(order, "staff_urgent", False)),
             "items": order_items_json,
@@ -15096,9 +15096,12 @@ def update_order_status(
     return {"status": "updated", "order_id": order.id, "new_status": order.status.value}
 
 
-@app.post("/orders/{order_id}/prepare-terminal-payment")
+@app.post("/orders/{order_id}/prepare-terminal-payment", responses={
+    200: {"description": "Terminal selected without waiting for old HitPay link closure."},
+})
 def prepare_terminal_payment(
     order_id: int,
+    background_tasks: BackgroundTasks,
     current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_MARK_PAID))],
     session: Session = Depends(get_session),
 ) -> dict:
@@ -15117,26 +15120,21 @@ def prepare_terminal_payment(
     tenant = session.get(models.Tenant, order.tenant_id)
     if not tenant:
         raise HTTPException(404, "Restaurant not found.")
-    if order.hitpay_checkout_started_at:
-        if order.hitpay_checkout_superseded:
-            if not _try_close_retired_hitpay_link(order, tenant):
-                raise HTTPException(409, "Do not charge the terminal yet. HitPay hasn’t confirmed the old link is closed.")
-            _reset_hitpay_checkout(order)
-        else:
-            try:
-                _close_hitpay_before_draft_change(session, order, table)
-            except HTTPException as exc:
-                if isinstance(exc.detail, dict) and exc.detail.get("code") == "HITPAY_LINK_NOT_CLOSED":
-                    raise HTTPException(409, "Do not charge the terminal yet. The old HitPay link may still be payable.") from exc
-                raise
     total_cents = calculate_order_totals(order.items, tenant=tenant, order=order).total_cents
     if total_cents <= 0:
         raise HTTPException(409, "This order has no amount due.")
-    order.staff_terminal_checkout = True
-    session.add(order)
-    session.commit()
-    logger.info("Staff switched order to terminal: tenant=%s order=%s staff=%s", current_user.tenant_id, order_id, current_user.id)
-    publish_order_update(order.tenant_id, {"type": "payment_method_changed", "order_id": order_id}, table_id=order.table_id)
+    if not order.staff_terminal_checkout:
+        cleanup = bool(order.hitpay_checkout_started_at)
+        if cleanup:
+            order.hitpay_checkout_superseded = True
+            order.hitpay_checkout_url = None
+        order.staff_terminal_checkout = True
+        session.add(order)
+        session.commit()
+        if cleanup:
+            background_tasks.add_task(_close_cancelled_hitpay_link, order_id)
+        logger.info("Staff switched order to terminal: tenant=%s order=%s staff=%s", current_user.tenant_id, order_id, current_user.id)
+        publish_order_update(order.tenant_id, {"type": "payment_method_changed", "order_id": order_id}, table_id=order.table_id)
     return {"order_id": order_id, "total_cents": total_cents, "status": "terminal_ready"}
 
 
@@ -15167,7 +15165,7 @@ def mark_order_paid(
     if order.requires_hitpay and not order.staff_terminal_checkout:
         raise HTTPException(409, "This QR order must be paid through HitPay.")
     if order.payment_before_prep:
-        if order.hitpay_checkout_started_at:
+        if order.hitpay_checkout_started_at and not order.staff_terminal_checkout:
             raise HTTPException(status_code=409, detail="An online checkout is already in progress. Check it before collecting another payment.")
         if method not in {"cash", "terminal"}:
             raise HTTPException(status_code=400, detail="Only cash or confirmed terminal payments can be recorded manually.")
@@ -17016,12 +17014,27 @@ def _paid_first_hitpay_matches(payment: dict, tenant: models.Tenant, order: mode
     )
 
 
+def _hitpay_matches_frozen_checkout(payment: dict, order: models.Order, request_id: str) -> bool:
+    return (
+        payment.get("id") == request_id
+        and payment.get("reference_number") == _hitpay_checkout_reference(order)
+        and order.hitpay_expected_cents is not None
+        and _hitpay_amount_to_cents(payment.get("amount")) == order.hitpay_expected_cents
+        and str(payment.get("currency") or "").upper() == order.hitpay_expected_currency
+    )
+
+
+def _log_hitpay_payment_after_terminal_switch(order: models.Order, request_id: str) -> None:
+    logger.error("HitPay payment after terminal switch; review in merchant dashboard: tenant=%s order=%s request=%s terminal_paid=%s",
+                 order.tenant_id, order.id, request_id, order.paid_at is not None and order.payment_method == "terminal")
+
+
 def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None,
                              *, verified_payment: dict | None = None) -> dict:
     payment = verified_payment if verified_payment is not None else _verify_paid_first_hitpay(session, tenant, order)
     if not _hitpay_status_is_paid(payment):
         raise HTTPException(status_code=409, detail="HitPay has not confirmed payment. No kitchen ticket has been released.")
-    if order.status == models.OrderStatus.cancelled or order.hitpay_checkout_superseded:
+    if order.staff_terminal_checkout or order.status == models.OrderStatus.cancelled or order.hitpay_checkout_superseded:
         logger.error("HitPay payment on a cancelled or edited order; reconcile in merchant dashboard: order=%s request=%s",
                      order.id, order.hitpay_payment_request_id)
         raise HTTPException(409, "This checkout is no longer current. No receipt or kitchen ticket was issued.")
@@ -17072,7 +17085,7 @@ def _close_cancelled_hitpay_link(order_id: int) -> None:
         if not _try_close_retired_hitpay_link(order, session.get(models.Tenant, order.tenant_id)):
             return
         order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
-        if (order and order.hitpay_checkout_superseded and order.status != models.OrderStatus.cancelled
+        if (order and order.hitpay_checkout_superseded and not order.staff_terminal_checkout and order.status != models.OrderStatus.cancelled
                 and _hitpay_checkout_reference(order) == reference):
             _reset_hitpay_checkout(order)
             session.add(order)
@@ -17090,10 +17103,10 @@ def _try_close_retired_hitpay_link(order: models.Order, tenant: models.Tenant | 
             request_id = request_id or _hitpay_find_payment_request(api_key=api_key, mode=mode, reference=reference)
             if request_id:
                 payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=mode, request_id=request_id)
-                if (isinstance(payment, dict) and payment.get("id") == request_id
-                        and payment.get("reference_number") == reference
-                        and _hitpay_amount_to_cents(payment.get("amount")) == order.hitpay_expected_cents
-                        and str(payment.get("currency") or "").upper() == order.hitpay_expected_currency):
+                if isinstance(payment, dict) and _hitpay_matches_frozen_checkout(payment, order, request_id):
+                    if order.staff_terminal_checkout and _hitpay_status_is_paid(payment):
+                        _log_hitpay_payment_after_terminal_switch(order, request_id)
+                        return False
                     if _hitpay_closed_unpaid(payment):
                         return True
                     if (str(payment.get("status") or "").lower() in {"pending", "failed"}
@@ -17471,6 +17484,8 @@ def create_hitpay_payment_request(
                 _close_cancelled_hitpay_link(order_id)
             if order.status == models.OrderStatus.cancelled:
                 raise HTTPException(409, "This order was cancelled.")
+            if order.staff_terminal_checkout:
+                raise HTTPException(409, "Staff switched this bill to terminal payment. Do not pay online.")
             raise _retired_hitpay_checkout_pending()
         if order.paid_at and order.payment_method == "hitpay" and order.prep_released_at:
             return {"status": "paid", "order_id": order_id}
@@ -17525,6 +17540,9 @@ def confirm_hitpay_payment(
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+
+    if order.staff_terminal_checkout:
+        raise HTTPException(409, "Staff switched this bill to terminal payment. If you already paid online, show staff your HitPay receipt.")
 
     if order.status == models.OrderStatus.paid and order.paid_at is not None:
         return {
@@ -17657,6 +17675,25 @@ async def hitpay_webhook(
         return {"status": "ignored", "order_id": order.id}
 
     if order.payment_before_prep:
+        if order.staff_terminal_checkout:
+            # A terminal bill stays terminal. Even after it is paid, verify a
+            # signed completion against the retained old checkout for review.
+            same_attempt = request_id == order.hitpay_payment_request_id or (
+                not order.hitpay_payment_request_id and order.hitpay_checkout_started_at
+                and str(payload.get("reference_number") or "") == _hitpay_checkout_reference(order)
+            )
+            if same_attempt:
+                api_key = _tenant_hitpay_api_key(tenant)
+                if not api_key:
+                    raise HTTPException(502, "Could not verify the previous HitPay checkout.")
+                try:
+                    payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=_hitpay_mode(tenant), request_id=request_id)
+                except (requests.RequestException, ValueError) as exc:
+                    raise HTTPException(502, "Could not verify the previous HitPay checkout.") from exc
+                if isinstance(payment, dict) and _hitpay_matches_frozen_checkout(payment, order, request_id) and _hitpay_status_is_paid(payment):
+                    _log_hitpay_payment_after_terminal_switch(order, request_id)
+                    return {"status": "manual_review", "order_id": order.id}
+            return {"status": "ignored"}
         if order.prep_released_at is not None and order.paid_at is not None:
             if request_id == order.hitpay_payment_request_id:
                 return {"status": "paid", "order_id": order.id}

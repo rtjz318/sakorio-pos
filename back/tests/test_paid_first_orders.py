@@ -452,7 +452,6 @@ class TestPaidFirstOrders(PgClientTestCase):
         order_id = self._draft()
         path = f"/orders/{order_id}/prepare-terminal-payment"
         self.assertIn(self.client.post(path).status_code, {401, 403})
-        order = self.session.get(models.Order, order_id)
         other_tenant = models.Tenant(name="Other terminal QA tenant")
         self.session.add(other_tenant)
         self.session.flush()
@@ -465,21 +464,26 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(self.client.post(path, headers={"Authorization": f"Bearer {foreign_token}"}).status_code, 404)
         provider = self._provider_payment(order_id)
         pending = provider | {"status": "pending", "payments": []}
-        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": pending["id"], "url": HOSTED_URL}),
-              patch.object(main, "_hitpay_retrieve_payment_request", side_effect=[requests.Timeout(), pending]),
-              patch.object(main, "_hitpay_delete_incomplete_request", return_value=True) as close):
+        with (patch.object(main, "Session", side_effect=lambda *_: self._test_cleanup_session()),
+              patch.object(main, "_hitpay_create_payment_request", return_value={"id": pending["id"], "url": HOSTED_URL}),
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value=pending),
+              patch.object(main, "_hitpay_delete_incomplete_request", side_effect=requests.Timeout) as close):
             self.assertEqual(self._checkout(order_id).status_code, 200)
-            blocked = self.client.post(path, headers=self.headers)
-            self.assertEqual(blocked.status_code, 409, blocked.text)
-            self.assertIn("Do not charge", blocked.text)
-            self.assertFalse(self.session.get(models.Order, order_id, populate_existing=True).staff_terminal_checkout)
-            self.assertEqual(self._all_print_jobs(order_id), [])
             switched = self.client.post(path, headers=self.headers)
             self.assertEqual(switched.status_code, 200, switched.text)
             self.assertEqual(switched.json()["total_cents"], 2560)
             close.assert_called_once()
             self.assertEqual(self.client.post(path, headers=self.headers).json()["status"], "terminal_ready")
+        terminal_order = self.session.get(models.Order, order_id, populate_existing=True)
+        self.assertTrue(terminal_order.staff_terminal_checkout)
+        self.assertTrue(terminal_order.hitpay_checkout_superseded)
+        self.assertEqual(terminal_order.hitpay_payment_request_id, provider["id"])
+        self.assertIsNone(terminal_order.hitpay_checkout_url)
+        current = self.client.get(f"/menu/{self.token}/order", params={"qr_access": self.qr}).json()["order"]
+        self.assertTrue(current["staff_terminal_checkout"])
+        self.assertFalse(current["online_checkout_started"])
         self.assertEqual(self._checkout(order_id).status_code, 409)
+        self.assertEqual(self._confirm(order_id).status_code, 409)
         self.assertEqual(self.client.delete(f"/menu/{self.token}/order/{order_id}", params={"qr_access": self.qr}).status_code, 409)
         self.assertEqual(self._all_print_jobs(order_id), [])
         close_table = f"/tables/{self.table_id}/close"
@@ -491,6 +495,9 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(pay.status_code, 200, pay.text)
         self.assertEqual(pay.json()["payment_method"], "terminal")
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
+        self._assert_late_hitpay_needs_review(order_id, provider)
+        self.assertEqual(len(self._prep_jobs(order_id)), 2)
+        self.assertEqual(self.session.get(models.Order, order_id, populate_existing=True).payment_method, "terminal")
         self.assertNotEqual(self.client.put(pay_path, headers=self.headers, json={"payment_method": "terminal", "expected_total_cents": 2560}).status_code, 200)
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
         self.assertEqual(self.client.post(close_table, headers=self.headers).status_code, 409)
@@ -499,21 +506,62 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(closed.json()["finalized_kitchen_items"], 1)
         self.assertFalse(self.session.get(models.Table, self.table_id, populate_existing=True).is_active)
 
-    def test_terminal_switch_reconciles_completed_hitpay_instead_of_collecting_again(self):
+    def _assert_late_hitpay_needs_review(self, order_id, provider):
+        payload = json.dumps(provider).encode()
+        with (patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider),
+              self.assertLogs(main.logger, level="ERROR") as logged):
+            result = self.client.post("/payments/hitpay/webhook", content=payload, headers={
+                "Hitpay-Signature": hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest(),
+                "Hitpay-Event-Type": "payment_request.completed",
+            })
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json(), {"status": "manual_review", "order_id": order_id})
+        self.assertIn("HitPay payment after terminal switch", logged.output[0])
+
+    def test_terminal_override_without_provider_and_late_capture_before_recording(self):
         order_id = self._draft()
         paid = self._provider_payment(order_id)
         with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": paid["id"], "url": HOSTED_URL}),
-              patch.object(main, "_hitpay_retrieve_payment_request", return_value=paid),
-              patch.object(main, "_hitpay_delete_incomplete_request") as close):
+              patch.object(main, "_hitpay_retrieve_payment_request", side_effect=requests.Timeout) as retrieve,
+              patch.object(main, "_close_cancelled_hitpay_link") as cleanup):
             self.assertEqual(self._checkout(order_id).status_code, 200)
             result = self.client.post(f"/orders/{order_id}/prepare-terminal-payment", headers=self.headers)
-        self.assertEqual(result.status_code, 409, result.text)
-        self.assertIn("Payment already completed", result.text)
-        close.assert_not_called()
+            retrieve.assert_not_called()
+            cleanup.assert_called_once_with(order_id)
+        self.assertEqual(result.status_code, 200, result.text)
+        self._assert_late_hitpay_needs_review(order_id, paid)
         order = self.session.get(models.Order, order_id, populate_existing=True)
-        self.assertFalse(order.staff_terminal_checkout)
-        self.assertEqual(order.payment_method, "hitpay")
-        self.assertEqual(len(self._prep_jobs(order_id)), 2)
+        self.assertTrue(order.staff_terminal_checkout)
+        self.assertIsNone(order.paid_at)
+        self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_sakorio_confirmed_online_payment_cannot_switch_to_terminal(self):
+        order_id = self._draft()
+        paid = self._provider_payment(order_id)
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": paid["id"], "url": HOSTED_URL}),
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value=paid)):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            self.assertEqual(self._confirm(order_id).status_code, 200)
+        self.assertEqual(self.client.post(f"/orders/{order_id}/prepare-terminal-payment", headers=self.headers).status_code, 409)
+        self.assertEqual(self.session.get(models.Order, order_id, populate_existing=True).payment_method, "hitpay")
+
+    def test_terminal_switch_during_provider_link_creation_does_not_return_old_url(self):
+        order_id = self._draft()
+
+        def switch_during_create(**_kwargs):
+            result = self.client.post(f"/orders/{order_id}/prepare-terminal-payment", headers=self.headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            return {"id": "old-in-flight", "url": HOSTED_URL}
+
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=switch_during_create),
+              patch.object(main, "_close_cancelled_hitpay_link") as cleanup):
+            result = self._checkout(order_id)
+        self.assertEqual(result.status_code, 409, result.text)
+        self.assertNotIn(HOSTED_URL, result.text)
+        self.assertEqual(cleanup.call_count, 2)
+        order = self.session.get(models.Order, order_id, populate_existing=True)
+        self.assertEqual(order.hitpay_payment_request_id, "old-in-flight")
+        self.assertIsNone(order.hitpay_checkout_url)
 
     def test_remove_one_during_checkout_creation_retires_result(self):
         order_id, path = self._two_line_draft()

@@ -155,47 +155,26 @@
   </nav>
 
   <main class="menu-content">
-    <!-- Current order & status (always show this section so client sees ordered/processed state) -->
+    @if (placedOrders().length > 0) {
     <section class="customer-orders-section" aria-label="Your orders">
       <h2 class="customer-orders-heading">{{ 'MENU.CURRENT_ORDER' | translate }}</h2>
-
-      @if (placedOrders().length === 0) {
-      <div class="no-order-card">
-        <p class="no-order-title">{{ 'MENU.NO_ACTIVE_ORDER' | translate }}</p>
-        <p class="no-order-hint">{{ 'MENU.NO_ACTIVE_ORDER_HINT' | translate }}</p>
-      </div>
-      } @else {
-      <!-- Order status bar -->
-      <section class="order-status-bar" aria-label="Order status">
-        @for (order of placedOrders(); track order.id) {
-        <div class="order-status-bar-inner">
-          <span class="order-status-bar-dot" [class]="'status-' + order.status" aria-hidden="true"></span>
-          <span class="order-status-bar-label">{{ 'ORDERS.YOUR_ORDER_STATUS' | translate }}:</span>
-          <span class="order-status-bar-value">{{ (order.paymentBeforePrep ? 'PAYMENTS.AWAITING_KITCHEN_RELEASE' : 'ORDER_STATUS.' + order.status) | translate }}</span>
-        </div>
-        }
-      </section>
-    }
-
-    <!-- Active order tracker card -->
-    @if (placedOrders().length > 0) {
     <section class="orders-section">
       @for (order of placedOrders(); track order.id) {
       <div class="order-tracker-card">
-        <div class="order-tracker-header" (click)="ordersExpanded.set(!ordersExpanded())">
-          <div class="order-status-indicator" [class]="'status-' + order.status">
+        <button type="button" class="order-tracker-header" [attr.aria-expanded]="ordersExpanded()" (click)="ordersExpanded.set(!ordersExpanded())">
+          <span class="order-status-indicator" [class]="'status-' + order.status" aria-hidden="true">
             <span class="pulse-dot"></span>
-          </div>
-          <div class="order-info">
+          </span>
+          <span class="order-info">
             <span class="order-label">{{ 'ORDERS.ORDER_ID' | translate }} {{ order.id }}</span>
             <span class="order-status-text">{{ (order.paymentBeforePrep ? 'PAYMENTS.AWAITING_KITCHEN_RELEASE' : 'ORDER_STATUS.' + order.status) | translate }}</span>
-          </div>
+          </span>
           <span class="order-total-badge">{{ formatPrice(order.total) }}</span>
           <svg class="chevron-toggle" [class.expanded]="ordersExpanded()" width="20" height="20" viewBox="0 0 24 24"
             fill="none" stroke="currentColor" stroke-width="2">
             <polyline points="6,9 12,15 18,9" />
           </svg>
-        </div>
+        </button>
 
         @if (ordersExpanded()) {
         <div class="order-tracker-body">
@@ -263,7 +242,7 @@
             </button>
             }
             <button class="btn-pay-now" (click)="startCheckout(order)" [disabled]="paymentRequestSending()">
-              {{ paymentRequestSending() ? ('PAYMENTS.PROCESSING' | translate) : ('PAYMENTS.PAY_NOW' | translate) }}
+              {{ (paymentRequestSending() ? 'PAYMENTS.PROCESSING' : paymentBeforePrep() ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.PAY_NOW') | translate }}
             </button>
             }
           </div>
@@ -272,9 +251,8 @@
       </div>
       }
     </section>
+    </section>
     }
-
-  </section>
 
     <!-- Featured Items Section -->
     @if (featuredProducts().length > 0 && selectedCategory() === null) {
@@ -505,7 +483,7 @@
           </svg>
           <span class="cart-count-badge">{{ getTotalItems() }}</span>
         </div>
-        <span class="cart-summary-text">{{ getTotalItems() }} {{ 'COMMON.ITEMS' | translate }}</span>
+        <span class="cart-summary-text">{{ (cartExpanded() ? 'MENU.CART' : 'MENU.VIEW_CART') | translate }}</span>
       </div>
       <span class="cart-summary-total">{{ formatPrice(getTotal()) }}</span>
       <svg class="cart-chevron" [class.expanded]="cartExpanded()" width="20" height="20" viewBox="0 0 24 24" fill="none"
@@ -791,57 +769,72 @@
   }
 
   <!-- Product questions modal (customization before add to cart) -->
-  @if (productToAddWithQuestions()) {
-  <div class="modal-overlay">
-    <div class="modal-sheet" (click)="$event.stopPropagation()">
-      <div class="modal-handle">
-        <span class="handle-bar"></span>
-      </div>
-      <div class="modal-content" appFocusFirstInput>
-        <h3 class="modal-title">{{ productToAddWithQuestions()!.name }}</h3>
-        <p class="modal-subtitle">{{ 'MENU.CUSTOMIZE_OPTIONS' | translate }}</p>
-        @for (q of productToAddWithQuestions()!.questions; track q.id) {
-        <div class="customization-question">
-          <label class="question-label">{{ q.label }}{{ q.required ? ' *' : '' }}</label>
-          @if (isMultiChoiceQuestion(q)) {
-          <div class="question-multi-choices">
-            @for (opt of getChoiceOptions(q); track opt) {
-            <label class="question-check-row">
-              <input type="checkbox" [checked]="isMultiOptionChecked(q.id, opt)"
-                (change)="toggleMultiChoiceAnswer(q.id, opt, $any($event.target).checked)" />
-              <span>{{ getChoiceOptionLabel(q, opt) }}</span>
-            </label>
-            }
-          </div>
-          } @else if (isChoiceSingleSelect(q) && isChoiceOptionsArray(q)) {
-          <select class="question-select" [value]="customizationAnswersForm()[q.id]"
-            (change)="setCustomizationAnswer(q.id, $any($event.target).value)">
-            <option value="">{{ 'COMMON.SELECT' | translate }}</option>
-            @for (opt of getChoiceOptions(q); track opt) {
-            <option [value]="opt">{{ getChoiceOptionLabel(q, opt) }}</option>
-            }
-          </select>
-          } @else if (q.type === 'scale' && q.options && typeof q.options === 'object' && 'min' in q.options && 'max' in q.options) {
-          <div class="question-scale">
-            <input type="range" class="question-range" [min]="q.options.min" [max]="q.options.max"
-              [value]="customizationAnswersForm()[q.id]"
-              (input)="setCustomizationAnswer(q.id, +$any($event.target).value)" />
-            <span class="scale-value">{{ customizationAnswersForm()[q.id] }}</span>
-          </div>
-          } @else if (q.type === 'text') {
-          <textarea class="question-text" [placeholder]="q.label" rows="2"
-            [value]="customizationAnswersForm()[q.id]"
-            (input)="setCustomizationAnswer(q.id, $any($event.target).value)"></textarea>
-          }
+  @if (productToAddWithQuestions(); as product) {
+    <dialog #customizationDialog class="modifier-dialog" aria-labelledby="modifier-title"
+      (cancel)="$event.preventDefault(); cancelQuestionsModal()">
+      <header class="modifier-header">
+        <div>
+          <h2 id="modifier-title" class="modal-title">{{ product.name }}</h2>
         </div>
+        <button type="button" class="modifier-close" autofocus (click)="cancelQuestionsModal()"
+          [attr.aria-label]="'COMMON.CLOSE' | translate">×</button>
+      </header>
+
+      <div class="modifier-body">
+        @for (q of product.questions; track q.id) {
+          @let missing = customizationAttempted() && customizationMissing(q);
+          <fieldset class="modifier-group" [id]="'modifier-' + q.id"
+            [attr.aria-describedby]="missing ? 'modifier-error-' + q.id : null">
+            <legend>{{ q.label }} @if (q.required) { <small>{{ 'PRODUCTS.QUESTION_REQUIRED_BADGE' | translate }}</small> }</legend>
+            @if (q.type === 'choice') {
+              @let multi = isMultiChoiceQuestion(q);
+              <div class="modifier-options">
+                @if (!multi && !q.required) {
+                  <label class="modifier-choice">
+                    <input type="radio" [name]="'modifier-choice-' + q.id" [checked]="!customizationAnswersForm()[q.id]"
+                      (change)="setCustomizationAnswer(q.id, '')" />
+                    <span>{{ 'COMMON.NONE' | translate }}</span>
+                  </label>
+                }
+                @for (opt of getChoiceOptions(q); track opt) {
+                  <label class="modifier-choice">
+                    @if (multi) {
+                      <input type="checkbox" [checked]="isMultiOptionChecked(q.id, opt)"
+                        (change)="toggleMultiChoiceAnswer(q.id, opt, $any($event.target).checked)" />
+                    } @else {
+                      <input type="radio" [name]="'modifier-choice-' + q.id" [checked]="customizationAnswersForm()[q.id] === opt"
+                        [attr.aria-required]="q.required || null" (change)="setCustomizationAnswer(q.id, opt)" />
+                    }
+                    <span>{{ opt }}</span>
+                    @if (choicePrice(product, q, opt); as price) { <strong>{{ price }}</strong> }
+                  </label>
+                }
+              </div>
+            } @else if (q.type === 'scale' && q.options && 'min' in q.options) {
+              <div class="modifier-scale">
+                <input type="range" [min]="q.options.min" [max]="q.options.max" [attr.aria-label]="q.label"
+                  [value]="customizationAnswersForm()[q.id]" (input)="setCustomizationAnswer(q.id, +$any($event.target).value)" />
+                <strong>{{ customizationAnswersForm()[q.id] }}</strong>
+              </div>
+            } @else if (q.type === 'text') {
+              <textarea class="modifier-text" [attr.aria-label]="q.label" [attr.aria-required]="q.required || null" rows="2"
+                [value]="customizationAnswersForm()[q.id] || ''"
+                (input)="setCustomizationAnswer(q.id, $any($event.target).value)"></textarea>
+            }
+            @if (missing) {
+              <p class="modifier-error" role="alert" [id]="'modifier-error-' + q.id">{{ 'PRODUCTS.QUESTION_FIELD_REQUIRED' | translate }}</p>
+            }
+          </fieldset>
         }
-        <div class="modal-actions">
-          <button class="btn-secondary" (click)="cancelQuestionsModal()">{{ 'COMMON.CANCEL' | translate }}</button>
-          <button class="btn-primary" (click)="confirmAddWithQuestions()">{{ 'MENU.ADD_TO_CART' | translate }}</button>
-        </div>
       </div>
-    </div>
-  </div>
+
+      <footer class="modifier-footer">
+        <button type="button" class="btn-primary modifier-add" (click)="confirmAddWithQuestions()">
+          <span>{{ 'MENU.ADD_TO_CART' | translate }}</span>
+          <strong aria-live="polite">{{ formatPrice(customizationPrice()) }}</strong>
+        </button>
+      </footer>
+    </dialog>
   }
 
   <!-- Payment Options Sheet -->

@@ -1,4 +1,4 @@
-import { Component, inject, signal, computed, OnInit, OnDestroy, HostListener } from '@angular/core';
+import { Component, ElementRef, effect, inject, signal, computed, OnInit, OnDestroy, HostListener, viewChild } from '@angular/core';
 import { DomSanitizer, SafeResourceUrl, SafeStyle } from '@angular/platform-browser';
 import { FormsModule } from '@angular/forms';
 import { CommonModule, SlicePipe } from '@angular/common';
@@ -14,7 +14,7 @@ import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/schedule
 import {
   effectiveProductPriceCents,
   questionChoiceOptions,
-  questionOptionLabel,
+  questionOptionPriceCents,
 } from '../shared/product-customization-price.util';
 
 interface CartItem {
@@ -137,6 +137,16 @@ export class MenuComponent implements OnInit, OnDestroy {
   productToAddWithQuestions = signal<Product | null>(null);
   /** Collected answers for productToAddWithQuestions (question_id -> value) */
   customizationAnswersForm = signal<Record<string, string | number | string[]>>({});
+  customizationAttempted = signal(false);
+  private customizationDialog = viewChild<ElementRef<HTMLDialogElement>>('customizationDialog');
+  private showCustomizationDialog = effect(() => {
+    const dialog = this.customizationDialog()?.nativeElement;
+    if (dialog && !dialog.open) dialog.showModal();
+  });
+  customizationPrice = computed(() => {
+    const product = this.productToAddWithQuestions();
+    return product ? effectiveProductPriceCents(product.price_cents, product.questions, this.customizationAnswersForm()) : 0;
+  });
 
   // Customer identity
   customerName = signal('');
@@ -909,6 +919,7 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   @HostListener('document:keydown.escape')
   onEscapeKey(): void {
+    if (this.productToAddWithQuestions()) return;
     if (this.selectedProduct()) {
       this.closeProductDetail();
     }
@@ -932,8 +943,15 @@ export class MenuComponent implements OnInit, OnDestroy {
   /** Open questions modal for a product that has customization questions. */
   addToCartWithQuestions(product: Product) {
     if (product.questions && product.questions.length > 0) {
+      this.customizationAnswersForm.set(Object.fromEntries(product.questions.flatMap(question => {
+        if (question.type === 'scale' && question.options && 'min' in question.options) {
+          const { min, max } = question.options;
+          return [[question.id, Math.round((min + max) / 2)]];
+        }
+        return [];
+      })));
+      this.customizationAttempted.set(false);
       this.productToAddWithQuestions.set(product);
-      this.customizationAnswersForm.set({});
       return;
     }
     this.addToCart(product);
@@ -962,20 +980,16 @@ export class MenuComponent implements OnInit, OnDestroy {
     return q.type === 'choice' && !!q.multi;
   }
 
-  isChoiceSingleSelect(q: ProductQuestion): boolean {
-    return q.type === 'choice' && !q.multi;
-  }
-
-  isChoiceOptionsArray(q: { type: string; options?: unknown }): boolean {
-    return q.type === 'choice' && !!q.options;
-  }
-
   getChoiceOptions(q: ProductQuestion): string[] {
     return questionChoiceOptions(q);
   }
 
-  getChoiceOptionLabel(q: ProductQuestion, option: string): string {
-    return questionOptionLabel(q, option, (price) => this.formatPrice(price));
+  choicePrice(product: Product, question: ProductQuestion, option: string): string {
+    const surcharge = questionOptionPriceCents(question, option);
+    if (question.required && !question.multi && this.getChoiceOptions(question).some(choice => questionOptionPriceCents(question, choice) > 0)) {
+      return this.formatPrice(product.price_cents + surcharge);
+    }
+    return surcharge ? `+${this.formatPrice(surcharge)}` : '';
   }
 
   getCartItemUnitPrice(item: CartItem): number {
@@ -991,30 +1005,36 @@ export class MenuComponent implements OnInit, OnDestroy {
     return Array.isArray(cur) && cur.includes(option);
   }
 
+  customizationMissing(question: ProductQuestion): boolean {
+    if (!question.required) return false;
+    const answer = this.customizationAnswersForm()[question.id];
+    if (Array.isArray(answer)) return answer.length === 0;
+    return answer == null || (typeof answer === 'string' && !answer.trim());
+  }
+
   confirmAddWithQuestions() {
     const product = this.productToAddWithQuestions();
     if (!product) return;
-    const answers = this.customizationAnswersForm();
-    const required = product.questions?.filter(q => q.required) ?? [];
-    const missing = required.filter(q => {
-      const v = answers[q.id];
-      if (q.type === 'choice' && q.multi) {
-        return !Array.isArray(v) || v.length === 0;
-      }
-      return v === undefined || v === '' || v === null;
-    });
-    if (missing.length > 0) {
-      return; // could show validation message
+    this.customizationAttempted.set(true);
+    const missing = product.questions?.find(question => this.customizationMissing(question));
+    if (missing) {
+      this.customizationDialog()?.nativeElement.querySelector<HTMLElement>(
+        `#modifier-${missing.id} input, #modifier-${missing.id} textarea`,
+      )?.focus();
+      return;
     }
+    const answers = Object.fromEntries(Object.entries(this.customizationAnswersForm()).filter(([, value]) =>
+      typeof value === 'string' ? !!value.trim() : !Array.isArray(value) || value.length > 0,
+    ));
     this.addToCart(product, Object.keys(answers).length ? answers : undefined);
-    this.productToAddWithQuestions.set(null);
-    this.customizationAnswersForm.set({});
+    this.cancelQuestionsModal();
     if (this.selectedProduct()?.id === product.id) {
       this.closeProductDetail();
     }
   }
 
   cancelQuestionsModal() {
+    this.customizationDialog()?.nativeElement.close();
     this.productToAddWithQuestions.set(null);
     this.customizationAnswersForm.set({});
   }

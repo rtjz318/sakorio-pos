@@ -103,7 +103,7 @@ interface PosCheckoutBreakdown {
 }
 
 type PosHitPayFlowState = 'idle' | 'redirecting' | 'confirming' | 'cancelled' | 'failed';
-type PosDrawerView = 'menu' | 'checkout' | 'orders' | 'history';
+type PosDrawerView = 'menu' | 'cart' | 'checkout' | 'orders' | 'history';
 type QueueResolutionAction = 'cancelled' | 'no_show';
 
 @Component({
@@ -119,7 +119,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
             <div>
               <p class="eyebrow">Cashier POS</p>
               <h1>Service counter</h1>
-              <p class="subcopy">Pick a table, build the order, take payment.</p>
             </div>
             <div class="pos-header-actions">
               <div class="customer-payment-control">
@@ -127,7 +126,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   <span class="micro-label">Customer online payment</span>
                   <strong>{{ customerOnlinePaymentEnabled() ? 'On' : 'Off' }}</strong>
                   <small>
-                    {{ customerOnlinePaymentEnabled() ? 'QR guests can pay online' : 'QR guests pay at cashier' }}
+                    {{ customerOnlinePaymentEnabled() ? 'Available to QR guests' : paymentBeforePrep() ? 'QR checkout paused' : 'Pay at cashier' }}
                   </small>
                 </div>
                 <button
@@ -1232,9 +1231,10 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                 aria-label="POS table service">
                 <header class="pos-service-header">
                   <div>
-                    <span class="pos-service-eyebrow">POS table service</span>
                     <h2>{{ serviceTable.name }}</h2>
-                    <p>{{ selectedTableSummary(serviceTable) }}</p>
+                    <span class="service-status" [class.service-status--live]="!!serviceTable.active_order_id">
+                      {{ serviceTable.active_order_id ? 'Live order #' + serviceTable.active_order_id : getTableStateLabel(serviceTable) }}
+                    </span>
                     @if (serviceTable.seated_queue_entry; as seatedQueue) {
                       <p class="pos-service-queue-context">
                         <strong>{{ seatedQueue.queue_label }}</strong> · {{ seatedQueue.customer_name }} · {{ seatedQueue.party_size }} pax
@@ -1242,35 +1242,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     }
                   </div>
                   <div class="pos-service-header-actions">
-                    <span class="service-status" [class.service-status--live]="!!serviceTable.active_order_id">
-                      {{ serviceTable.active_order_id ? 'Live order #' + serviceTable.active_order_id : getTableStateLabel(serviceTable) }}
-                    </span>
-                    <button type="button" class="pos-service-close" (click)="closeTableWorkspace()" aria-label="Close POS table service">x</button>
-                  </div>
-                </header>
-
-                @if (error()) {
-                  <div class="error-banner" role="alert">
-                    {{ error() }}
-                  </div>
-                }
-
-                <section class="pos-service-loop" aria-label="Selected table service loop">
-                  <div class="pos-service-loop-copy">
-                    <p class="eyebrow">Service loop</p>
-                    <p><strong>{{ posNextStepCopy(serviceTable) }}</strong></p>
-                    <p><small>{{ posLoopSupportCopy(serviceTable) }}</small></p>
-                  </div>
-                  <div class="pos-service-loop-metrics lane-inline-pills">
-                    <span class="muted-pill">{{ posCurrentTicketsCopy() }}</span>
-                    <span class="muted-pill">{{ posCartStateCopy() }}</span>
-                    <span class="muted-pill muted-pill--accent">{{ checkoutSummaryTotalCopy() }}</span>
-                  </div>
-                  <div class="pos-service-loop-actions action-row action-row--checkout-compact">
-                    <button type="button" class="btn btn-ghost btn-sm" (click)="closeTableWorkspace()">Back / switch table</button>
-                    <button type="button" class="btn btn-secondary btn-sm" (click)="setPosDrawerView('orders')">
-                      Current orders
-                    </button>
                     @if (!serviceTable.is_active) {
                       <button type="button" class="btn btn-secondary btn-sm" (click)="openTableForQr(serviceTable)" [disabled]="tableActionBusy()">
                         {{ (pendingTableId() === serviceTable.id ? 'COMMON.LOADING' : 'TABLES.OPEN_TABLE') | translate }}
@@ -1284,41 +1255,36 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         {{ 'TABLES.CLOSE_TABLE' | translate }}
                       </button>
                     }
-                    @if ((!serviceTable.is_active || !canClearTable(serviceTable) || paymentBeforePrep()) && hasCheckoutWork()) {
-                      <button
-                        type="button"
-                        class="btn btn-primary btn-sm"
-                        [attr.aria-label]="'Open payment panel for ' + serviceTable.name"
-                        (click)="setPosDrawerView('checkout')">
-                        Pay bill
-                      </button>
-                    } @else if (!canClearTable(serviceTable) || paymentBeforePrep()) {
-                      <button type="button" class="btn btn-primary btn-sm" (click)="setPosDrawerView('menu')">Add items</button>
-                    }
+                    <button type="button" class="pos-service-close" (click)="closeTableWorkspace()" aria-label="Close POS table service">×</button>
                   </div>
-                </section>
+                </header>
+
+                @if (error()) {
+                  <div class="error-banner" role="alert">{{ error() }}</div>
+                }
 
                 <nav class="pos-service-tabs" aria-label="POS table views">
                   <button
                     type="button"
                     [class.active]="posDrawerView() === 'menu'"
+                    [attr.aria-pressed]="posDrawerView() === 'menu'"
                     (click)="setPosDrawerView('menu')"
                     [disabled]="paidTableNeedsClose(serviceTable)">
                     Add items
                   </button>
-                  <button type="button" [class.active]="posDrawerView() === 'checkout'" (click)="setPosDrawerView('checkout')">
-                    Bill / Pay <span>{{ checkoutSummaryTotalCopy() }}</span>
+                  <button type="button" [class.active]="posDrawerView() === 'cart'" [attr.aria-pressed]="posDrawerView() === 'cart'" (click)="setPosDrawerView('cart')">
+                    {{ 'MENU.CART' | translate }} <span>{{ cartItemCount() }}</span>
                   </button>
-                  <button type="button" [class.active]="posDrawerView() === 'orders'" (click)="setPosDrawerView('orders')">
+                  <button type="button" [class.active]="posDrawerView() === 'checkout'" [attr.aria-pressed]="posDrawerView() === 'checkout'" (click)="setPosDrawerView('checkout')">
+                    Bill / Pay <span class="pos-service-tab-amount">{{ checkoutSummaryTotalCopy() }}</span>
+                  </button>
+                  <button type="button" [class.active]="posDrawerView() === 'orders'" [attr.aria-pressed]="posDrawerView() === 'orders'" (click)="setPosDrawerView('orders')">
                     Orders <span>{{ posCurrentSessionOrders().length }}</span>
                   </button>
-                  <button type="button" [class.active]="posDrawerView() === 'history'" (click)="setPosDrawerView('history')">
+                  <button type="button" [class.active]="posDrawerView() === 'history'" [attr.aria-pressed]="posDrawerView() === 'history'" (click)="setPosDrawerView('history')">
                     History <span>{{ posHistoryOrders().length }}</span>
                   </button>
                 </nav>
-                <p class="settlement-policy-note settlement-policy-note--drawer">
-                  Launch guardrail: keep one active bill per table session. Split payments, table merges, refunds and paid-bill corrections need manager/accounting handling before the table is closed.
-                </p>
 
                 @if (posDrawerView() === 'menu' && paidTableNeedsClose(serviceTable)) {
                   <div class="pos-service-close-focus">
@@ -1333,8 +1299,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       {{ pendingTableId() === serviceTable.id ? 'Closing...' : 'Close table' }}
                     </button>
                   </div>
-                } @else if (posDrawerView() === 'menu') {
-                  <div class="pos-service-workspace">
+                } @else if (posDrawerView() === 'menu' || posDrawerView() === 'cart') {
+                  <div class="pos-service-workspace" [class.pos-service-workspace--cart]="posDrawerView() === 'cart'">
                     <div class="pos-service-menu-pane">
                       <div class="pos-service-toolbar">
                         <label class="pos-service-search">
@@ -1357,10 +1323,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             }
                           </span>
                         </label>
-                        <div class="pos-service-category-guide" aria-hidden="true">
-                          <span>Menu categories</span>
-                          <small>Swipe to see more <span>→</span></small>
-                        </div>
                         <div class="pos-service-categories" role="region" aria-label="Scrollable menu categories" tabindex="0">
                           <button type="button" [class.active]="!selectedCategory()" (click)="selectedCategory.set('')">
                             All <span>{{ activeProducts().length }}</span>
@@ -1387,7 +1349,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                               [disabled]="!canAddSelectedProduct()">
                               <div class="pos-service-product-media" [class.pos-service-product-media--placeholder]="!productImageUrl(product)">
                                 @if (productImageUrl(product); as imageUrl) {
-                                  <img [src]="imageUrl" [alt]="product.name" (error)="markProductImageBroken(product)" />
+                                  <img [src]="imageUrl" alt="" loading="lazy" (error)="markProductImageBroken(product)" />
                                 } @else {
                                   <span>{{ productInitials(product.name) }}</span>
                                 }
@@ -1395,22 +1357,18 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                               <div class="pos-service-product-copy">
                                 <span>{{ product.category || product.catalogName || productSourceLabel(product) }}</span>
                                 <strong>{{ product.name }}</strong>
-                                <small>{{ product.description || product.ingredients || 'Tap to add' }}</small>
                                 <b>{{ formatPrice(product.priceCents) }}</b>
                               </div>
-                              <span class="pos-service-add-badge">{{ cartQuantityFor(product.id!) || '+' }}</span>
+                              <span class="pos-service-add-badge" aria-hidden="true">{{ cartQuantityFor(product.id!) || '+' }}</span>
                             </button>
                           }
                         </div>
                       }
                     </div>
 
-                    <aside class="pos-service-cart-pane">
+                    <aside class="pos-service-cart-pane" [attr.aria-label]="'MENU.CART' | translate">
                       <div class="pos-service-cart-title">
-                        <div>
-                          <span>{{ cartLines().length > 0 ? 'Current cart' : payableLiveBillOrder() ? 'Live bill' : 'Current cart' }}</span>
-                          <h3>{{ cartLines().length > 0 ? cartItemCount() + ' items' : cartTitle() }}</h3>
-                        </div>
+                        <h3>{{ 'MENU.CART' | translate }}</h3>
                         @if (cartLines().length > 0) {
                           <button type="button" class="pos-service-text-button" (click)="clearCart()" [disabled]="processingCheckout()">Clear</button>
                         }
@@ -1421,23 +1379,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <div class="pos-service-live-bill">
                             <strong>Bill #{{ liveBill.id }}</strong>
                             <span>{{ liveBill.items.length }} items · {{ formatPrice(liveBill.total_cents || 0) }}</span>
-                            <div class="pos-service-live-bill-actions">
-                              <button
-                                type="button"
-                                class="btn btn-secondary btn-sm"
-                                [attr.aria-label]="'Add another round to bill #' + liveBill.id + ' for ' + serviceTable.name"
-                                (click)="setPosDrawerView('menu')">
-                                Add another round
-                              </button>
-                              <button
-                                type="button"
-                                class="btn btn-primary btn-sm"
-                                [attr.aria-label]="'Pay live bill #' + liveBill.id + ' for ' + serviceTable.name"
-                                (click)="setPosDrawerView('checkout')">
-                                Pay bill
-                              </button>
-                            </div>
-                            <small class="pos-service-live-bill-hint">Tap menu items on the left, then send the add-on round to the same bill.</small>
                           </div>
                           @if (customerPaymentNote(liveBill); as paymentNote) {
                             <div class="inline-hint inline-hint--warning inline-hint--compact" role="alert">
@@ -1464,58 +1405,38 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           </div>
                         } @else {
                           <div class="pos-service-cart-empty">
-                            <span>+</span>
-                            <strong>Tap a dish to add it</strong>
-                            <small>The cart stays inside this table drawer until checkout.</small>
+                            <strong>{{ 'MENU.CART_EMPTY' | translate }}</strong>
                           </div>
                         }
                       } @else {
                         <div class="pos-service-cart-lines">
                           @for (line of cartLines(); track line.lineKey) {
                             <article class="pos-service-cart-line">
-                              <div>
+                              <div class="pos-service-line-main">
                                 <strong>{{ line.name }}</strong>
                                 @if (line.customizationSummary) {
                                   <small>{{ line.customizationSummary }}</small>
                                 }
-                                <label class="line-note-field">
-                                  <span>Kitchen note</span>
-                                  <input
-                                    type="text"
-                                    [ngModel]="line.notes || ''"
-                                    (ngModelChange)="updateLineNotes(line.lineKey, $event)"
-                                    placeholder="e.g. no chilli, allergy"
-                                    maxlength="160"
-                                    [disabled]="processingCheckout()"
-                                  />
-                                </label>
                                 <span>{{ formatPrice(line.priceCents * line.quantity) }}</span>
                               </div>
                               <div class="pos-service-quantity">
-                                <button type="button" (click)="decrementLine(line.lineKey)" [disabled]="processingCheckout()" aria-label="Remove one">-</button>
+                                <button type="button" (click)="decrementLine(line.lineKey)" [disabled]="processingCheckout()" [attr.aria-label]="'Remove one ' + line.name">−</button>
                                 <b>{{ line.quantity }}</b>
-                                <button type="button" (click)="incrementLine(line.lineKey)" [disabled]="processingCheckout()" aria-label="Add one">+</button>
+                                <button type="button" (click)="incrementLine(line.lineKey)" [disabled]="processingCheckout()" [attr.aria-label]="'Add one ' + line.name">+</button>
                               </div>
+                              <label class="line-note-field pos-service-line-note">
+                                <span>Kitchen note</span>
+                                <input type="text" [ngModel]="line.notes || ''"
+                                  (ngModelChange)="updateLineNotes(line.lineKey, $event)"
+                                  maxlength="160" [disabled]="processingCheckout()" />
+                              </label>
                             </article>
                           }
                         </div>
                       }
 
+                      @if (hasCheckoutWork()) {
                       <div class="pos-service-cart-footer">
-                        <div><span>Items</span><strong>{{ checkoutSummaryItemsCopy() }}</strong></div>
-                        <div><span>Subtotal</span><strong>{{ formatPrice(checkoutBreakdown().subtotalCents) }}</strong></div>
-                        @if (checkoutBreakdown().serviceChargePercent > 0 || checkoutBreakdown().serviceChargeCents > 0) {
-                          <div>
-                            <span>Service charge ({{ checkoutBreakdown().serviceChargePercent }}%)</span>
-                            <strong>{{ formatPrice(checkoutBreakdown().serviceChargeCents) }}</strong>
-                          </div>
-                        }
-                        @if (checkoutBreakdown().taxRatePercent > 0 || checkoutBreakdown().taxCents > 0) {
-                          <div>
-                            <span>GST ({{ checkoutBreakdown().taxRatePercent }}%){{ checkoutBreakdown().taxIncluded ? ' included' : '' }}</span>
-                            <strong>{{ formatPrice(checkoutBreakdown().taxCents) }}</strong>
-                          </div>
-                        }
                         <div class="pos-service-cart-footer-total">
                           <span>Amount due</span>
                           <strong>{{ checkoutSummaryTotalCopy() }}</strong>
@@ -1540,6 +1461,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           </button>
                         </div>
                       </div>
+                      }
                     </aside>
                   </div>
                 } @else if (posDrawerView() === 'checkout') {
@@ -1643,13 +1565,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         }
                       </div>
                     } @else {
-                      @if (cartItemCount() > 0) {
-                        <section class="inline-hint inline-hint--info inline-hint--compact" aria-label="Unsent cart guidance">
-                          <div class="inline-hint-copy">
-                            <strong>Send this round before payment</strong>
-                            <small>Kitchen receives the ticket, the bill stays open, and you can add more items or collect payment later.</small>
-                          </div>
-                          @if (!paymentBeforePrep()) {
+                      @if (cartItemCount() > 0 && !paymentBeforePrep()) {
                           <div class="action-row action-row--secondary">
                             <button
                               type="button"
@@ -1659,8 +1575,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                               {{ processingCheckout() ? 'Sending...' : 'Send order to kitchen' }}
                             </button>
                           </div>
-                          }
-                        </section>
                       }
                       @if (hitPayFlowState() !== 'idle') {
                         <div class="payment-state-strip" [class.payment-state-strip--error]="hitPayFlowState() === 'failed'">
@@ -1727,16 +1641,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           </button>
                         }
                       </div>
-                      <p class="settlement-policy-note settlement-policy-note--drawer">
-                        @if (paymentBeforePrep()) {
-                          QR orders are HitPay only. Cash and terminal payments are for staff-entered orders.
-                        } @else {
-                          Customer QR checkout shows HitPay or card-at-table only. Cash is staff-only for counter settlement and manager reconciliation.
-                        }
-                      </p>
-                      <p class="settlement-policy-note settlement-policy-note--drawer settlement-policy-note--warning">
-                        Launch guardrail: keep one active bill per table. For split payments, table merges or paid-bill corrections, collect the manager decision before closing the table.
-                      </p>
+                      @if (qrOrderRequiresHitPay()) {
+                        <p class="settlement-policy-note settlement-policy-note--drawer">QR orders require HitPay.</p>
+                      }
                       <div class="pos-service-paybar">
                         <div>
                           <span>Selected method</span>
@@ -1764,7 +1671,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       <button type="button" class="btn btn-secondary btn-sm" (click)="openOrdersForTable(serviceTable)">Full orders page</button>
                     </div>
                     @if (posCurrentSessionOrders().length === 0) {
-                      <div class="pos-service-empty">No current-session orders yet. Add items from the menu.</div>
+                      <div class="pos-service-empty">No orders for this visit.</div>
                     } @else {
                       <div class="pos-service-order-list">
                         @for (order of posCurrentSessionOrders(); track order.id) {
@@ -1798,8 +1705,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     } @else {
                       @if (posHistoryNeedsLaunchReview()) {
                         <div class="pos-service-empty pos-service-empty--checkout" role="note">
-                          <strong>Launch data review</strong>
-                          <span>Older staging/demo bills are separated from current orders. Review or archive them before go-live if this table should start clean.</span>
+                          <strong>Previous unpaid bills</strong>
                         </div>
                       }
                       <div class="pos-service-order-list">
@@ -1879,9 +1785,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
               <div class="product-dialog-heading-row">
                 <div class="product-dialog-title-block">
                   <h3>{{ product.name }}</h3>
-                  <p class="product-dialog-subcopy">
-                    {{ product.description || product.ingredients || 'Choose the options, then send it straight into the bill.' }}
-                  </p>
                 </div>
                 <div class="product-dialog-price-chip">
                   <span class="micro-label">Base price</span>
@@ -1947,7 +1850,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           [class.product-question-choice--selected]="questionAnswerValue(question) === ''"
                           (click)="setProductQuestionAnswer(question, '')">
                           <span class="product-question-choice-title">No preference</span>
-                          <span class="product-question-choice-copy">Leave this choice blank</span>
                         </button>
                       }
                       @for (option of questionChoiceOptions(question); track option) {
@@ -1955,11 +1857,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           type="button"
                           class="product-question-choice"
                           [class.product-question-choice--selected]="questionAnswerValue(question) === option"
+                          [attr.aria-pressed]="questionAnswerValue(question) === option"
                           (click)="setProductQuestionAnswer(question, option)">
                           <span class="product-question-choice-title">{{ questionChoiceOptionLabel(question, option) }}</span>
-                          <span class="product-question-choice-copy">
-                            {{ question.required ? 'Required for checkout' : 'Tap to use' }}
-                          </span>
                         </button>
                       }
                     </div>
@@ -1989,9 +1889,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
           <div class="modal-actions">
             <div class="modal-actions-copy">
-              <span class="micro-label">{{ canSubmitProductQuestionDialog() ? 'Ready to add' : 'Finish required options' }}</span>
-              <strong>{{ productDialogFooterHeadline(product) }}</strong>
-              <small>{{ productDialogFooterSummary(product) }}</small>
+              <strong>{{ productDialogFooterPrice(product) }}</strong>
             </div>
             <div class="modal-actions-buttons">
               <button type="button" class="btn btn-secondary" (click)="closeProductQuestionDialog()">Cancel</button>
@@ -2024,7 +1922,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     .header-copy {
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
+      align-items: center;
       gap: var(--space-4);
       flex-wrap: wrap;
     }
@@ -2316,8 +2214,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     .service-status {
       display: inline-flex;
       align-items: center;
-      min-height: 2rem;
-      padding: 0.35rem 0.65rem;
+      margin-top: 0.15rem;
+      padding: 0.2rem 0.5rem;
       border-radius: 999px;
       background: color-mix(in srgb, var(--color-bg) 82%, white);
       color: var(--color-muted);
@@ -2329,15 +2227,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     .service-status--live {
       background: color-mix(in srgb, var(--color-primary-light) 34%, white);
       color: var(--color-primary-strong);
-    }
-
-    .pos-service-loop {
-      display: grid;
-      grid-template-columns: minmax(0, 1.1fr) minmax(14rem, 0.75fr) auto;
-      gap: 0.75rem;
-      align-items: center;
-      padding: 0.6rem 0.8rem;
-      border-bottom: 1px solid color-mix(in srgb, var(--color-border) 76%, white);
     }
 
     .pos-service-close {
@@ -2409,6 +2298,21 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       overflow: hidden;
     }
 
+    .pos-service-workspace--cart {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .pos-service-workspace--cart .pos-service-menu-pane {
+      display: none;
+    }
+
+    .pos-service-workspace--cart .pos-service-cart-pane {
+      width: 100%;
+      max-width: 45rem;
+      justify-self: center;
+      border-left: 0;
+    }
+
     .pos-service-menu-pane,
     .pos-service-checkout,
     .pos-service-orders {
@@ -2461,28 +2365,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       padding: 0.05rem 0 0.28rem;
     }
 
-    .pos-service-category-guide {
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 1rem;
-      margin-bottom: 0.35rem;
-      color: var(--color-muted);
-      font-size: 0.76rem;
-      font-weight: 850;
-    }
-
-    .pos-service-category-guide small {
-      color: var(--color-primary-strong);
-      font: inherit;
-    }
-
-    .pos-service-category-guide small span {
-      display: inline-block;
-      margin-left: 0.18rem;
-      font-size: 1rem;
-    }
-
     .pos-service-categories button {
       display: inline-flex;
       align-items: center;
@@ -2513,7 +2395,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
     .pos-service-product-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(11.25rem, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(12rem, 100%), 1fr));
       gap: 0.68rem;
     }
 
@@ -2522,8 +2404,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       min-width: 0;
       min-height: 7.05rem;
       display: grid;
-      grid-template-columns: 4.1rem minmax(0, 1fr);
-      gap: 0.68rem;
+      grid-template-columns: 3.4rem minmax(0, 1fr);
+      gap: 0.55rem;
       align-items: stretch;
       padding: 0.62rem;
       border: 1px solid color-mix(in srgb, var(--color-border) 78%, white);
@@ -2548,8 +2430,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     }
 
     .pos-service-product-media {
-      width: 4.1rem;
-      min-height: 100%;
+      width: 100%;
+      aspect-ratio: 1;
+      align-self: center;
       overflow: hidden;
       border-radius: 14px;
       background: color-mix(in srgb, var(--color-primary-light) 32%, white);
@@ -2570,11 +2453,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       display: flex;
       flex-direction: column;
       gap: 0.16rem;
-      padding-right: 1.75rem;
     }
 
-    .pos-service-product-copy span,
-    .pos-service-product-copy small {
+    .pos-service-product-copy span {
       overflow: hidden;
       color: var(--color-muted);
       text-overflow: ellipsis;
@@ -2594,24 +2475,17 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       text-transform: uppercase;
     }
 
-    .pos-service-product-copy small {
-      font-size: 0.68rem;
-      font-weight: 720;
-    }
-
     .pos-service-product-copy strong {
-      overflow: hidden;
       color: var(--color-text);
       font-size: 0.94rem;
       font-weight: 900;
-      line-height: 1.14;
-      display: -webkit-box;
-      -webkit-line-clamp: 2;
-      -webkit-box-orient: vertical;
+      line-height: 1.2;
+      overflow-wrap: anywhere;
     }
 
     .pos-service-product-copy b {
       margin-top: auto;
+      padding-inline-end: 1.65rem;
       color: var(--color-primary-strong);
       font-size: 1rem;
       font-weight: 950;
@@ -2620,8 +2494,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
     .pos-service-add-badge {
       position: absolute;
-      top: 0.5rem;
-      right: 0.5rem;
+      bottom: 0.5rem;
+      inset-inline-end: 0.5rem;
       min-width: 1.55rem;
       height: 1.55rem;
       display: inline-flex;
@@ -2645,12 +2519,13 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
     .pos-service-cart-title,
     .pos-service-cart-footer {
-      padding: 0.9rem 1rem;
+      flex: 0 0 auto;
+      padding: 0.55rem 0.75rem;
     }
 
     .pos-service-cart-title {
       display: flex;
-      align-items: flex-start;
+      align-items: center;
       justify-content: space-between;
       gap: 0.75rem;
       border-bottom: 1px solid color-mix(in srgb, var(--color-border) 78%, white);
@@ -2698,40 +2573,30 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       text-align: center;
     }
 
-    .pos-service-cart-empty span {
-      width: 3rem;
-      height: 3rem;
-      display: grid;
-      place-items: center;
-      border-radius: 999px;
-      background: color-mix(in srgb, var(--color-primary-light) 34%, white);
-      color: var(--color-primary-strong);
-      font-size: 1.45rem;
-      font-weight: 900;
-    }
-
     .pos-service-cart-lines {
       min-height: 0;
       flex: 1;
       overflow: auto;
-      padding: 0.75rem 1rem;
+      overscroll-behavior: contain;
+      padding: 0.55rem 0.75rem;
       display: grid;
       align-content: start;
       gap: 0.55rem;
     }
 
     .pos-service-cart-line {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 0.75rem;
-      padding: 0.72rem;
+      min-width: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 0.45rem 0.55rem;
+      padding: 0.6rem;
       border: 1px solid color-mix(in srgb, var(--color-border) 80%, white);
       border-radius: 16px;
       background: color-mix(in srgb, var(--color-bg) 58%, white);
     }
 
-    .pos-service-cart-line div {
+    .pos-service-cart-line > div:first-child {
       min-width: 0;
       display: grid;
       gap: 0.12rem;
@@ -2740,6 +2605,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     .pos-service-cart-line strong {
       color: var(--color-text);
       font-size: 0.9rem;
+      overflow-wrap: anywhere;
     }
 
     .pos-service-cart-line small,
@@ -2757,14 +2623,34 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     }
 
     .pos-service-quantity button {
-      width: 2rem;
-      height: 2rem;
+      width: 2.75rem;
+      height: 2.75rem;
       border: 1px solid color-mix(in srgb, var(--color-border) 72%, white);
       border-radius: 999px;
       background: white;
       color: var(--color-primary-strong);
       font-weight: 900;
       cursor: pointer;
+    }
+
+    .pos-service-line-note {
+      grid-column: 1 / -1;
+      display: flex;
+      gap: 0.5rem;
+      align-items: center;
+    }
+
+    .pos-service-line-note input {
+      box-sizing: border-box;
+      min-width: 0;
+      flex: 1;
+      min-height: 2.3rem;
+      padding: 0.3rem 0.5rem;
+      border: 1px solid var(--color-border);
+      border-radius: 8px;
+      background: var(--color-surface);
+      color: var(--color-text);
+      font: inherit;
     }
 
     .pos-service-cart-footer {
@@ -2791,9 +2677,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     }
 
     .pos-service-cart-footer-total {
-      margin-top: 0.18rem;
-      padding-top: 0.55rem;
-      border-top: 1px solid color-mix(in srgb, var(--color-border) 78%, white);
       color: var(--color-primary-strong);
     }
 
@@ -5591,10 +5474,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
         height: 2.75rem;
       }
 
-      .pos-service-category-guide {
-        display: flex;
-      }
-
       .pos-service-categories {
         margin-right: -0.75rem;
         padding-right: 1.5rem;
@@ -5606,34 +5485,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
         padding: 0.86rem 0.9rem 0.72rem;
       }
 
-      .pos-service-loop {
-        grid-template-columns: 1fr;
-        align-items: stretch;
-        padding: 0.72rem 0.75rem;
-      }
-
       .pos-service-tabs {
         padding: 0.62rem 0.75rem;
-      }
-
-      .pos-service-workspace {
-        grid-template-columns: minmax(0, 1fr) minmax(17rem, 20rem);
-      }
-
-      .pos-service-product-grid {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 0.55rem;
-      }
-
-      .pos-service-product-card {
-        grid-template-columns: 3.2rem minmax(0, 1fr);
-        min-height: 5.9rem;
-        padding: 0.55rem;
-      }
-
-      .pos-service-product-media {
-        width: 3.2rem;
-        border-radius: 13px;
       }
 
       .pos-service-payment-grid {
@@ -5656,12 +5509,32 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
     @media (max-width: 680px) {
       .pos-service-header {
-        flex-direction: column;
+        gap: 0.5rem;
       }
 
       .pos-service-header-actions {
-        width: 100%;
-        justify-content: space-between;
+        gap: 0.35rem;
+      }
+
+      .pos-service-tabs {
+        display: grid;
+        grid-template-columns: 1.15fr 0.9fr 1.05fr 0.95fr 1fr;
+        gap: 0.2rem;
+        padding: 0.4rem;
+      }
+
+      .pos-service-tabs button {
+        min-width: 0;
+        gap: 0.15rem;
+        padding: 0.25rem 0.1rem;
+        font-size: 0.76rem;
+      }
+
+      .pos-service-tabs span { padding-inline: 0.18rem; }
+      .pos-service-tabs .pos-service-tab-amount { display: none; }
+
+      .pos-service-quantity {
+        gap: 0.25rem;
       }
 
       .pos-service-product-grid {
@@ -5669,20 +5542,15 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       }
 
       .pos-service-workspace {
-        display: flex;
-        flex-direction: column;
-        overflow: auto;
+        grid-template-columns: minmax(0, 1fr);
       }
 
-      .pos-service-menu-pane {
-        overflow: visible;
+      .pos-service-workspace:not(.pos-service-workspace--cart) .pos-service-cart-pane {
+        display: none;
       }
 
       .pos-service-cart-pane {
-        flex: 0 0 auto;
-        min-height: 18rem;
         border-left: 0;
-        border-top: 1px solid color-mix(in srgb, var(--color-border) 76%, white);
       }
 
       .pos-service-product-card {
@@ -5691,7 +5559,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
       .pos-service-product-media {
         width: 100%;
-        min-height: 4.2rem;
+        aspect-ratio: 2;
       }
     }
 
@@ -6841,72 +6709,6 @@ export class CashierPosComponent {
     return `Orders (${count})`;
   }
 
-  posCurrentTicketsCopy(): string {
-    const count = this.posCurrentSessionOrders().length;
-    if (count <= 0) {
-      return this.cartItemCount() > 0 ? 'New ticket not sent' : 'No tickets yet';
-    }
-    return `${count} current ticket${count === 1 ? '' : 's'}`;
-  }
-
-  posCartStateCopy(): string {
-    const cartCount = this.cartItemCount();
-    if (cartCount > 0) {
-      return `${cartCount} in cart`;
-    }
-
-    const liveBill = this.payableLiveBillOrder();
-    if (liveBill) {
-      return `Bill #${liveBill.id} payable`;
-    }
-
-    if (this.canClearTable(this.effectiveCheckoutTable())) {
-      return 'Paid - close table next';
-    }
-
-    return 'Ready for items';
-  }
-
-  posNextStepCopy(table: CanvasTable): string {
-    if (this.canClearTable(table)) {
-      return 'Payment received - close the table';
-    }
-    if (this.canReleaseEmptyTable(table)) {
-      return 'Start an order or close this empty table';
-    }
-    if (this.cartItemCount() > 0) {
-      return 'Send this round to kitchen';
-    }
-    if (this.hasCheckoutWork()) {
-      return 'Collect payment or add more items';
-    }
-    if (this.posCurrentSessionOrders().length > 0) {
-      return 'Review current tickets or add another round';
-    }
-    return 'Start this table order';
-  }
-
-  posLoopSupportCopy(table: CanvasTable): string {
-    if (this.canClearTable(table)) {
-      return `${table.name} is settled. Clear it to move this visit into History.`;
-    }
-    if (this.canReleaseEmptyTable(table)) {
-      return 'No bill has been sent yet. Close the table if the guests have left.';
-    }
-    if (this.cartItemCount() > 0) {
-      const cartCount = this.cartItemCount();
-      const cartCopy = cartCount === 1 ? '1 add-on item' : `${cartCount} add-on items`;
-      return `${cartCopy} not sent yet · ${this.checkoutSummaryTotalCopy()} cart value`;
-    }
-    if (this.hasCheckoutWork()) {
-      return `${this.checkoutSummaryTableCopy()} · ${this.checkoutSummaryItemsCopy()} · ${this.checkoutSummaryTotalCopy()}`;
-    }
-    if (this.posCurrentSessionOrders().length > 0) {
-      return 'Current-session tickets stay here until the table is cleared.';
-    }
-    return 'Choose items, review the cart, then checkout without leaving this table drawer.';
-  }
-
   queueGroupSummaryLabel(group: PosQueueOrderGroup): string {
     const newestOrder = group.orders[0] ?? null;
     const freshness = newestOrder ? this.queueOrderAgeLabel(newestOrder) : 'Just now';
@@ -7410,7 +7212,7 @@ export class CashierPosComponent {
     if (this.cartItemCount() > 0) {
       const tableName = this.cartBoundTable()?.name || this.selectedTable()?.name || 'this table';
       this.notice.set(`Finish or clear ${tableName}'s current ticket before returning to the floor.`);
-      this.scrollToPaymentDock();
+      this.posDrawerView.set('cart');
       return;
     }
     this.tableWorkspaceOpen.set(false);
@@ -7563,38 +7365,12 @@ export class CashierPosComponent {
     return this.unansweredRequiredQuestionCount(product) === 0;
   }
 
-  selectedQuestionCount(product: PosSellableProduct): number {
-    return (product.questions ?? []).filter((question) => this.isQuestionAnswered(question)).length;
-  }
-
-  productDialogFooterHeadline(product: PosSellableProduct): string {
-    if (!this.canSubmitProductQuestionDialog()) {
-      const remaining = this.unansweredRequiredQuestionCount(product);
-      return `${remaining} required choice${remaining === 1 ? '' : 's'} left`;
-    }
-
-    const selected = this.selectedQuestionCount(product);
-    if (selected > 0) {
-      return `${selected} option${selected === 1 ? '' : 's'} selected`;
-    }
-
-    return this.formatPrice(product.priceCents);
-  }
-
-  productDialogFooterSummary(product: PosSellableProduct): string {
-    if (!this.canSubmitProductQuestionDialog()) {
-      return 'Answer the required questions, then send this item into the ticket.';
-    }
-
-    const price = effectiveProductPriceCents(
+  productDialogFooterPrice(product: PosSellableProduct): string {
+    return this.formatPrice(effectiveProductPriceCents(
       product.priceCents,
       product.questions,
       this.productQuestionAnswers(),
-    );
-    const destination = this.hasPayableLiveBill()
-      ? 'It will be appended to the live bill.'
-      : 'It is ready for the current ticket.';
-    return `Price with add-ons: ${this.formatPrice(price)}. ${destination}`;
+    ));
   }
 
   productActionLabel(product: PosSellableProduct): string {
@@ -7825,7 +7601,7 @@ export class CashierPosComponent {
     }
     this.hitPayFlowState.set('idle');
     if (this.tableWorkspaceOpen()) {
-      this.setPosDrawerView('menu');
+      this.setPosDrawerView('cart');
     } else {
       this.scrollToCartLines();
     }
@@ -8303,9 +8079,7 @@ export class CashierPosComponent {
       });
 
     const liveBill = this.payableLiveBillOrder();
-    if (liveBill) {
-      this.notice.set(`Added ${product.name} to the add-on round for bill #${liveBill.id}. Send the round when ready.`);
-    }
+    if (liveBill) this.notice.set(null);
   }
 
   incrementLine(lineKey: string): void {

@@ -88,6 +88,7 @@ class Tenant(SQLModel, table=True):
     # Controls discovery on the public restaurant picker. Direct tenant URLs
     # remain available so archived demos can still be opened deliberately.
     is_publicly_listed: bool = Field(default=True, index=True)
+    require_payment_before_prep: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     # Business Profile Fields
@@ -974,6 +975,7 @@ class Order(TenantMixin, table=True):
     payment_method: str | None = None  # 'hitpay', 'cash', 'terminal', etc.
     hitpay_payment_request_id: str | None = Field(default=None, index=True)
     payment_before_prep: bool = False
+    requires_hitpay: bool = False
     prep_released_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
     hitpay_checkout_started_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
     hitpay_checkout_url: str | None = None

@@ -1215,6 +1215,7 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.orderNotes = '';
         this.lastOrderId.set(orderId);
         const paidFirst = this.paymentBeforePrep() || response.payment_before_prep;
+        if (paidFirst) this.paymentBeforePrep.set(true);
         if (!paidFirst) {
           this.showSuccessToast.set(true);
           setTimeout(() => this.showSuccessToast.set(false), 3000);

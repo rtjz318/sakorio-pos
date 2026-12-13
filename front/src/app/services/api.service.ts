@@ -1429,6 +1429,7 @@ export interface Order {
   payment_before_prep?: boolean;
   prep_released_at?: string | null;
   online_checkout_started?: boolean;
+  requires_hitpay?: boolean;
   table_name: string;
   table_id?: number | null;
   table_token?: string | null;

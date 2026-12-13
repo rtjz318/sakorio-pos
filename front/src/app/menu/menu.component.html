@@ -590,7 +590,7 @@
           {{ 'COMMON.LOADING' | translate }}
         </span>
         } @else {
-        {{ (paymentBeforePrep() ? 'PAYMENTS.PAY_NOW' : placedOrders().length > 0 ? 'MENU.ADD_TO_ORDER' : 'MENU.PLACE_ORDER') | translate }}
+        {{ (paymentBeforePrep() ? 'PAYMENTS.PAY_WITH_HITPAY' : placedOrders().length > 0 ? 'MENU.ADD_TO_ORDER' : 'MENU.PLACE_ORDER') | translate }}
         }
       </button>
       }

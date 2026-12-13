@@ -61,6 +61,9 @@ class TestPaidFirstOrders(PgClientTestCase):
             models.PrintJob.job_type.in_(["kitchen_receipt", "bar_receipt"]),
         )).all()
 
+    def _all_print_jobs(self, order_id):
+        return self.session.exec(select(models.PrintJob).where(models.PrintJob.order_id == order_id)).all()
+
     def _kitchen_ids(self):
         response = self.client.get("/orders", params={"for_kitchen": "true"}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
@@ -94,8 +97,12 @@ class TestPaidFirstOrders(PgClientTestCase):
         legacy = self.client.post(f"/menu/{self.token}/order/{order_id}/request-payment",
                                   json={"qr_access": self.qr, "payment_method": "card_terminal"})
         self.assertEqual(legacy.status_code, 409, legacy.text)
+        for method in ("cash", "terminal", "hitpay"):
+            rejected = self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers,
+                                       json={"payment_method": method})
+            self.assertEqual(rejected.status_code, 409, rejected.text)
         self.assertEqual(self._checkout(order_id, access=False).status_code, 403)
-        self.assertEqual(self._prep_jobs(order_id), [])
+        self.assertEqual(self._all_print_jobs(order_id), [])
 
     def test_mor_d02_payment_releases_once_and_second_round_is_independent(self):
         first = self._draft(staff=True)
@@ -111,9 +118,9 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertNotEqual(first, second)
         self.assertNotIn(second, self._kitchen_ids())
         self.assertEqual(self._prep_jobs(second), [])
-        self.assertEqual(self._take_cash(second).status_code, 200)
+        self.assertEqual(self._take_cash(second).status_code, 409)
         self.assertEqual(len(self._prep_jobs(first)), 2)
-        self.assertEqual(len(self._prep_jobs(second)), 2)
+        self.assertEqual(self._all_print_jobs(second), [])
 
     def test_mor_d03_verified_capture_and_webhook_replay(self):
         order_id = self._draft()
@@ -129,6 +136,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         with patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "amount": "10.00"}):
             self.assertEqual(self._confirm(order_id).status_code, 409)
         self.assertNotIn(order_id, self._kitchen_ids())
+        self.assertEqual(self._all_print_jobs(order_id), [])
         payload = json.dumps(provider).encode()
         signature = hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest()
         with patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider) as retrieve:
@@ -144,6 +152,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(order.hitpay_charge_id, "charge-paid-first")
         self.assertIsNotNone(order.prep_released_at)
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
+        self.assertEqual(sum(j.job_type == "customer_receipt" for j in self._all_print_jobs(order_id)), 1)
 
     def test_mor_d04_uncertain_provider_create_blocks_retry_and_release(self):
         order_id = self._draft()
@@ -152,7 +161,34 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(self._checkout(order_id).status_code, 409)
             create.assert_called_once()
         self.assertEqual(self._take_cash(order_id).status_code, 409)
-        self.assertEqual(self._prep_jobs(order_id), [])
+        self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_tenant_policy_is_active_without_environment_override(self):
+        table = self.session.get(models.Table, self.table_id)
+        tenant = self.session.get(models.Tenant, table.tenant_id)
+        tenant.require_payment_before_prep = True
+        self.session.commit()
+        with patch.object(main.settings, "paid_first_tenant_id", None):
+            menu = self.client.get(f"/menu/{self.token}", params={"qr_access": self.qr})
+            self.assertEqual(menu.status_code, 200, menu.text)
+            self.assertTrue(menu.json()["tenant_payment_before_prep"])
+            order_id = self._draft()
+            self.assertTrue(self.session.get(models.Order, order_id).requires_hitpay)
+            self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_missing_hitpay_verification_configuration_blocks_qr_but_not_staff_ordering(self):
+        table = self.session.get(models.Table, self.table_id)
+        tenant = self.session.get(models.Tenant, table.tenant_id)
+        tenant.hitpay_webhook_salt = None
+        self.session.commit()
+        rejected = self.client.post(f"/menu/{self.token}/order", json={
+            "items": [{"product_id": self.product_id, "quantity": 1}],
+            "staff_access": main._sign_staff_menu_token(self.token),
+        })
+        self.assertEqual(rejected.status_code, 403, rejected.text)
+        staff_id = self._draft(staff=True)
+        self.assertFalse(self.session.get(models.Order, staff_id).requires_hitpay)
+        self.assertEqual(self._take_cash(staff_id).status_code, 200)
 
     def test_mor_d04_expired_round_can_cancel_but_late_capture_cannot_print(self):
         order_id = self._draft()

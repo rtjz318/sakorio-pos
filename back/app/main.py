@@ -3618,7 +3618,7 @@ def get_tenant_service_settings(
         ),
         "customer_online_payment_enabled": bool(tenant.customer_online_payment_enabled),
         "tenant_hitpay_configured": bool(_tenant_hitpay_api_key(tenant)),
-        "payment_before_prep": _paid_first_enabled(tenant.id),
+        "payment_before_prep": _paid_first_enabled(tenant),
         "ui_modules": resolve_tenant_ui_modules(tenant.ui_modules),
     }
     apply_tenant_currency_api_dict(tenant_dict)
@@ -8569,7 +8569,7 @@ def list_tables_with_status(
             "status": status,
             "operational_status": operational_status,
             "payment_status": payment_status,
-            "payment_before_prep": _paid_first_enabled(table.tenant_id),
+            "payment_before_prep": _paid_first_enabled(tenant),
             "payment_summary": payment_summary,
             "is_active": table.is_active,
             "activated_at": table.activated_at.isoformat() if table.activated_at else None,
@@ -8883,7 +8883,7 @@ def delete_table(
         raise HTTPException(status_code=404, detail=api_error_payload("table_not_found", lang))
 
     if table.is_active and (
-        _paid_first_enabled(table.tenant_id)
+        _paid_first_enabled(session.get(models.Tenant, table.tenant_id))
         or any(order.payment_before_prep and _is_order_in_current_table_session(order, table)
                for order in session.exec(select(models.Order).where(
                    models.Order.table_id == table.id, models.Order.payment_before_prep == True,
@@ -9492,8 +9492,8 @@ def _order_is_settled(order: models.Order) -> bool:
     return order.status == models.OrderStatus.paid or order.paid_at is not None
 
 
-def _paid_first_enabled(tenant_id: int | None) -> bool:
-    return tenant_id is not None and tenant_id == settings.paid_first_tenant_id
+def _paid_first_enabled(tenant: models.Tenant | None) -> bool:
+    return bool(tenant and (tenant.require_payment_before_prep or tenant.id == settings.paid_first_tenant_id))
 
 
 def _awaiting_prep_release(order: models.Order) -> bool:
@@ -9509,6 +9509,8 @@ def _release_paid_first_order(session: Session, tenant: models.Tenant, order: mo
     """Called under the order row lock, in the same transaction as settlement."""
     if not _awaiting_prep_release(order):
         return
+    if order.requires_hitpay and (order.payment_method != "hitpay" or not order.hitpay_charge_id):
+        raise HTTPException(409, "HitPay must confirm this QR order before kitchen release.")
     if (
         not order.paid_at or order.deleted_at or not table or not table.is_active
         or order.table_id != table.id or order.tenant_id != table.tenant_id
@@ -13410,14 +13412,16 @@ def get_menu(
             )
         )[0],
         "tenant_currency": _menu_cc[1],
-        "tenant_hitpay_configured": bool(_tenant_hitpay_api_key(tenant)),
+        "tenant_hitpay_configured": bool(_tenant_hitpay_api_key(tenant)) and (
+            not _paid_first_enabled(tenant) or bool(_tenant_hitpay_webhook_salt(tenant))
+        ),
         "tenant_customer_online_payment_enabled": bool(
             tenant.customer_online_payment_enabled
         ) if tenant else False,
         "tenant_immediate_payment_required": tenant.immediate_payment_required
         if tenant
         else False,
-        "tenant_payment_before_prep": _paid_first_enabled(table.tenant_id),
+        "tenant_payment_before_prep": _paid_first_enabled(tenant),
         "tenant_service_charge_percent": int(tenant.service_charge_percent or 0)
         if tenant
         else 0,
@@ -13791,6 +13795,12 @@ def create_order(
     session: Session = Depends(get_session),
 ) -> dict:
     """Public endpoint - add items to the table's shared order."""
+    return _create_table_order(table_token, order_data, session, from_staff_pos=False)
+
+
+def _create_table_order(
+    table_token: str, order_data: models.OrderCreate, session: Session, *, from_staff_pos: bool,
+) -> dict:
     table = session.exec(
         select(models.Table).where(models.Table.token == table_token).with_for_update()
     ).first()
@@ -13829,10 +13839,11 @@ def create_order(
     tenant = session.get(models.Tenant, table.tenant_id)
     if not tenant:
         raise HTTPException(status_code=404, detail="Restaurant not found")
-    paid_first = _paid_first_enabled(tenant.id)
-    staff_ordering = bool(order_data.staff_access and _verify_staff_menu_token(table_token, order_data.staff_access))
-    if paid_first and not staff_ordering and (
+    paid_first = _paid_first_enabled(tenant)
+    requires_hitpay = paid_first and not from_staff_pos
+    if requires_hitpay and (
         not tenant.customer_online_payment_enabled or not _tenant_hitpay_api_key(tenant)
+        or not _tenant_hitpay_webhook_salt(tenant)
     ):
         raise HTTPException(status_code=403, detail="Online ordering is unavailable. No order was placed.")
 
@@ -13906,6 +13917,7 @@ def create_order(
             status=models.OrderStatus.pending,
             session_id=None,
             payment_before_prep=paid_first,
+            requires_hitpay=requires_hitpay,
         )
         snapshot_order_billing_rules(new_order, tenant)
         session.add(new_order)
@@ -14318,7 +14330,7 @@ def create_staff_order(
         latitude=order_data.latitude,
         longitude=order_data.longitude,
     )
-    return create_order(table.token, shared_order, request, session)
+    return _create_table_order(table.token, shared_order, session, from_staff_pos=True)
 
 
 # ============ PUBLIC: PAYMENT REQUEST & CALL WAITER ============
@@ -14391,7 +14403,7 @@ def request_payment(
     if not order or order.table_id != table.id:
         raise HTTPException(status_code=404, detail="Order not found for this table.")
 
-    if order.payment_before_prep or _paid_first_enabled(table.tenant_id):
+    if order.payment_before_prep or _paid_first_enabled(session.get(models.Tenant, table.tenant_id)):
         raise HTTPException(status_code=409, detail="Pay at cashier is unavailable for QR orders. Use online checkout.")
 
     if order.status == models.OrderStatus.paid:
@@ -14958,6 +14970,7 @@ def list_orders(
             "paid_at": order.paid_at.isoformat() if order.paid_at else None,
             "payment_method": order.payment_method,
             "payment_before_prep": order.payment_before_prep,
+            "requires_hitpay": order.requires_hitpay,
             "prep_released_at": order.prep_released_at.isoformat() if order.prep_released_at else None,
             "online_checkout_started": bool(order.hitpay_checkout_started_at),
             "staff_urgent": bool(getattr(order, "staff_urgent", False)),
@@ -15097,6 +15110,8 @@ def mark_order_paid(
         raise HTTPException(status_code=400, detail="Order is already paid.")
     if order.status == models.OrderStatus.cancelled:
         raise HTTPException(status_code=400, detail="Cannot mark a cancelled order as paid.")
+    if order.requires_hitpay:
+        raise HTTPException(409, "This QR order must be paid through HitPay.")
     if order.payment_before_prep:
         if order.hitpay_checkout_started_at:
             raise HTTPException(status_code=409, detail="An online checkout is already in progress. Check it before collecting another payment.")

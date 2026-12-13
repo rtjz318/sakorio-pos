@@ -978,7 +978,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     class="mode-card"
                     [class.mode-card--selected]="primaryCheckoutMode() === 'cash'"
                     (click)="selectSettlementMode('cash')"
-                    [disabled]="processingCheckout()">
+                    [disabled]="processingCheckout() || qrOrderRequiresHitPay()">
                       <span class="micro-label">Counter cash</span>
                       <strong>Counter cash — staff only</strong>
                       <small>Internal counter settlement</small>
@@ -988,7 +988,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     class="mode-card"
                     [class.mode-card--selected]="primaryCheckoutMode() === 'card_terminal'"
                     (click)="selectSettlementMode('card_terminal')"
-                    [disabled]="processingCheckout()">
+                    [disabled]="processingCheckout() || qrOrderRequiresHitPay()">
                       <span class="micro-label">Terminal</span>
                       <strong>Use terminal</strong>
                       <small>Machine confirmed</small>
@@ -1007,7 +1007,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   }
                 </div>
                 <p class="settlement-policy-note">
-                  Customer QR checkout shows HitPay or card-at-table only. Cash is staff-only for counter settlement and manager reconciliation.
+                  @if (paymentBeforePrep()) {
+                    QR orders are HitPay only. Cash and terminal payments are for staff-entered orders.
+                  } @else {
+                    Customer QR checkout shows HitPay or card-at-table only. Cash is staff-only for counter settlement and manager reconciliation.
+                  }
                 </p>
                 <p class="settlement-policy-note settlement-policy-note--warning">
                   Launch guardrail: one table session settles as one bill. Split bills, partial payments, refunds and reopened paid bills must be handled by a manager outside this screen until the accounting module is enabled.
@@ -1685,7 +1689,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           class="mode-card"
                           [class.mode-card--selected]="primaryCheckoutMode() === 'cash'"
                           (click)="selectSettlementMode('cash')"
-                          [disabled]="processingCheckout()">
+                          [disabled]="processingCheckout() || qrOrderRequiresHitPay()">
                           <span class="micro-label">Counter cash</span>
                           <strong>Counter cash — staff only</strong>
                           <small>Internal counter settlement</small>
@@ -1695,7 +1699,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           class="mode-card"
                           [class.mode-card--selected]="primaryCheckoutMode() === 'card_terminal'"
                           (click)="selectSettlementMode('card_terminal')"
-                          [disabled]="processingCheckout()">
+                          [disabled]="processingCheckout() || qrOrderRequiresHitPay()">
                           <span class="micro-label">Terminal</span>
                           <strong>Use terminal</strong>
                           <small>Machine confirmed</small>
@@ -1714,7 +1718,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         }
                       </div>
                       <p class="settlement-policy-note settlement-policy-note--drawer">
-                        Customer QR checkout shows HitPay or card-at-table only. Cash is staff-only for counter settlement and manager reconciliation.
+                        @if (paymentBeforePrep()) {
+                          QR orders are HitPay only. Cash and terminal payments are for staff-entered orders.
+                        } @else {
+                          Customer QR checkout shows HitPay or card-at-table only. Cash is staff-only for counter settlement and manager reconciliation.
+                        }
                       </p>
                       <p class="settlement-policy-note settlement-policy-note--drawer settlement-policy-note--warning">
                         Launch guardrail: keep one active bill per table. For split payments, table merges or paid-bill corrections, collect the manager decision before closing the table.
@@ -6760,7 +6768,9 @@ export class CashierPosComponent {
       .sort((a, b) => this.compareQueueGroups(a, b));
   });
   showQueuePanel = computed(() => false);
+  qrOrderRequiresHitPay = computed(() => !!this.payableLiveBillOrder()?.requires_hitpay);
   primaryCheckoutMode = computed<PosSettlementMode>(() => {
+    if (this.qrOrderRequiresHitPay()) return 'hitpay';
     const mode = this.selectedSettlementMode();
     if (mode === 'hitpay' && !this.hitPayConfigured()) {
       return 'card_terminal';
@@ -6781,6 +6791,7 @@ export class CashierPosComponent {
   canSubmitCart = computed(() =>
     !!this.effectiveCheckoutTable() &&
     this.hasCheckoutWork() &&
+    (!this.qrOrderRequiresHitPay() || this.hitPayConfigured()) &&
     !(this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) &&
     (!this.payableLiveBillOrder()?.online_checkout_started ||
       (this.primaryCheckoutMode() === 'hitpay' && this.cartItemCount() === 0)) &&
@@ -7447,6 +7458,7 @@ export class CashierPosComponent {
   }
 
   selectSettlementMode(mode: PosSettlementMode): void {
+    if (this.qrOrderRequiresHitPay() && mode !== 'hitpay') return;
     if (mode === 'hitpay' && !this.hitPayConfigured()) {
       this.notice.set('HitPay is not configured in this local tenant yet, so manual settlement stays active.');
       return;
@@ -7692,6 +7704,7 @@ export class CashierPosComponent {
   }
 
   settlementActionSupportCopy(): string {
+    if (this.qrOrderRequiresHitPay()) return 'HitPay must confirm this QR order before the kitchen receives it.';
     if (this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) {
       return 'Pay the existing round separately before adding items. Clear the local cart to settle it here.';
     }
@@ -7794,7 +7807,7 @@ export class CashierPosComponent {
   }
 
   switchPaymentRecoveryToTerminal(): void {
-    if (this.processingCheckout()) {
+    if (this.processingCheckout() || this.qrOrderRequiresHitPay()) {
       return;
     }
     this.hitPayFlowState.set('idle');
@@ -8507,6 +8520,10 @@ export class CashierPosComponent {
     const liveBill = this.payableLiveBillOrder();
     const hasCartLines = this.cartLines().length > 0;
     const checkoutAmountCents = this.checkoutAmountCents();
+    if (liveBill?.requires_hitpay && mode !== 'hitpay') {
+      this.error.set('This QR order must be paid through HitPay.');
+      return;
+    }
     if (liveBill?.payment_before_prep && hasCartLines) {
       this.error.set('Finish the existing round before adding more items.');
       return;

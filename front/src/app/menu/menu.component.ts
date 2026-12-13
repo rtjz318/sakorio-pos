@@ -1416,6 +1416,8 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.orderEditError.set(null);
     this.api.cancelOrder(this.tableToken, orderId, this.sessionId, this.qrAccess ?? undefined, this.staffAccess ?? undefined).subscribe({
       next: () => {
+        this.placedOrders.update(orders => orders.filter(order => order.id !== orderId));
+        this.saveOrders();
         this.finishOrderEdit();
       },
       error: (err) => this.finishOrderEdit(err.error?.detail ?? 'Could not cancel this order.'),

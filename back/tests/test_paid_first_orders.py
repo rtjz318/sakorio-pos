@@ -324,10 +324,10 @@ class TestPaidFirstOrders(PgClientTestCase):
         with patch.object(main, "_hitpay_create_payment_request",
                           return_value={"id": "req-paid-first", "url": HOSTED_URL}):
             self.assertEqual(self._checkout(order_id).status_code, 200)
-        with patch.object(main, "_hitpay_retrieve_payment_request",
-                          return_value={**self._provider_payment(order_id), "status": "expired", "payments": []}):
+        with patch.object(main, "_close_cancelled_hitpay_link") as cleanup:
             cancelled = self.client.delete(f"/menu/{self.token}/order/{order_id}", params={"qr_access": self.qr})
             self.assertEqual(cancelled.status_code, 200, cancelled.text)
+            cleanup.assert_called_once_with(order_id)
         next_order = self._draft(key="round-after-expiry")
         with patch.object(main, "_hitpay_retrieve_payment_request", return_value=self._provider_payment(order_id)):
             late = self._confirm(order_id)
@@ -373,25 +373,54 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertFalse(self.session.get(models.OrderItem, item.id, populate_existing=True).removed_by_customer)
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
 
-    def test_customer_cancel_closes_pending_link_but_not_an_in_flight_charge(self):
+    def test_customer_cancel_does_not_wait_for_hitpay_and_late_completion_cannot_print(self):
         order_id = self._draft()
-        provider = {**self._provider_payment(order_id), "status": "pending"}
-        deleted = requests.Response()
-        deleted.status_code = 200
-        deleted._content = b'{"success":true}'
+        provider = self._provider_payment(order_id)
         with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
-              patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "payments": [{"status": "pending"}]}) as retrieve,
-              patch.object(main.requests, "delete", return_value=deleted) as close):
+              patch.object(main, "_hitpay_retrieve_payment_request", side_effect=requests.Timeout) as retrieve,
+              patch.object(main, "_close_cancelled_hitpay_link") as cleanup):
             self.assertEqual(self._checkout(order_id).status_code, 200)
             path = f"/menu/{self.token}/order/{order_id}"
-            self.assertEqual(self.client.delete(path, params={"qr_access": self.qr}).status_code, 409)
-            close.assert_not_called()
-            retrieve.return_value = {**provider, "payments": []}
+            self.assertEqual(self.client.delete(path).status_code, 403)
+            cleanup.assert_not_called()
             result = self.client.delete(path, params={"qr_access": self.qr})
             self.assertEqual(result.status_code, 200, result.text)
-            close.assert_called_once()
+            self.assertEqual(self.client.delete(path, params={"qr_access": self.qr}).status_code, 200)
+            cleanup.assert_called_once_with(order_id)
+            retrieve.assert_not_called()
+            self.assertEqual(self._checkout(order_id).status_code, 409)
+        payload = json.dumps(provider).encode()
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider):
+            result = self.client.post("/payments/hitpay/webhook", content=payload, headers={
+                "Hitpay-Signature": hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest(),
+                "Hitpay-Event-Type": "payment_request.completed",
+            })
+            self.assertEqual(result.status_code, 409, result.text)
+        order = self.session.get(models.Order, order_id, populate_existing=True)
+        self.assertEqual(order.status, models.OrderStatus.cancelled)
+        self.assertIsNone(order.paid_at)
         self.assertEqual(self._all_print_jobs(order_id), [])
         self.assertNotEqual(self._draft(key="new-after-cancel"), order_id)
+
+    def test_hitpay_create_in_flight_cannot_return_link_after_cancel(self):
+        order_id = self._draft()
+
+        def cancel_during_create(**_kwargs):
+            result = self.client.delete(f"/menu/{self.token}/order/{order_id}", params={"qr_access": self.qr})
+            self.assertEqual(result.status_code, 200, result.text)
+            return {"id": "req-cancel-during-create", "url": HOSTED_URL}
+
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=cancel_during_create),
+              patch.object(main, "_close_cancelled_hitpay_link") as cleanup):
+            checkout = self._checkout(order_id)
+        self.assertEqual(checkout.status_code, 409, checkout.text)
+        self.assertNotIn(HOSTED_URL, checkout.text)
+        self.assertEqual(cleanup.call_count, 2)
+        order = self.session.get(models.Order, order_id, populate_existing=True)
+        self.assertEqual(order.status, models.OrderStatus.cancelled)
+        self.assertEqual(order.hitpay_payment_request_id, "req-cancel-during-create")
+        self.assertIsNone(order.hitpay_checkout_url)
+        self.assertEqual(self._all_print_jobs(order_id), [])
 
     def test_cancel_pending_response_without_payments_uses_provider_closure(self):
         order_id = self._draft()
@@ -400,7 +429,8 @@ class TestPaidFirstOrders(PgClientTestCase):
         deleted = requests.Response()
         deleted.status_code = 200
         deleted._content = b'{"success":true}'
-        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
+        with (patch.object(main, "Session", return_value=self._test_cleanup_session()),
+              patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
               patch.object(main, "_hitpay_retrieve_payment_request", return_value=pending),
               patch.object(main.requests, "delete", return_value=deleted) as close):
             self.assertEqual(self._checkout(order_id).status_code, 200)
@@ -409,27 +439,37 @@ class TestPaidFirstOrders(PgClientTestCase):
             close.assert_called_once()
         self.assertEqual(self._all_print_jobs(order_id), [])
 
-    def test_cancel_without_provider_closure_keeps_order_and_explains_result(self):
+    def _test_cleanup_session(self):
+        # The production job uses a fresh committed DB session; use this test's
+        # rollback-bound data while exercising the background task in TestClient.
+        from contextlib import nullcontext
+        return nullcontext(self.session)
+
+    def test_cancel_without_provider_closure_still_removes_order(self):
         order_id = self._draft()
         provider = {**self._provider_payment(order_id), "status": "pending", "payments": []}
-        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
+        with (patch.object(main, "Session", return_value=self._test_cleanup_session()),
+              patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
               patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider),
-              patch.object(main.requests, "delete", side_effect=requests.Timeout)):
+              patch.object(main.requests, "delete", side_effect=requests.Timeout) as close):
             self.assertEqual(self._checkout(order_id).status_code, 200)
             result = self.client.delete(f"/menu/{self.token}/order/{order_id}", params={"qr_access": self.qr})
-        self.assertEqual(result.status_code, 409)
-        self.assertEqual(result.json()["detail"], {"code": "HITPAY_LINK_NOT_CLOSED",
-            "message": "The payment link could not be closed. Your order was not cancelled."})
+        self.assertEqual(result.status_code, 200, result.text)
+        close.assert_called_once()
         order = self.session.get(models.Order, order_id, populate_existing=True)
-        self.assertEqual(order.status, models.OrderStatus.pending)
+        self.assertEqual(order.status, models.OrderStatus.cancelled)
         self.assertEqual(order.hitpay_payment_request_id, provider["id"])
         self.assertEqual(self._all_print_jobs(order_id), [])
 
     def test_last_item_removal_leaves_table_orderable_without_payment(self):
         order_id = self._draft()
         item = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).one()
-        response = self.client.delete(f"/menu/{self.token}/order/{order_id}/items/{item.id}",
-                                      params={"qr_access": self.qr})
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": "req-last", "url": HOSTED_URL}),
+              patch.object(main, "_close_cancelled_hitpay_link") as cleanup):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            response = self.client.delete(f"/menu/{self.token}/order/{order_id}/items/{item.id}",
+                                          params={"qr_access": self.qr})
+            cleanup.assert_called_once_with(order_id)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["items_remaining"], 0)
         self.assertEqual(self._all_print_jobs(order_id), [])

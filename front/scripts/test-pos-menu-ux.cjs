@@ -243,9 +243,7 @@ async function verifyCustomerCancellation(browser) {
   await page.route(`${orderPath}?*`, route => route.fulfill({ json: { order: draft } }));
   await page.route(`${orderPath}/41?*`, route => {
     assert.equal(route.request().method(), 'DELETE');
-    if (++attempts === 1) return route.fulfill({ status: 409, json: { detail: {
-      code: 'HITPAY_LINK_NOT_CLOSED', message: 'The payment link could not be closed. Your order was not cancelled.',
-    } } });
+    attempts++;
     draft = null;
     return route.fulfill({ json: { status: 'order_cancelled', order_id: 41 } });
   });
@@ -253,12 +251,10 @@ async function verifyCustomerCancellation(browser) {
   const tracker = page.getByRole('region', { name: 'Your orders' });
   const cancel = tracker.getByRole('button', { name: 'Cancel', exact: true });
   await cancel.click();
-  await page.getByRole('alert').filter({ hasText: 'Your order was not cancelled.' }).waitFor();
-  assert.equal(await page.getByText('Ask staff to check HitPay', { exact: false }).count(), 0);
-  await cancel.click();
   await tracker.waitFor({ state: 'detached' });
-  assert.equal(attempts, 2);
-  console.log('PASS UX-C12 customer: cancellation explains failure, then clears order on success without a staff step');
+  assert.equal(attempts, 1);
+  assert.equal(await page.getByText('Ask staff to check HitPay', { exact: false }).count(), 0);
+  console.log('PASS UX-C12 customer: one cancellation clears an unpaid HitPay order without a staff step');
   await page.close();
 }
 

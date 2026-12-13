@@ -2958,15 +2958,6 @@ export class ApiService {
     );
   }
 
-  checkHitPayCheckoutStatus(orderId: number, tableToken: string): Observable<{
-    status: 'paid' | 'payable' | 'expired' | 'not_started'; order_id: number;
-  }> {
-    return this.http.post<{ status: 'paid' | 'payable' | 'expired' | 'not_started'; order_id: number }>(
-      `${this.apiUrl}/orders/${orderId}/create-hitpay-payment-request`, { check_only: true },
-      { params: { table_token: tableToken } },
-    );
-  }
-
   confirmHitPayPayment(
     orderId: number,
     tableToken: string

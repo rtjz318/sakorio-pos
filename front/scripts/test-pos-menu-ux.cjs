@@ -22,6 +22,11 @@ const settings = { id: 3, name: 'Morinaga QA', currency_code: 'SGD', payment_bef
   service_charge_percent: 10, prices_include_tax: false, default_tax_rate_percent: 9 };
 const table = { id: 9, name: 'T09', tenant_id: 3, seats: 4, is_active: true, status: 'occupied',
   operational_status: 'occupied', payment_before_prep: true, activated_at: new Date().toISOString() };
+const otherTable = { ...table, id: 10, name: 'T10' };
+const pendingBill = { id: 41, table_id: 9, status: 'pending', payment_before_prep: true,
+  requires_hitpay: true, online_checkout_started: true, total_cents: 719, subtotal_cents: 600,
+  created_at: new Date().toISOString(), items: [{ id: 1, product_id: chicken.id, product_name: chicken.name,
+    price_cents: 600, quantity: 1, customization_summary: '2 pcs', status: 'pending' }] };
 
 async function pageFor(browser, viewport, pendingOrder = false) {
   const page = await browser.newPage({ viewport });
@@ -33,14 +38,10 @@ async function pageFor(browser, viewport, pendingOrder = false) {
     if (req.method() !== 'GET') return route.fulfill({ status: 405, json: {} });
     if (path === '/users/me') json = { id: 1, tenant_id: 3, role: 'owner', email: 'qa@localhost' };
     else if (path === '/tenant/service-settings' || path === '/tenant/settings') json = settings;
-    else if (path === '/tables/with-status') json = [table];
+    else if (path === '/tables/with-status') json = [table, otherTable];
     else if (path === '/products') json = products;
     else if (path === '/ws-token') json = {};
-    else if (path === '/menu/qa-table/order') json = { order: pendingOrder ? {
-      id: 41, status: 'pending', payment_before_prep: true, total_cents: 984,
-      items: [{ id: 1, product_id: chicken.id, product_name: chicken.name, price_cents: 600,
-        quantity: 1, customization_summary: '2 pcs', status: 'pending' }],
-    } : null };
+    else if (path === '/menu/qa-table/order') json = { order: pendingOrder ? pendingBill : null };
     else if (path === '/menu/qa-table') json = { products, table_is_active: true,
       tenant_id: 3, tenant_name: settings.name, table_name: table.name, tenant_currency_code: 'SGD',
       tenant_payment_before_prep: true, tenant_hitpay_configured: true, tenant_customer_online_payment_enabled: true,
@@ -88,7 +89,7 @@ async function verifyStaff(browser, viewport) {
   await drawer.getByRole('button', { name: /^History/ }).click();
   await drawer.getByRole('button', { name: /^Add items$/ }).click();
   await menu.getByRole('button', { name: /Oolong Tea/ }).waitFor();
-  console.log(`PASS staff ${viewport.width}×${viewport.height}: menu, cart, options, notes, quantity, pay breakdown, orders and history`);
+  console.log(`PASS UX-S01–S03 staff ${viewport.width}×${viewport.height}: menu, cart, options, notes, quantity, bill breakdown, orders and history`);
   await page.close();
 }
 
@@ -96,6 +97,13 @@ async function verifyCustomer(browser, viewport) {
   const page = await pageFor(browser, viewport);
   await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
   const add = product => page.getByRole('button', { name: `Add ${product.name} to cart`, exact: true }).first().click();
+  await page.getByRole('heading', { name: 'Ramen', exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'Deep Fried Menu', exact: true }).waitFor();
+  const search = page.getByRole('searchbox', { name: 'Search menu' });
+  await search.fill('Karaage');
+  await page.getByRole('heading', { name: 'Ramen', exact: true }).waitFor({ state: 'hidden' });
+  await page.getByRole('search').getByRole('button', { name: 'Clear' }).click();
+  await page.getByRole('heading', { name: 'Ramen', exact: true }).waitFor();
   await add(ramen);
   const dialog = page.locator('dialog.modifier-dialog');
   await dialog.waitFor();
@@ -131,7 +139,7 @@ async function verifyCustomer(browser, viewport) {
   assert.ok(await cart.getByRole('button', { name: 'Pay with HitPay' }).isVisible());
   assert.equal(await cart.getByText(/Pay at (cashier|counter|terminal)/i).count(), 0);
   assert.equal(await page.getByRole('region', { name: 'Your orders' }).count(), 0);
-  console.log(`PASS customer ${viewport.width}×${viewport.height}: required choice, noodle & topping price, 2/4-piece selection, cancellation, cart totals, HitPay-only CTA`);
+  console.log(`PASS UX-C01–C04 customer ${viewport.width}×${viewport.height}: required options, noodle/topping price, 2/4-piece portions, cart totals, HitPay-only action`);
   await page.close();
 }
 
@@ -163,7 +171,152 @@ async function verifyPendingCustomerOrder(browser) {
   await pay.click();
   await page.getByRole('status').filter({ hasText: /Paid.*41/s }).waitFor();
   assert.equal(attempts, 2);
-  console.log('PASS pending customer order: accessible summary, payment review message, verified recovery without redirect');
+  console.log('PASS UX-C05 customer: accessible summary, payment review message, verified recovery without redirect');
+  await page.close();
+}
+
+async function verifyFreshCustomerCheckout(browser) {
+  const page = await pageFor(browser, { width: 390, height: 844 });
+  let draft = null;
+  let creates = 0;
+  let linkRequests = 0;
+  const hosted = new URL('/qa-hitpay/checkout/41', base).href;
+  await page.route('**/api/menu/qa-table/order?*', async route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { order: draft } });
+    await route.fallback();
+  });
+  await page.route('**/api/menu/qa-table/order', async route => {
+    assert.equal(route.request().method(), 'POST');
+    creates++;
+    const payload = route.request().postDataJSON();
+    assert.equal(payload.items[0].product_id, tea.id);
+    assert.equal(payload.items[0].quantity, 1);
+    assert.ok(payload.idempotency_key);
+    draft = { ...pendingBill, online_checkout_started: false };
+    return route.fulfill({ json: { order_id: 41, payment_before_prep: true } });
+  });
+  await page.route('**/api/orders/41/create-hitpay-payment-request?*', async route => {
+    linkRequests++;
+    draft = pendingBill;
+    return route.fulfill({ json: { status: 'payable', checkout_url: hosted, order_id: 41 } });
+  });
+  await page.route(hosted, route => route.fulfill({ contentType: 'text/html', body: '<h1>Simulated hosted checkout</h1>' }));
+  await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
+  await page.getByRole('button', { name: `Add ${tea.name} to cart`, exact: true }).first().click();
+  await page.getByRole('button', { name: 'Review current cart' }).click();
+  await page.locator('.cart-expanded-content').getByRole('button', { name: 'Pay with HitPay' }).click();
+  await page.locator('.payment-options-sheet').getByRole('button', { name: /Pay with HitPay/ }).click();
+  await page.getByRole('heading', { name: 'Simulated hosted checkout' }).waitFor();
+  assert.equal(creates, 1);
+  assert.equal(linkRequests, 1);
+  console.log('PASS UX-C06 customer: fresh cart submits one draft and opens hosted checkout');
+  await page.close();
+}
+
+async function verifyUnavailableCustomerTable(browser) {
+  const page = await pageFor(browser, { width: 390, height: 844 });
+  let closed = true;
+  await page.route('**/api/menu/qa-table?*', route => route.fulfill({
+    status: closed ? 403 : 404,
+    json: closed ? { detail: { code: 'TABLE_CLOSED', table_name: 'T09', tenant_name: settings.name } } : {},
+  }));
+  const menuUrl = new URL('/menu/qa-table?qr_access=local-fixture', base).href;
+  await page.goto(menuUrl);
+  await page.getByText(/table (is )?closed|table.*not accepting orders/i).first().waitFor();
+  assert.equal(await page.locator('.add-to-cart-btn').count(), 0);
+  closed = false;
+  await page.reload();
+  await page.getByRole('heading', { name: 'Menu link not available' }).waitFor();
+  assert.equal(await page.locator('.add-to-cart-btn').count(), 0);
+  console.log('PASS UX-C01 customer: closed and invalid QR states never expose ordering controls');
+  await page.close();
+}
+
+async function verifyStaffPaymentReturn(browser) {
+  const page = await pageFor(browser, { width: 1024, height: 600 });
+  let confirmationCalls = 0;
+  let retries = 0;
+  let settleCalls = 0;
+  let verified = false;
+  let releaseConfirmation;
+  const confirmationGate = new Promise(resolve => { releaseConfirmation = resolve; });
+  const context = page.context();
+  const hosted = new URL('/qa-hitpay/reopen/41', base).href;
+  await context.route(hosted, route => route.fulfill({ contentType: 'text/html', body: '<h1>Original HitPay link</h1>' }));
+  await page.route('**/api/tables/with-status', route => route.fulfill({ json: [{ ...table, active_order_id: 41 }, otherTable] }));
+  await page.route('**/api/orders', route => route.fulfill({ json: [verified
+    ? { ...pendingBill, status: 'paid', payment_method: 'hitpay', paid_at: new Date().toISOString() }
+    : pendingBill] }));
+  await page.route('**/api/tables/9/staff-menu-token', route => route.fulfill({ json: { token: 'fixture', table_token: 'qa-table' } }));
+  await page.route('**/api/orders/41/mark-paid', route => { settleCalls++; return route.fulfill({ status: 409, json: {} }); });
+  await page.route('**/api/orders/41/confirm-hitpay-payment?*', async route => {
+    confirmationCalls++;
+    await confirmationGate;
+    if (confirmationCalls === 2) {
+      verified = true;
+      return route.fulfill({ json: { status: 'paid', order_id: 41 } });
+    }
+    return route.fulfill({ status: 409, json: { detail: 'HitPay has not confirmed payment.' } });
+  });
+  await page.route('**/api/orders/41/create-hitpay-payment-request?*', async route => {
+    assert.equal(route.request().postDataJSON().check_only, undefined);
+    retries++;
+    return retries === 1
+      ? route.fulfill({ status: 409, json: { detail: 'Payment status unknown' } })
+      : route.fulfill({ json: { status: 'payable', checkout_url: hosted, order_id: 41 } });
+  });
+  await page.goto(new URL('/pos?tableId=9&orderId=41&paymentReturn=hitpay&status=pending', base).href);
+  const drawer = page.locator('.pos-service-drawer');
+  const retry = drawer.getByRole('button', { name: /Reopen HitPay link/ });
+  await retry.waitFor();
+  assert.equal(confirmationCalls, 0);
+  assert.equal(await drawer.getByText(/HitPay needs attention|Do not close the table/).count(), 0);
+  assert.equal(await drawer.getByRole('button', { name: /Check HitPay status|Use terminal|Counter cash|Close table/ }).count(), 0);
+  await retry.click();
+  await drawer.getByRole('alert').filter({ hasText: 'HitPay payment not confirmed' }).waitFor();
+  await drawer.getByRole('button', { name: 'Back to tables' }).click();
+  await drawer.waitFor({ state: 'detached' });
+  await page.locator('.table-card-main').filter({ hasText: 'T10' }).click();
+  await drawer.getByRole('heading', { name: 'T10' }).waitFor();
+  await drawer.locator('.pos-service-menu-pane').getByRole('button', { name: /Oolong Tea/ }).click();
+  await drawer.getByRole('button', { name: /^Cart 1$/ }).waitFor();
+  await drawer.getByRole('button', { name: 'Back to tables' }).click();
+  await drawer.waitFor({ state: 'detached' });
+  await page.locator('.table-card-main').filter({ hasText: 'T09' }).click();
+  await retry.waitFor();
+  assert.equal(await drawer.getByRole('button', { name: /^Cart 1$/ }).count(), 0);
+  const popup = page.waitForEvent('popup');
+  await retry.click();
+  const hostedPage = await popup;
+  await hostedPage.getByRole('heading', { name: 'Original HitPay link' }).waitFor();
+  await hostedPage.close();
+  await drawer.getByRole('button', { name: 'Back to tables' }).click();
+  await drawer.waitFor({ state: 'detached' });
+  await page.locator('.table-card-main').filter({ hasText: 'T10' }).click();
+  await drawer.getByRole('button', { name: /^Cart 1$/ }).waitFor();
+  assert.equal(settleCalls, 0);
+  assert.equal(retries, 2);
+  console.log('PASS UX-S04–S06 staff: pending return, optional retry, table switch, original link, preserved table-specific cart');
+
+  await page.goto(new URL('/pos?tableId=9&orderId=41&paymentReturn=hitpay&status=completed', base).href);
+  await retry.waitFor();
+  await drawer.getByRole('button', { name: 'Back to tables' }).click();
+  await drawer.waitFor({ state: 'detached' });
+  await page.waitForFunction(() => !new URL(location.href).searchParams.has('tableId'));
+  assert.equal(confirmationCalls, 1);
+  const confirmationFinished = page.waitForResponse(response => response.url().includes('confirm-hitpay-payment'));
+  releaseConfirmation();
+  await confirmationFinished;
+  assert.equal(await drawer.count(), 0);
+  console.log('PASS UX-S07 staff: in-flight confirmation does not lock navigation or reopen the table');
+
+  await page.reload();
+  await page.goto(new URL('/pos?tableId=9&orderId=41&paymentReturn=hitpay&status=completed', base).href);
+  await drawer.getByText(/HitPay (payment )?(confirmed|completed)/i).first().waitFor();
+  assert.equal(await retry.count(), 0);
+  assert.equal(confirmationCalls, 2);
+  assert.equal(settleCalls, 0);
+  console.log('PASS UX-S07 staff: verified confirmation shows paid outcome and removes retry without a manual tender');
   await page.close();
 }
 
@@ -175,5 +328,8 @@ async function verifyPendingCustomerOrder(browser) {
       await verifyCustomer(browser, viewport);
     }
     await verifyPendingCustomerOrder(browser);
+    await verifyFreshCustomerCheckout(browser);
+    await verifyUnavailableCustomerTable(browser);
+    await verifyStaffPaymentReturn(browser);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

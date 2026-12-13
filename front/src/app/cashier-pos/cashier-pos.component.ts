@@ -4,7 +4,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { TranslatePipe } from '@ngx-translate/core';
-import { catchError, forkJoin, firstValueFrom, of } from 'rxjs';
+import { catchError, forkJoin, firstValueFrom, of, timeout } from 'rxjs';
 import {
   ApiService,
   CanvasTable,
@@ -102,7 +102,6 @@ interface PosCheckoutBreakdown {
   estimated: boolean;
 }
 
-type PosHitPayFlowState = 'idle' | 'redirecting' | 'confirming' | 'cancelled' | 'failed';
 type PosDrawerView = 'menu' | 'cart' | 'checkout' | 'orders' | 'history';
 type QueueResolutionAction = 'cancelled' | 'no_show';
 
@@ -949,37 +948,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     <span class="muted-pill">{{ checkoutSummaryItemsCopy() }}</span>
                   </div>
                 </div>
-                @if (hitPayFlowState() !== 'idle') {
-                  <div class="payment-state-strip" [class.payment-state-strip--error]="hitPayFlowState() === 'failed'">
-                    <span class="muted-pill muted-pill--accent">{{ hitPayStateLabel() }}</span>
-                    <small>{{ hitPayStateCopy() }}</small>
-                    @if (paymentRecoveryVisible()) {
-                      <div class="action-row action-row--secondary">
-                        <button
-                          type="button"
-                          class="btn btn-primary btn-sm"
-                          (click)="retryHitPayPayment()"
-                          [disabled]="!canRetryHitPayPayment()">
-                          Retry HitPay
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-secondary btn-sm"
-                          (click)="switchPaymentRecoveryToTerminal()"
-                          [disabled]="processingCheckout()">
-                          Use terminal instead
-                        </button>
-                        <button
-                          type="button"
-                          class="btn btn-ghost btn-sm"
-                          (click)="backToCartFromPaymentRecovery()"
-                          [disabled]="processingCheckout()">
-                          Back to cart
-                        </button>
-                      </div>
-                    }
-                  </div>
-                }
                 <div class="settlement-mode-grid settlement-mode-grid--compact">
                   <button
                     type="button"
@@ -1255,15 +1223,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         {{ 'TABLES.CLOSE_TABLE' | translate }}
                       </button>
                     }
-                    <button type="button" class="pos-service-close" (click)="closeTableWorkspace()" aria-label="Close POS table service">×</button>
+                    <button type="button" class="pos-service-close" (click)="closeTableWorkspace()" aria-label="Back to tables">×</button>
                   </div>
                 </header>
 
                 @if (error()) {
                   <div class="error-banner" role="alert">{{ error() }}</div>
-                }
-                @if (hitPayStatusNotice(); as statusNotice) {
-                  <div class="notice-banner" role="status">{{ statusNotice }}</div>
                 }
 
                 <nav class="pos-service-tabs" aria-label="POS table views">
@@ -1579,37 +1544,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             </button>
                           </div>
                       }
-                      @if (hitPayFlowState() !== 'idle') {
-                        <div class="payment-state-strip" [class.payment-state-strip--error]="hitPayFlowState() === 'failed'">
-                          <span class="muted-pill muted-pill--accent">{{ hitPayStateLabel() }}</span>
-                          <small>{{ hitPayStateCopy() }}</small>
-                          @if (paymentRecoveryVisible()) {
-                            <div class="action-row action-row--secondary">
-                              <button
-                                type="button"
-                                class="btn btn-primary btn-sm"
-                                (click)="retryHitPayPayment()"
-                                [disabled]="!canRetryHitPayPayment()">
-                                Retry HitPay
-                              </button>
-                              <button
-                                type="button"
-                                class="btn btn-secondary btn-sm"
-                                (click)="switchPaymentRecoveryToTerminal()"
-                                [disabled]="processingCheckout()">
-                                Use terminal instead
-                              </button>
-                              <button
-                                type="button"
-                                class="btn btn-ghost btn-sm"
-                                (click)="backToCartFromPaymentRecovery()"
-                                [disabled]="processingCheckout()">
-                                Back to cart
-                              </button>
-                            </div>
-                          }
-                        </div>
-                      }
+                      @if (!billUsesHitPayOnly()) {
                       <div class="pos-service-payment-grid">
                         <button
                           type="button"
@@ -1644,20 +1579,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           </button>
                         }
                       </div>
-                      @if (qrOrderRequiresHitPay()) {
-                        <p class="settlement-policy-note settlement-policy-note--drawer">QR orders require HitPay.</p>
                       }
                       <div class="pos-service-paybar">
                         <div>
-                          <span>Selected method</span>
+                          <span>{{ billUsesHitPayOnly() ? ('TABLES.PAYMENT_UNPAID' | translate) : 'Selected method' }}</span>
                           <strong>{{ primarySettlementModeLabel() }}</strong>
-                          <small>{{ settlementActionSupportCopy() }}</small>
                         </div>
-                        @if (payableLiveBillOrder()?.online_checkout_started) {
-                          <button type="button" class="btn btn-secondary btn-sm" (click)="checkHitPayStatus()" [disabled]="processingCheckout()">
-                            Check HitPay status
-                          </button>
-                        }
                         <button
                           type="button"
                           id="pos-drawer-settlement-submit"
@@ -3968,17 +3895,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
         font-size: 0.68rem;
       }
 
-      .payment-state-strip {
-        padding: 0.42rem 0.52rem;
-        gap: 0.28rem;
-      }
-
-      .payment-state-strip small {
-        font-size: 0.69rem;
-        line-height: 1.18;
-        flex-basis: 100%;
-      }
-
       .queue-panel--table-history {
         gap: 0.58rem;
         padding: 0.72rem;
@@ -4800,30 +4716,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
         color-mix(in srgb, var(--color-surface) 96%, white)
       );
       box-shadow: var(--shadow-sm);
-    }
-
-    .payment-state-strip {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.42rem;
-      flex-wrap: wrap;
-      padding: 0.48rem 0.62rem;
-      border: 1px solid color-mix(in srgb, var(--color-primary) 12%, var(--color-border));
-      border-radius: var(--radius-lg);
-      background: color-mix(in srgb, var(--color-bg) 82%, white);
-    }
-
-    .payment-state-strip small {
-      color: var(--color-text-muted);
-      line-height: 1.28;
-      font-size: 0.78rem;
-      flex: 1 1 18rem;
-    }
-
-    .payment-state-strip--error {
-      border-color: color-mix(in srgb, #ef4444 22%, var(--color-border));
-      background: color-mix(in srgb, #fef2f2 88%, white);
     }
 
     .checkout-outcome-copy {
@@ -6227,8 +6119,6 @@ export class CashierPosComponent {
   tableWorkspaceOpen = signal(false);
   posDrawerView = signal<PosDrawerView>('menu');
   lastCheckoutOutcome = signal<PosCheckoutOutcome | null>(null);
-  hitPayFlowState = signal<PosHitPayFlowState>('idle');
-  hitPayStatusNotice = signal<string | null>(null);
   tableHistoryExpanded = signal(false);
   qrLinkCopiedTableId = signal<number | null>(null);
   qrHandoffTableId = signal<number | null>(null);
@@ -6270,6 +6160,7 @@ export class CashierPosComponent {
   selectedOrderId = signal<number | null>(null);
   cartTableId = signal<number | null>(null);
   cartLines = signal<PosCartLine[]>([]);
+  private parkedCarts = signal<Record<number, { lines: PosCartLine[]; activatedAt: string | null }>>({});
   reservationPrefill = signal<{
     reservationId: number | null;
     guestName: string | null;
@@ -6650,8 +6541,9 @@ export class CashierPosComponent {
   });
   showQueuePanel = computed(() => false);
   qrOrderRequiresHitPay = computed(() => !!this.payableLiveBillOrder()?.requires_hitpay);
+  billUsesHitPayOnly = computed(() => this.qrOrderRequiresHitPay() || !!this.payableLiveBillOrder()?.online_checkout_started);
   primaryCheckoutMode = computed<PosSettlementMode>(() => {
-    if (this.qrOrderRequiresHitPay()) return 'hitpay';
+    if (this.billUsesHitPayOnly()) return 'hitpay';
     const mode = this.selectedSettlementMode();
     if (mode === 'hitpay' && !this.hitPayConfigured()) {
       return 'card_terminal';
@@ -6672,7 +6564,7 @@ export class CashierPosComponent {
   canSubmitCart = computed(() =>
     !!this.effectiveCheckoutTable() &&
     this.hasCheckoutWork() &&
-    (!this.qrOrderRequiresHitPay() || this.hitPayConfigured()) &&
+    (!this.billUsesHitPayOnly() || this.hitPayConfigured() || !!this.payableLiveBillOrder()?.online_checkout_started) &&
     !(this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) &&
     (!this.payableLiveBillOrder()?.online_checkout_started ||
       (this.primaryCheckoutMode() === 'hitpay' && this.cartItemCount() === 0)) &&
@@ -6690,12 +6582,12 @@ export class CashierPosComponent {
 
   checkoutPrimaryActionText(): string {
     const amount = this.checkoutSummaryTotalCopy();
+    if (this.payableLiveBillOrder()?.online_checkout_started) return `Reopen HitPay link - ${amount}`;
     if (this.paymentBeforePrep() || this.payableLiveBillOrder()?.payment_before_prep) {
       switch (this.primaryCheckoutMode()) {
         case 'cash': return `Record cash received - ${amount}`;
         case 'card_terminal': return `Record terminal payment - ${amount}`;
-        case 'hitpay': return this.payableLiveBillOrder()?.online_checkout_started
-          ? `Resume HitPay - ${amount}` : `Open HitPay - ${amount}`;
+        case 'hitpay': return `Open HitPay - ${amount}`;
       }
     }
     const prefix = this.cartItemCount() > 0 ? 'Send & ' : '';
@@ -7212,20 +7104,18 @@ export class CashierPosComponent {
   }
 
   openTableWorkspace(table: CanvasTable): void {
-    this.hitPayStatusNotice.set(null);
+    this.error.set(null);
     this.tableWorkspaceOpen.set(true);
     this.posDrawerView.set(this.tableCurrentOrder(table) ? 'orders' : 'menu');
     this.focusTableForSale(table);
   }
 
   closeTableWorkspace(): void {
-    if (this.cartItemCount() > 0) {
-      const tableName = this.cartBoundTable()?.name || this.selectedTable()?.name || 'this table';
-      this.notice.set(`Finish or clear ${tableName}'s current ticket before returning to the floor.`);
-      this.posDrawerView.set('cart');
-      return;
-    }
+    // Leaving the workspace isn't closing the dining session or discarding its draft.
+    const cartTableId = this.cartTableId();
+    if (!this.processingCheckout() && cartTableId != null && this.cartLines().length) this.parkCart(cartTableId);
     this.tableWorkspaceOpen.set(false);
+    this.error.set(null);
     this.productQuestionDialogProduct.set(null);
     this.productQuestionAnswers.set({});
     this.tableHistoryExpanded.set(false);
@@ -7235,7 +7125,30 @@ export class CashierPosComponent {
     this.syncSelectionToQuery(null, null);
   }
 
+  private parkCart(tableId: number): void {
+    if (this.cartTableId() !== tableId || !this.cartLines().length) return;
+    const table = this.tables().find(entry => entry.id === tableId);
+    this.parkedCarts.update(carts => ({ ...carts, [tableId]: {
+      lines: this.cartLines(), activatedAt: table?.activated_at ?? null,
+    } }));
+    this.clearCart();
+  }
+
+  private restoreParkedCart(table: CanvasTable): void {
+    if (table.id == null || this.cartLines().length || this.processingCheckout()) return;
+    const order = this.tableCurrentOrder(table);
+    if (order && !this.isPaid(order) && (order.payment_before_prep || order.online_checkout_started)) return;
+    const tableId = table.id;
+    const draft = this.parkedCarts()[tableId];
+    if (!draft) return;
+    this.parkedCarts.update(({ [tableId]: _, ...others }) => others);
+    if (draft.activatedAt !== (table.activated_at ?? null)) return;
+    this.cartTableId.set(tableId);
+    this.cartLines.set(draft.lines);
+  }
+
   setPosDrawerView(view: PosDrawerView): void {
+    if (view !== this.posDrawerView()) this.error.set(null);
     if (view === 'menu' && this.paidTableNeedsClose(this.effectiveCheckoutTable())) {
       const tableName = this.effectiveCheckoutTable()?.name || 'This table';
       this.notice.set(`${tableName} is already paid. Close and reset the table before adding another round.`);
@@ -7274,17 +7187,13 @@ export class CashierPosComponent {
   }
 
   selectSettlementMode(mode: PosSettlementMode): void {
-    if (this.qrOrderRequiresHitPay() && mode !== 'hitpay') return;
+    if (this.billUsesHitPayOnly() && mode !== 'hitpay') return;
     if (mode === 'hitpay' && !this.hitPayConfigured()) {
       this.notice.set('HitPay is not configured in this local tenant yet, so manual settlement stays active.');
       return;
     }
     this.notice.set(null);
     this.selectedSettlementMode.set(mode);
-  }
-
-  scrollToCartLines(): void {
-    this.scrollToElement('cart-lines');
   }
 
   scrollToCatalog(): void {
@@ -7546,78 +7455,6 @@ export class CashierPosComponent {
 
     return `${outcome.tableName} bill #${outcome.orderId} is complete. Close the table when guests leave.`;
   }
-  hitPayStateLabel(): string {
-    switch (this.hitPayFlowState()) {
-      case 'redirecting':
-        return 'Opening HitPay';
-      case 'confirming':
-        return 'Confirming payment';
-      case 'cancelled':
-        return 'HitPay cancelled';
-      case 'failed':
-        return 'HitPay needs attention';
-      case 'idle':
-      default:
-        return 'HitPay';
-    }
-  }
-
-  hitPayStateCopy(): string {
-    switch (this.hitPayFlowState()) {
-      case 'redirecting':
-        return 'The hosted checkout is opening for this table bill.';
-      case 'confirming':
-        return 'Waiting for the cashier return to confirm the hosted payment and close the ticket.';
-      case 'cancelled':
-        return 'No payment was taken. The bill is still open: retry HitPay, use the terminal, or return to the cart.';
-      case 'failed':
-        return 'Payment was not confirmed. Do not close the table yet: retry, switch method, or return to the cart.';
-      case 'idle':
-      default:
-        return '';
-    }
-  }
-
-  paymentRecoveryVisible(): boolean {
-    const state = this.hitPayFlowState();
-    return state === 'cancelled' || state === 'failed';
-  }
-
-  canRetryHitPayPayment(): boolean {
-    return this.hitPayConfigured() && this.canSubmitCart();
-  }
-
-  retryHitPayPayment(): void {
-    if (!this.canRetryHitPayPayment()) {
-      return;
-    }
-    this.hitPayFlowState.set('idle');
-    this.selectSettlementMode('hitpay');
-    void this.submitCart('hitpay');
-  }
-
-  switchPaymentRecoveryToTerminal(): void {
-    if (this.processingCheckout() || this.qrOrderRequiresHitPay()) {
-      return;
-    }
-    this.hitPayFlowState.set('idle');
-    this.selectSettlementMode('card_terminal');
-    this.notice.set('Terminal selected. Keep this bill open until the card machine confirms payment.');
-  }
-
-  backToCartFromPaymentRecovery(): void {
-    if (this.processingCheckout()) {
-      return;
-    }
-    this.hitPayFlowState.set('idle');
-    if (this.tableWorkspaceOpen()) {
-      this.setPosDrawerView('cart');
-    } else {
-      this.scrollToCartLines();
-    }
-    this.notice.set('Payment was not completed. Review the cart or current bill before retrying.');
-  }
-
   checkoutTotalCaption(): string | null {
     const liveBillTotal = this.payableLiveBillOrder()?.total_cents || 0;
     const cartTotal = Math.max(0, this.checkoutBreakdown().totalCents - liveBillTotal);
@@ -8214,7 +8051,9 @@ export class CashierPosComponent {
     }
 
     const table = this.cartTargetTable();
-    return !!table && !this.paidTableNeedsClose(table);
+    const outstandingBill = this.payableLiveBillOrder();
+    return !!table && !this.paidTableNeedsClose(table) &&
+      !outstandingBill?.online_checkout_started && !outstandingBill?.payment_before_prep;
   }
 
   updateLineNotes(lineKey: string, notes: string): void {
@@ -8299,7 +8138,7 @@ export class CashierPosComponent {
   }
 
   async submitCart(mode: PosCheckoutMode): Promise<void> {
-    this.hitPayStatusNotice.set(null);
+    if (this.processingCheckout()) return;
     const table = this.cartBoundTable() || this.effectiveCheckoutTable();
     if (!table?.id) {
       this.error.set('Select a table before sending or settling the ticket.');
@@ -8334,9 +8173,6 @@ export class CashierPosComponent {
     this.processingCheckout.set(true);
     this.error.set(null);
     this.notice.set(null);
-    if (mode !== 'hitpay') {
-      this.hitPayFlowState.set('idle');
-    }
 
     try {
       await this.ensureTableReady(table);
@@ -8369,8 +8205,8 @@ export class CashierPosComponent {
         }
         orderId = createdOrderId;
         if (orderResponse?.payment_before_prep) {
-          // The draft already exists on the server. A failed payment retry must not resubmit its lines.
-          this.cartLines.set([]);
+          // The order already exists on the server. Reopening payment must not resubmit its lines.
+          this.clearCart();
         }
       }
 
@@ -8381,8 +8217,7 @@ export class CashierPosComponent {
       if (mode === 'cash' || mode === 'card_terminal') {
         await firstValueFrom(this.api.markOrderPaid(orderId, mode));
         this.applyPaidOrderLocally(orderId, tableId, mode);
-        this.selectedOrderId.set(orderId);
-        this.syncSelectionToQuery(tableId, orderId);
+        if (this.isViewingTable(tableId)) this.selectSavedOrder(tableId, orderId);
         this.lastCheckoutOutcome.set({
           mode,
           tableName: table.name,
@@ -8395,35 +8230,30 @@ export class CashierPosComponent {
             : `Terminal payment recorded for ${table.name}. Close the table when guests leave.`,
         );
       } else if (mode === 'hitpay') {
-        this.hitPayFlowState.set('redirecting');
         access = access ?? await this.ensureStaffAccess(tableId);
         const payment = await firstValueFrom(
           this.api.createHitPayPaymentRequest(
             orderId,
             access.table_token,
             this.buildCashierHitPayReturnPath(table.id, orderId),
-          ),
+          ).pipe(timeout(25000)),
         );
         if (payment.status === 'paid') {
           hitPayCheckoutWindow?.close();
           this.clearCart();
-          this.hitPayFlowState.set('idle');
           this.lastCheckoutOutcome.set({ mode: 'hitpay', tableName: table.name, orderId, amountCents: checkoutAmountCents });
-          await this.refreshPosData({ setLoading: false, clearError: false });
+          await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
           return;
         }
         if (!payment?.checkout_url) {
-          this.hitPayFlowState.set('failed');
           throw new Error('HitPay did not return a checkout link.');
         }
         if (hitPayCheckoutWindow && !hitPayCheckoutWindow.closed) {
           hitPayCheckoutWindow.location.href = payment.checkout_url;
-          this.selectedOrderId.set(orderId);
-          this.syncSelectionToQuery(tableId, orderId);
+          if (this.isViewingTable(tableId)) this.selectSavedOrder(tableId, orderId);
           this.clearCart();
-          this.hitPayFlowState.set('idle');
-          this.notice.set(`HitPay checkout opened in a new tab for ${table.name}. Keep this bill open until payment is confirmed.`);
-          await this.refreshPosData({ setLoading: false, clearError: false });
+          this.notice.set(`HitPay link opened for ${table.name}.`);
+          await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
           return;
         }
         window.location.href = payment.checkout_url;
@@ -8431,54 +8261,36 @@ export class CashierPosComponent {
       }
 
       this.clearCart();
-      this.selectedOrderId.set(orderId);
-      this.syncSelectionToQuery(tableId, orderId);
-      await this.refreshPosData({ setLoading: false, clearError: false });
+      if (this.isViewingTable(tableId)) this.selectSavedOrder(tableId, orderId);
+      await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
     } catch (err) {
       if (hitPayCheckoutWindow && !hitPayCheckoutWindow.closed) {
         hitPayCheckoutWindow.close();
       }
-      if (mode === 'hitpay') {
-        this.hitPayFlowState.set('failed');
-      }
       if (isMenuPriceChanged(err)) await this.refreshDraftPrices();
       if (this.paymentBeforePrep()) {
-        await this.refreshPosData({ setLoading: false, clearError: false });
+        await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
       }
-      this.error.set(
-        this.getRecoverableCashierErrorMessage(
-          err,
-          'Unable to complete the cashier action. The bill/cart state was kept on this table; retry or refresh the board before continuing.',
-        ),
-      );
+      if (mode === 'hitpay') {
+        const message = `${table.name}: HitPay payment not confirmed.`;
+        if (this.isViewingTable(tableId)) this.error.set(message);
+        else this.notice.set(message);
+      } else {
+        this.error.set(this.getRecoverableCashierErrorMessage(err, 'Unable to complete the cashier action.'));
+      }
     } finally {
       this.processingCheckout.set(false);
+      if (!this.isViewingTable(tableId)) this.parkCart(tableId);
     }
   }
 
-  async checkHitPayStatus(): Promise<void> {
-    const table = this.effectiveCheckoutTable();
-    const order = this.payableLiveBillOrder();
-    if (!table?.id || !order?.id || !order.online_checkout_started || this.processingCheckout()) return;
-    this.processingCheckout.set(true);
-    this.error.set(null);
-    this.hitPayStatusNotice.set(null);
-    try {
-      const access = await this.ensureStaffAccess(table.id);
-      const result = await firstValueFrom(this.api.checkHitPayCheckoutStatus(order.id, access.table_token));
-      if (result.status === 'paid') {
-        this.hitPayFlowState.set('idle');
-        this.lastCheckoutOutcome.set({ mode: 'hitpay', tableName: table.name, orderId: order.id, amountCents: order.total_cents || 0 });
-      } else {
-        this.hitPayStatusNotice.set(result.status === 'payable' ? 'The original HitPay link is still available.' :
-          result.status === 'expired' ? 'HitPay confirmed the previous link is closed and unpaid.' : 'No HitPay checkout started.');
-      }
-      await this.refreshPosData({ setLoading: false, clearError: false });
-    } catch (err) {
-      this.error.set(this.getErrorMessage(err, `Could not confirm HitPay status for order #${order.id}. Do not take another payment.`));
-    } finally {
-      this.processingCheckout.set(false);
-    }
+  private isViewingTable(tableId: number): boolean {
+    return this.tableWorkspaceOpen() && this.selectedTableId() === tableId;
+  }
+
+  private selectSavedOrder(tableId: number, orderId: number): void {
+    this.selectedOrderId.set(orderId);
+    this.syncSelectionToQuery(tableId, orderId);
   }
 
   async sendOrderToKitchen(): Promise<void> {
@@ -8501,7 +8313,6 @@ export class CashierPosComponent {
     this.processingCheckout.set(true);
     this.error.set(null);
     this.notice.set(null);
-    this.hitPayFlowState.set('idle');
 
     try {
       await this.ensureTableReady(table);
@@ -8769,7 +8580,9 @@ export class CashierPosComponent {
   }
 
   hasUnsentTableCart(table: CanvasTable): boolean {
-    return this.cartTableId() === table.id && this.cartLines().length > 0;
+    const draft = table.id == null ? undefined : this.parkedCarts()[table.id];
+    return (this.cartTableId() === table.id && this.cartLines().length > 0) ||
+      (!!draft?.lines.length && draft.activatedAt === (table.activated_at ?? null));
   }
 
   async openTableForQr(table: CanvasTable): Promise<void> {
@@ -8933,8 +8746,13 @@ export class CashierPosComponent {
       return;
     }
     this.selectTable(table);
+    this.restoreParkedCart(table);
     const linkedOrder = this.tableCurrentOrder(table);
 
+    if (linkedOrder && !this.isPaid(linkedOrder) && (linkedOrder.online_checkout_started || linkedOrder.requires_hitpay)) {
+      this.scrollToPaymentDock();
+      return;
+    }
     if (linkedOrder && !this.isPaid(linkedOrder) && this.isClosedOrder(linkedOrder)) {
       this.notice.set(`${table.name} is ready for payment. Collect it from the checkout dock.`);
       this.scrollToPaymentDock();
@@ -8969,8 +8787,7 @@ export class CashierPosComponent {
     this.dismissCheckoutOutcome();
     this.selectOrder(order);
 
-    if (!this.isPaid(order) && this.isClosedOrder(order)) {
-      this.notice.set(`Bill #${order.id} is awaiting payment. Collect it from the checkout dock.`);
+    if (!this.isPaid(order) && (this.isClosedOrder(order) || order.requires_hitpay || order.online_checkout_started)) {
       this.scrollToPaymentDock();
       return;
     }
@@ -9742,57 +9559,32 @@ export class CashierPosComponent {
     this.processedHitPayReturnKey = key;
 
     const successfulReturnStatuses = new Set(['', 'completed', 'complete', 'success', 'succeeded', 'paid']);
+    this.posDrawerView.set('checkout');
+    this.selectedSettlementMode.set('hitpay');
     if (!successfulReturnStatuses.has(rawReturnStatus)) {
-      const cancelledReturnStatuses = new Set(['cancelled', 'canceled', 'cancel', 'abandoned']);
-      this.selectedTableId.set(table.id);
-      this.selectedOrderId.set(normalizedOrderId);
-      this.selectedSettlementMode.set('hitpay');
-      this.hitPayFlowState.set(cancelledReturnStatuses.has(rawReturnStatus) ? 'cancelled' : 'failed');
-      this.processingCheckout.set(false);
       this.error.set(null);
-      this.notice.set(
-        cancelledReturnStatuses.has(rawReturnStatus)
-          ? `HitPay checkout was cancelled for ${table.name}. The bill is still open and ready to retry.`
-          : `HitPay checkout returned "${rawReturnStatus}" for ${table.name}. The bill is still open and ready to retry.`,
-      );
       await this.clearHitPayReturnQuery();
-      await this.refreshPosData({ setLoading: false, clearError: false });
       return;
     }
 
-    this.hitPayFlowState.set('confirming');
-    this.processingCheckout.set(true);
     this.error.set(null);
-    this.notice.set(`Confirming HitPay checkout for ${table.name}...`);
+    // A provider return isn't proof of payment or a reason to lock the POS.
+    await this.clearHitPayReturnQuery();
 
     try {
       const access = await this.ensureStaffAccess(table.id);
-      await firstValueFrom(this.api.confirmHitPayPayment(normalizedOrderId, access.table_token));
+      const result = await firstValueFrom(this.api.confirmHitPayPayment(normalizedOrderId, access.table_token).pipe(timeout(15000)));
+      if (result.status !== 'paid') return;
       const confirmedOrder =
-        this.orders().find((order) => order.id === normalizedOrderId) ??
-        this.tableLatestOrderFallback(table.id) ??
-        null;
-      this.selectedTableId.set(table.id);
-      this.selectedOrderId.set(normalizedOrderId);
-      this.syncSelectionToQuery(table.id, normalizedOrderId);
-      this.selectedSettlementMode.set('hitpay');
-      this.clearCart();
-      this.lastCheckoutOutcome.set({
-        mode: 'hitpay',
-        tableName: table.name,
-        orderId: normalizedOrderId,
-        amountCents: confirmedOrder?.total_cents || 0,
-      });
-      this.hitPayFlowState.set('idle');
-      this.notice.set(`HitPay checkout completed for ${table.name}. Close the table when guests leave.`);
-      await this.clearHitPayReturnQuery();
-      await this.refreshPosData({ setLoading: false, clearError: false });
-    } catch (err) {
-      this.hitPayFlowState.set('failed');
-      this.error.set(this.getErrorMessage(err, 'Unable to confirm the HitPay payment.'));
-      await this.clearHitPayReturnQuery();
-    } finally {
-      this.processingCheckout.set(false);
+        this.orders().find((order) => order.id === normalizedOrderId && order.table_id === table.id);
+      if (this.isViewingTable(table.id)) {
+        this.lastCheckoutOutcome.set({
+          mode: 'hitpay', tableName: table.name, orderId: normalizedOrderId, amountCents: confirmedOrder?.total_cents || 0,
+        });
+      }
+      await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+    } catch {
+      // Leave the order unpaid in the UI. The same link can be reopened later.
     }
   }
 

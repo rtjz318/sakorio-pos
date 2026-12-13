@@ -234,6 +234,34 @@ async function verifyCustomerEditsUnpaidOrder(browser) {
   await page.close();
 }
 
+async function verifyCustomerCancellation(browser) {
+  const page = await pageFor(browser, { width: 390, height: 844 }, true);
+  const orderPath = '**/api/menu/qa-table/order';
+  let draft = pendingBill;
+  let attempts = 0;
+  page.on('dialog', dialog => dialog.accept());
+  await page.route(`${orderPath}?*`, route => route.fulfill({ json: { order: draft } }));
+  await page.route(`${orderPath}/41?*`, route => {
+    assert.equal(route.request().method(), 'DELETE');
+    if (++attempts === 1) return route.fulfill({ status: 409, json: { detail: {
+      code: 'HITPAY_LINK_NOT_CLOSED', message: 'The payment link could not be closed. Your order was not cancelled.',
+    } } });
+    draft = null;
+    return route.fulfill({ json: { status: 'order_cancelled', order_id: 41 } });
+  });
+  await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
+  const tracker = page.getByRole('region', { name: 'Your orders' });
+  const cancel = tracker.getByRole('button', { name: 'Cancel', exact: true });
+  await cancel.click();
+  await page.getByRole('alert').filter({ hasText: 'Your order was not cancelled.' }).waitFor();
+  assert.equal(await page.getByText('Ask staff to check HitPay', { exact: false }).count(), 0);
+  await cancel.click();
+  await tracker.waitFor({ state: 'detached' });
+  assert.equal(attempts, 2);
+  console.log('PASS UX-C12 customer: cancellation explains failure, then clears order on success without a staff step');
+  await page.close();
+}
+
 async function verifyUnavailableCustomerTable(browser) {
   const page = await pageFor(browser, { width: 390, height: 844 });
   let closed = true;
@@ -351,6 +379,7 @@ async function verifyStaffPaymentReturn(browser) {
     await verifyPendingCustomerOrder(browser);
     await verifyFreshCustomerCheckout(browser);
     await verifyCustomerEditsUnpaidOrder(browser);
+    await verifyCustomerCancellation(browser);
     await verifyUnavailableCustomerTable(browser);
     await verifyStaffPaymentReturn(browser);
   } finally { await browser.close(); }

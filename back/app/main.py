@@ -16514,7 +16514,9 @@ def update_order_item_quantity(
     })
 
 
-@app.delete("/menu/{table_token}/order/{order_id}")
+@app.delete("/menu/{table_token}/order/{order_id}", responses={
+    409: {"description": "Order unchanged: payment completed, the payment link could not be closed, or the round is no longer editable."},
+})
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
 )
@@ -17009,39 +17011,53 @@ def _close_hitpay_before_draft_change(session: Session, order: models.Order, tab
         raise HTTPException(409, "This order is no longer editable.")
     if not order.hitpay_checkout_started_at:
         return
+    action = "cancelled" if keep_history else "changed"
+    not_closed = HTTPException(409, detail={
+        "code": "HITPAY_LINK_NOT_CLOSED",
+        "message": f"The payment link could not be closed. Your order was not {action}.",
+    })
     tenant = session.get(models.Tenant, order.tenant_id)
     api_key = _tenant_hitpay_api_key(tenant)
     if not tenant or not api_key:
-        raise _paid_first_checkout_review(order)
+        raise not_closed
     mode = _hitpay_mode(tenant)
     try:
         request_id = order.hitpay_payment_request_id or _hitpay_find_payment_request(
             api_key=api_key, mode=mode, reference=_hitpay_checkout_reference(order),
         )
         if not request_id:
-            raise _paid_first_checkout_review(order)
+            logger.warning("HitPay order change could not locate request: order=%s", order.id)
+            raise not_closed
         payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=mode, request_id=request_id)
         if (not isinstance(payment, dict) or payment.get("id") != request_id
                 or not _paid_first_hitpay_matches(payment, tenant, order)):
-            raise _paid_first_checkout_review(order)
+            logger.warning("HitPay order change could not match request: order=%s", order.id)
+            raise not_closed
         if _hitpay_status_is_paid(payment):
             order.hitpay_payment_request_id = request_id
-            _settle_paid_first_hitpay(session, tenant, order, table, verified_payment=payment)
+            try:
+                _settle_paid_first_hitpay(session, tenant, order, table, verified_payment=payment)
+            except HTTPException as exc:
+                logger.warning("HitPay reported completed but could not settle order during edit: order=%s", order.id)
+                raise not_closed from exc
             raise HTTPException(409, "Payment already completed. Your order was not changed.")
         if not _hitpay_closed_unpaid(payment):
+            # HitPay's documented pending response can omit `payments`. For a
+            # pending/failed link, let the provider's delete-incomplete operation
+            # decide in that case. Never infer closure from the missing field.
             if (str(payment.get("status") or "").lower() not in {"pending", "failed"}
-                    or not _hitpay_no_unresolved_attempts(payment)):
-                raise _paid_first_checkout_review(order)
+                    or ("payments" in payment and not _hitpay_no_unresolved_attempts(payment))):
+                raise not_closed
             response = requests.delete(f"{_hitpay_api_base(mode)}/payment-requests/{quote(request_id, safe='')}",
                                        headers=_hitpay_headers(api_key), timeout=10, allow_redirects=False)
             response.raise_for_status()
             outcome = response.json()
             if not isinstance(outcome, dict) or outcome.get("success") is not True:
-                raise _paid_first_checkout_review(order)
+                raise not_closed
     except (requests.RequestException, ValueError) as exc:
         logger.warning("HitPay could not close checkout before order change: order=%s status=%s",
                        order.id, getattr(getattr(exc, "response", None), "status_code", None))
-        raise _paid_first_checkout_review(order) from exc
+        raise not_closed from exc
     if keep_history:
         order.hitpay_payment_request_id = request_id
         return

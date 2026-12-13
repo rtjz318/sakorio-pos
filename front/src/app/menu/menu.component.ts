@@ -1,4 +1,4 @@
-import { Component, ElementRef, effect, inject, signal, computed, OnInit, OnDestroy, HostListener, viewChild } from '@angular/core';
+import { afterNextRender, Component, ElementRef, effect, inject, Injector, signal, computed, OnInit, OnDestroy, HostListener, viewChild } from '@angular/core';
 import { DomSanitizer, SafeResourceUrl, SafeStyle } from '@angular/platform-browser';
 import { FormsModule } from '@angular/forms';
 import { CommonModule, SlicePipe } from '@angular/common';
@@ -57,6 +57,7 @@ interface MenuCategoryGroup {
   styleUrl: './menu.component.scss'
 })
 export class MenuComponent implements OnInit, OnDestroy {
+  private injector = inject(Injector);
   private route = inject(ActivatedRoute);
   private api = inject(ApiService);
   private audio = inject(AudioService);
@@ -120,6 +121,9 @@ export class MenuComponent implements OnInit, OnDestroy {
   // New UI state
   isScrolled = signal(false);
   cartExpanded = signal(false);
+  private cartReviewTitle = viewChild<ElementRef<HTMLElement>>('cartReviewTitle');
+  private cartShortcut = viewChild<ElementRef<HTMLButtonElement>>('cartShortcut');
+  private menuScrollBeforeCart = 0;
   /** Product ids in cart — grid/featured cards get a light “in cart” background. */
   productIdsInCart = computed(() => {
     const ids = new Set<number>();
@@ -420,7 +424,7 @@ export class MenuComponent implements OnInit, OnDestroy {
               product.id === line.product.id && product._source === line.product._source);
             return current ? { ...line, product: current } : line;
           }));
-          this.cartExpanded.set(true);
+          this.openCartReview();
         }
         this.tenantName.set(data.tenant_name);
         this.tableName.set(data.table_name);
@@ -932,12 +936,33 @@ export class MenuComponent implements OnInit, OnDestroy {
     if (this.productToAddWithQuestions()) return;
     if (this.selectedProduct()) {
       this.closeProductDetail();
+    } else if (this.cartExpanded() && !this.showPaymentOptions()) {
+      this.closeCartReview();
     }
   }
 
   // ============================================
   // CART OPERATIONS
   // ============================================
+  openCartReview(): void {
+    if (this.cartExpanded() || !this.cart().length) return;
+    this.menuScrollBeforeCart = window.scrollY;
+    this.cartExpanded.set(true);
+    afterNextRender(() => {
+      this.cartReviewTitle()?.nativeElement.focus({ preventScroll: true });
+      window.scrollTo({ top: 0, behavior: 'instant' });
+    }, { injector: this.injector });
+  }
+
+  closeCartReview(): void {
+    if (!this.cartExpanded()) return;
+    this.cartExpanded.set(false);
+    afterNextRender(() => {
+      window.scrollTo({ top: this.menuScrollBeforeCart, behavior: 'instant' });
+      this.cartShortcut()?.nativeElement.focus({ preventScroll: true });
+    }, { injector: this.injector });
+  }
+
   addToCart(product: Product, customizationAnswers?: Record<string, string | number | string[]>) {
     const productKey = this.getProductKey(product, customizationAnswers);
     this.cart.update(items => {
@@ -1069,6 +1094,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     const productKey = this.getProductKey(item.product, item.customization_answers);
     if (item.quantity <= 1) {
       this.cart.update(items => items.filter(i => this.getProductKey(i.product, i.customization_answers) !== productKey));
+      if (!this.cart().length) this.closeCartReview();
     } else {
       this.cart.update(items => items.map(i => this.getProductKey(i.product, i.customization_answers) === productKey ? { ...i, quantity: i.quantity - 1 } : i));
     }

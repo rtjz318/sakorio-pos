@@ -174,6 +174,57 @@ async function verifyPendingCustomerOrder(browser) {
   await page.close();
 }
 
+async function verifyMobileCartPage(browser) {
+  const page = await pageFor(browser, { width: 360, height: 740 });
+  const drinks = Array.from({ length: 9 }, (_, index) => ({
+    ...products[2], id: 100 + index, name: `Tea ${index + 1} — house blend with roasted barley`,
+  }));
+  await page.route('**/api/menu/qa-table?*', route => route.fulfill({ json: {
+    products: drinks, table_is_active: true, tenant_id: 3, tenant_name: settings.name,
+    table_name: table.name, tenant_currency_code: 'SGD', tenant_payment_before_prep: true,
+    tenant_hitpay_configured: true, tenant_customer_online_payment_enabled: true,
+  } }));
+  await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
+  for (const drink of drinks) {
+    await page.getByRole('button', { name: `Add ${drink.name} to cart`, exact: true }).first().click();
+  }
+  const menuScroll = await page.evaluate(() => scrollY);
+  assert.ok(menuScroll > 0);
+  const shortcut = page.getByRole('button', { name: 'Review current cart' });
+  await shortcut.click();
+  const cart = page.getByRole('region', { name: 'Current cart' });
+  await page.waitForFunction(() => document.activeElement?.matches('.cart-review-header h1') && scrollY === 0);
+  assert.equal(await page.getByRole('searchbox', { name: 'Search menu' }).count(), 0);
+  assert.equal(await cart.locator('.cart-item-card').count(), drinks.length);
+  const metrics = await cart.locator('.cart-items-list').evaluate(list => ({
+    listHeight: list.clientHeight,
+    listScrollHeight: list.scrollHeight,
+    listOverflow: getComputedStyle(list).overflowY,
+    cartOverflow: getComputedStyle(list.closest('.cart-sheet')).overflowY,
+    pageHeight: document.documentElement.scrollHeight,
+    pageWidth: document.documentElement.scrollWidth,
+  }));
+  assert.equal(metrics.listHeight, metrics.listScrollHeight);
+  assert.equal(metrics.listOverflow, 'visible');
+  assert.equal(metrics.cartOverflow, 'visible');
+  assert.ok(metrics.pageHeight > 740 && metrics.pageWidth === 360, JSON.stringify(metrics));
+  const last = cart.locator('.cart-item-card').last();
+  await last.getByRole('textbox', { name: 'Special request' }).fill('No ice');
+  assert.ok(await page.evaluate(() => scrollY > 0));
+  await cart.getByRole('button', { name: 'Pay with HitPay' }).scrollIntoViewIfNeeded();
+  assert.equal(await cart.getByRole('button', { name: 'Pay with HitPay' }).isVisible(), true);
+  await page.keyboard.press('Escape');
+  await shortcut.waitFor();
+  await page.waitForFunction(y => Math.abs(scrollY - y) <= 2, menuScroll);
+  await shortcut.click();
+  assert.equal(await last.getByRole('textbox', { name: 'Special request' }).inputValue(), 'No ice');
+  for (const drink of drinks) await cart.getByRole('button', { name: `Remove one ${drink.name}` }).click();
+  await cart.waitFor({ state: 'detached' });
+  await page.getByRole('searchbox', { name: 'Search menu' }).waitFor();
+  console.log('PASS UX-C13 mobile: one page scroll for a long cart, totals and checkout reachable, return keeps notes and menu position');
+  await page.close();
+}
+
 async function verifyFreshCustomerCheckout(browser) {
   const page = await pageFor(browser, { width: 390, height: 844 });
   let draft = null;
@@ -462,6 +513,7 @@ async function verifyStaffTerminalAndNavigation(browser) {
       await verifyCustomer(browser, viewport);
     }
     await verifyPendingCustomerOrder(browser);
+    await verifyMobileCartPage(browser);
     await verifyFreshCustomerCheckout(browser);
     await verifyCustomerEditsUnpaidOrder(browser);
     await verifyCustomerCancellation(browser);

@@ -1,4 +1,4 @@
-<div class="menu-page" [style.--hero-header-bg]="tenantPublicBackgroundColor() ?? null">
+<div class="menu-page" [class.cart-review-open]="cartExpanded()" [style.--hero-header-bg]="tenantPublicBackgroundColor() ?? null">
   @if (loading()) {
   <div class="loading-screen">
     <div class="loading-content">
@@ -61,6 +61,7 @@
     <p>{{ errorMessage() }}</p>
   </div>
   } @else {
+  <div class="menu-browsing" [class.menu-browsing--parked]="cartExpanded()" [inert]="cartExpanded()">
   <!-- Hero Header -->
   <header class="hero-header" [class.has-bg-image]="tenantHeaderBackgroundFilename()" [style.background-image]="headerBackgroundStyle()">
     <div class="hero-overlay"></div>
@@ -463,16 +464,18 @@
       }
     </section>
   </main>
+  </div>
 
-  @if (isScrolled()) {
+  @if (isScrolled() && !cartExpanded()) {
   <button type="button" class="back-to-top-button" (click)="scrollMenuToTop()" aria-label="Back to top">
     ↑ Top
   </button>
   }
 
-  <!-- Bottom Sheet Cart -->
+  <!-- Sticky cart shortcut; the expanded review uses normal page scrolling. -->
   @if (cart().length > 0) {
   <div class="cart-sheet" [class.expanded]="cartExpanded()" role="region" aria-label="Current cart">
+    @if (!cartExpanded()) {
     <div class="cart-handle" aria-hidden="true">
       <span class="handle-bar"></span>
     </div>
@@ -480,10 +483,11 @@
     <!-- Collapsed state -->
     <button
       type="button"
+      #cartShortcut
       class="cart-summary"
-      (click)="cartExpanded.set(!cartExpanded())"
-      [attr.aria-expanded]="cartExpanded()"
-      [attr.aria-label]="cartExpanded() ? 'Collapse current cart' : 'Review current cart'"
+      (click)="openCartReview()"
+      aria-expanded="false"
+      aria-label="Review current cart"
     >
       <div class="cart-summary-left">
         <div class="cart-icon-badge">
@@ -494,17 +498,22 @@
           </svg>
           <span class="cart-count-badge">{{ getTotalItems() }}</span>
         </div>
-        <span class="cart-summary-text">{{ (cartExpanded() ? 'MENU.CART' : 'MENU.VIEW_CART') | translate }}</span>
+        <span class="cart-summary-text">{{ 'MENU.VIEW_CART' | translate }}</span>
       </div>
       <span class="cart-summary-total">{{ formatPrice(getTotal()) }}</span>
-      <svg class="cart-chevron" [class.expanded]="cartExpanded()" width="20" height="20" viewBox="0 0 24 24" fill="none"
+      <svg class="cart-chevron" aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none"
         stroke="currentColor" stroke-width="2">
         <polyline points="18,15 12,9 6,15" />
       </svg>
     </button>
 
-    <!-- Expanded state -->
-    @if (cartExpanded()) {
+    } @else {
+    <header class="cart-review-header">
+      <button type="button" class="cart-back-button" (click)="closeCartReview()">
+        <span aria-hidden="true">←</span> {{ 'MENU.BACK_TO_MENU' | translate }}
+      </button>
+      <h1 #cartReviewTitle tabindex="-1">{{ 'MENU.CART' | translate }}</h1>
+    </header>
     <div class="cart-expanded-content">
       <div class="cart-items-list">
         @for (item of cart(); track getProductKey(item.product, item.customization_answers)) {
@@ -527,13 +536,13 @@
             <span class="cart-item-price">{{ formatPrice(getCartItemUnitPrice(item) * item.quantity) }}</span>
           </div>
           <div class="cart-item-controls">
-            <button class="qty-control-btn minus" (click)="decrementItem(item)">
+            <button type="button" class="qty-control-btn minus" (click)="decrementItem(item)" [attr.aria-label]="'Remove one ' + item.product.name">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3">
                 <line x1="5" y1="12" x2="19" y2="12" />
               </svg>
             </button>
             <span class="qty-display">{{ item.quantity }}</span>
-            <button class="qty-control-btn plus" (click)="incrementItem(item)">
+            <button type="button" class="qty-control-btn plus" (click)="incrementItem(item)" [attr.aria-label]="'Add one ' + item.product.name">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3">
                 <line x1="12" y1="5" x2="12" y2="19" />
                 <line x1="5" y1="12" x2="19" y2="12" />

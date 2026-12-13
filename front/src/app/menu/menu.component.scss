@@ -8,7 +8,6 @@ $header-height: 200px;
 $category-nav-height: 56px;
 $subcategory-nav-height: 44px;
 $cart-collapsed-height: 72px;
-$cart-expanded-max: 60vh;
 
 // ============================================
 // LOADING SKELETON STATES
@@ -178,6 +177,15 @@ $cart-expanded-max: 60vh;
   min-height: 100vh;
   background: var(--color-bg);
   padding-bottom: calc(#{$cart-collapsed-height} + env(safe-area-inset-bottom) + 20px);
+
+  &.cart-review-open {
+    background: var(--color-surface);
+    padding-bottom: 0;
+  }
+}
+
+.menu-browsing--parked {
+  display: none;
 }
 
 // ============================================
@@ -808,12 +816,10 @@ $cart-expanded-max: 60vh;
 @keyframes slideDown {
   from {
     opacity: 0;
-    max-height: 0;
   }
 
   to {
     opacity: 1;
-    max-height: 500px;
   }
 }
 
@@ -1591,13 +1597,14 @@ $cart-expanded-max: 60vh;
   border-radius: 20px 20px 0 0;
   box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.12);
   z-index: 100;
-  max-height: $cart-collapsed-height;
-  transition: max-height 0.3s cubic-bezier(0.4, 0, 0.2, 1);
   padding-bottom: env(safe-area-inset-bottom);
 
   &.expanded {
-    max-height: $cart-expanded-max;
-    overflow-y: auto;
+    position: static;
+    max-width: 600px;
+    margin-inline: auto;
+    box-shadow: none;
+    border-radius: 0;
   }
 }
 
@@ -1671,11 +1678,27 @@ $cart-expanded-max: 60vh;
 
 .cart-chevron {
   color: var(--color-text-muted);
-  transition: transform 0.2s ease;
+}
 
-  &.expanded {
-    transform: rotate(180deg);
-  }
+.cart-review-header {
+  padding: max(1rem, env(safe-area-inset-top)) var(--space-4) var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+
+  h1 { margin: var(--space-2) 0; font-size: 1.65rem; }
+}
+
+.cart-back-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-primary);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
 }
 
 .cart-expanded-content {
@@ -1683,23 +1706,14 @@ $cart-expanded-max: 60vh;
 }
 
 .cart-items-list {
-  max-height: 30vh;
-  overflow-y: auto;
   margin-bottom: var(--space-3);
-
-  @include for-phone-only {
-    max-height: 25vh;
-  }
-
-  @include for-tablet-landscape-up {
-    max-height: 35vh;
-  }
 }
 
 .cart-item-card {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: var(--space-2);
   padding: var(--space-3) 0;
   border-bottom: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
@@ -1727,9 +1741,7 @@ $cart-expanded-max: 60vh;
     font-size: 0.9375rem;
     font-weight: 500;
     color: var(--color-text);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .cart-item-customization {
@@ -1772,6 +1784,7 @@ $cart-expanded-max: 60vh;
 
 .cart-item-controls {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: var(--space-2);
 }

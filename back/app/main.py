@@ -486,9 +486,13 @@ def serve_tenant_product_image(tenant_id: int, filename: str):
     if "/" in filename or "\\" in filename or filename.startswith("."):
         raise HTTPException(status_code=404, detail="Invalid filename")
     path = UPLOADS_DIR / str(tenant_id) / "products" / filename
+    if tenant_id == 3 and not path.is_file() and filename.startswith("morinaga-drinks-"):
+        # Deployment-packaged catalog photos, separate from the runtime upload volume.
+        path = Path(__file__).parent / "catalog_images" / "morinaga" / filename
     if not path.is_file():
         raise HTTPException(status_code=404, detail="Image not found")
-    return FileResponse(path)
+    media_type = {".webp": "image/webp", ".avif": "image/avif"}.get(path.suffix.lower())
+    return FileResponse(path, media_type=media_type)
 
 
 @app.get("/uploads/{tenant_id}/contracts/{filename}", include_in_schema=False)

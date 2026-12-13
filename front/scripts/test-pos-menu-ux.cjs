@@ -146,8 +146,24 @@ async function verifyPendingCustomerOrder(browser) {
   await page.keyboard.press('Enter');
   await tracker.getByRole('button', { name: 'Pay with HitPay' }).waitFor({ state: 'hidden' });
   await page.keyboard.press('Enter');
-  await tracker.getByRole('button', { name: 'Pay with HitPay' }).waitFor();
-  console.log('PASS pending customer order: keyboard-accessible order summary and HitPay retry label');
+  let attempts = 0;
+  await page.route('**/api/orders/41/create-hitpay-payment-request?*', async route => {
+    assert.equal(route.request().method(), 'POST');
+    attempts++;
+    if (attempts === 1) return route.fulfill({ status: 409, json: { detail: {
+      code: 'HITPAY_PAYMENT_REVIEW', message: 'Please don’t pay again. Ask staff to check HitPay.',
+    } } });
+    return route.fulfill({ json: { status: 'paid', order_id: 41 } });
+  });
+  await tracker.getByRole('button', { name: 'Pay with HitPay' }).click();
+  const payment = page.locator('.payment-options-sheet');
+  const pay = payment.getByRole('button', { name: /Pay with HitPay/ });
+  await pay.click();
+  await payment.getByRole('alert').filter({ hasText: 'Ask staff to check HitPay' }).waitFor();
+  await pay.click();
+  await page.getByRole('status').filter({ hasText: /Paid.*41/s }).waitFor();
+  assert.equal(attempts, 2);
+  console.log('PASS pending customer order: accessible summary, payment review message, verified recovery without redirect');
   await page.close();
 }
 

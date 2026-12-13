@@ -160,6 +160,8 @@ export class MenuComponent implements OnInit, OnDestroy {
   showPaymentOptions = signal(false);
   paymentOptionsStep = signal<'choose' | 'success'>('choose');
   paymentRequestSending = signal(false);
+  hitPayCheckoutError = signal<string | null>(null);
+  hitPayConfirmedOrder = signal<number | null>(null);
   paymentRequestSuccess = signal(false);
 
   paymentAmount = signal(0);
@@ -294,6 +296,8 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.showPaymentOptions.set(false);
     this.paymentOptionsStep.set('choose');
     this.paymentRequestSending.set(false);
+    this.hitPayCheckoutError.set(null);
+    this.hitPayConfirmedOrder.set(null);
     this.paymentRequestSuccess.set(false);
 
     if (startFresh) {
@@ -1477,6 +1481,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.paymentAmount.set(order.total);
     this.paymentOptionsStep.set('choose');
     this.paymentRequestSuccess.set(false);
+    this.hitPayCheckoutError.set(null);
     this.showPaymentOptions.set(true);
   }
 
@@ -1487,19 +1492,25 @@ export class MenuComponent implements OnInit, OnDestroy {
   }
 
   selectPayHitPay() {
-    if (!this.currentOrderId || !this.tableToken) return;
-    if (!this.customerOnlinePaymentEnabled()) {
+    if (!this.currentOrderId || !this.tableToken || this.paymentRequestSending()) return;
+    if (!this.customerOnlinePaymentEnabled() && !this.hasExistingHitPayCheckout()) {
       if (!this.paymentBeforePrep()) {
         alert('Online payment is currently unavailable. Please pay at the cashier.');
       }
       return;
     }
     this.paymentRequestSending.set(true);
+    this.hitPayCheckoutError.set(null);
     this.api.createHitPayPaymentRequest(this.currentOrderId, this.tableToken, null, {
       qrAccess: this.qrAccess, staffAccess: this.staffAccess,
     }).subscribe({
       next: (res) => {
-        if (res.checkout_url) {
+        if (res.status === 'paid') {
+          this.hitPayConfirmedOrder.set(res.order_id);
+          this.paymentRequestSending.set(false);
+          this.showPaymentOptions.set(false);
+          this.loadStoredOrders();
+        } else if (res.checkout_url) {
           try {
             sessionStorage.setItem(`hitpay-return:${this.tableToken}`, JSON.stringify({
               qr_access: this.qrAccess, staff_access: this.staffAccess,
@@ -1508,16 +1519,21 @@ export class MenuComponent implements OnInit, OnDestroy {
           window.location.href = res.checkout_url;
         } else {
           this.paymentRequestSending.set(false);
-          alert('Invalid response from payment provider.');
+          this.hitPayCheckoutError.set('Could not confirm the payment status. Please don’t pay again until staff checks HitPay.');
         }
       },
       error: (err) => {
         this.paymentRequestSending.set(false);
         const detail = err.error?.detail;
-        alert(typeof detail === 'string' ? detail : detail?.message || 'Failed to start HitPay payment.');
+        this.hitPayCheckoutError.set(typeof detail === 'string' ? detail : detail?.message ||
+          'Could not confirm the payment status. Please don’t pay again until staff checks HitPay.');
         if (this.paymentBeforePrep()) this.loadStoredOrders();
       },
     });
+  }
+
+  hasExistingHitPayCheckout(): boolean {
+    return this.placedOrders().some(order => order.id === this.currentOrderId && order.onlineCheckoutStarted);
   }
 
   payAtCashier() {

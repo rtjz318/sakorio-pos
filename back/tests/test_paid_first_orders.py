@@ -12,6 +12,8 @@ from sqlmodel import select
 
 from app import main, models, security
 
+HOSTED_URL = "https://checkout.sandbox.hit-pay.com/payment-request/qa/checkout"
+
 
 class TestPaidFirstOrders(PgClientTestCase):
     def setUp(self):
@@ -124,11 +126,11 @@ class TestPaidFirstOrders(PgClientTestCase):
 
     def test_mor_d03_verified_capture_and_webhook_replay(self):
         order_id = self._draft()
-        checkout = {"id": "req-paid-first", "url": "https://checkout.test/payment"}
+        checkout = {"id": "req-paid-first", "url": HOSTED_URL}
         with patch.object(main, "_hitpay_create_payment_request", return_value=checkout) as create:
             self.assertEqual(self._checkout(order_id).status_code, 200)
             provider = self._provider_payment(order_id)
-            with patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "status": "pending"}):
+            with patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "status": "pending", "payments": []}):
                 self.assertEqual(self._checkout(order_id).status_code, 200)
                 self.assertEqual(self._confirm(order_id).status_code, 409)
             create.assert_called_once()
@@ -156,12 +158,135 @@ class TestPaidFirstOrders(PgClientTestCase):
 
     def test_mor_d04_uncertain_provider_create_blocks_retry_and_release(self):
         order_id = self._draft()
-        with patch.object(main, "_hitpay_create_payment_request", side_effect=requests.Timeout()) as create:
-            self.assertEqual(self._checkout(order_id).status_code, 502)
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=requests.Timeout()) as create,
+              patch.object(main, "_hitpay_find_payment_request", return_value=None)):
+            first = self._checkout(order_id)
+            self.assertEqual(first.status_code, 409)
+            self.assertEqual(first.json()["detail"]["code"], "HITPAY_PAYMENT_REVIEW")
             self.assertEqual(self._checkout(order_id).status_code, 409)
             create.assert_called_once()
         self.assertEqual(self._take_cash(order_id).status_code, 409)
         self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_recover_lost_checkout_url_without_creating_again(self):
+        order_id = self._draft()
+        provider = {**self._provider_payment(order_id), "status": "pending", "payments": [], "url": HOSTED_URL}
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=requests.Timeout()) as create,
+              patch.object(main, "_hitpay_find_payment_request", return_value=provider["id"]) as lookup,
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider)):
+            self.assertEqual(self._checkout(order_id).status_code, 409)
+            for _ in range(2):
+                result = self._checkout(order_id)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json()["checkout_url"], HOSTED_URL)
+            create.assert_called_once()
+            lookup.assert_called_once_with(api_key="qa-key", mode="sandbox", reference=f"pos-order-{order_id}")
+        self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_paid_first_uses_documented_json_payload(self):
+        order_id = self._draft()
+        provider_response = requests.Response()
+        provider_response.status_code = 200
+        provider_response._content = json.dumps({"id": "existing-request", "url": HOSTED_URL}).encode()
+        with patch.object(main.requests, "post", return_value=provider_response) as send:
+            response = self._checkout(order_id)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(send.call_args.args, ("https://api.sandbox.hit-pay.com/v1/payment-requests",))
+        body = send.call_args.kwargs["json"]
+        self.assertEqual(body["amount"], 25.60)
+        self.assertEqual(body["expires_after"], "15 mins")
+        self.assertEqual(body["allow_repeated_payments"], "false")
+        self.assertEqual(body["reference_number"], f"pos-order-{order_id}")
+
+    def test_provider_search_requires_one_exact_result_and_complete_page(self):
+        exact = {"reference_number": "pos-order-12", "id": "original"}
+        partial = {"reference_number": "pos-order-123", "id": "wrong-order"}
+        provider_response = requests.Response()
+        provider_response.status_code = 200
+        with patch.object(main.requests, "get", return_value=provider_response) as get:
+            for body, expected in [
+                ({"data": [exact, partial], "last_page": 1}, "original"),
+                ({"data": [exact, {**exact, "id": "duplicate"}]}, None),
+                ({"data": [exact], "meta": {"last_page": 2}}, None),
+                ({"data": [partial]}, None),
+            ]:
+                provider_response._content = json.dumps(body).encode()
+                self.assertEqual(main._hitpay_find_payment_request(
+                    api_key="qa-key", mode="sandbox", reference="pos-order-12",
+                ), expected)
+            self.assertEqual(get.call_args.kwargs["params"]["search"], "pos-order-12")
+
+    def test_staff_reconciles_completed_payment_once_and_never_creates_link(self):
+        order_id = self._draft()
+        provider = self._provider_payment(order_id)
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=requests.Timeout()) as create,
+              patch.object(main, "_hitpay_find_payment_request", return_value=provider["id"]),
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider)):
+            self.assertEqual(self._checkout(order_id).status_code, 409)
+            path = f"/orders/{order_id}/create-hitpay-payment-request"
+            params = {"table_token": self.token}
+            self.assertEqual(self.client.post(path, params=params, json={"check_only": True}).status_code, 403)
+            for _ in range(2):
+                result = self.client.post(path, params=params, json={"check_only": True}, headers=self.headers)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json(), {"status": "paid", "order_id": order_id})
+            self.assertEqual(self._checkout(order_id).json()["status"], "paid")
+            create.assert_called_once()
+        self.assertEqual(len(self._prep_jobs(order_id)), 2)
+        self.assertEqual(sum(j.job_type == "customer_receipt" for j in self._all_print_jobs(order_id)), 1)
+
+    def test_expired_unpaid_can_be_replaced_only_with_a_new_reference(self):
+        order_id = self._draft()
+        expired = {**self._provider_payment(order_id), "status": "expired", "payments": []}
+        new_link = {"id": "replacement-id", "url": HOSTED_URL}
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=[
+                  {"id": expired["id"], "url": HOSTED_URL}, new_link,
+              ]) as create, patch.object(main, "_hitpay_retrieve_payment_request", return_value=expired) as retrieve):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            result = self.client.post(f"/orders/{order_id}/create-hitpay-payment-request", headers=self.headers,
+                params={"table_token": self.token}, json={"check_only": True})
+            self.assertEqual(result.json(), {"status": "expired", "order_id": order_id})
+            create.assert_called_once()
+            retrieve.return_value = {**expired, "payments": [{"status": "pending"}]}
+            self.assertEqual(self._checkout(order_id).status_code, 409)
+            create.assert_called_once()
+            retrieve.return_value = expired
+            result = self._checkout(order_id)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["hitpay_payment_request_id"], new_link["id"])
+        order = self.session.get(models.Order, order_id, populate_existing=True)
+        self.assertTrue(order.hitpay_checkout_reference.startswith(f"pos-order-{order_id}-"))
+        self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_definitive_validation_rejection_does_not_permanently_lock_order(self):
+        order_id = self._draft()
+        invalid = requests.Response()
+        invalid.status_code = 422
+        invalid._content = b'{"errors":{"expires_after":["invalid duration"]}}'
+        with patch.object(main, "_hitpay_create_payment_request", side_effect=[
+            requests.HTTPError(response=invalid), {"id": "accepted-id", "url": HOSTED_URL},
+        ]) as create:
+            result = self._checkout(order_id)
+            self.assertEqual(result.status_code, 502)
+            self.assertEqual(result.json()["detail"]["code"], "HITPAY_REQUEST_REJECTED")
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            self.assertEqual(create.call_count, 2)
+        self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_signed_webhook_recovers_lost_link_before_customer_returns(self):
+        order_id = self._draft()
+        provider = self._provider_payment(order_id)
+        payload = json.dumps(provider).encode()
+        headers = {"Hitpay-Signature": hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest(),
+                   "Hitpay-Event-Type": "payment_request.completed"}
+        with (patch.object(main, "_hitpay_create_payment_request", side_effect=requests.Timeout()),
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider) as retrieve):
+            self.assertEqual(self._checkout(order_id).status_code, 409)
+            for _ in range(2):
+                result = self.client.post("/payments/hitpay/webhook", content=payload, headers=headers)
+                self.assertEqual(result.status_code, 200, result.text)
+            retrieve.assert_called_once()
+        self.assertEqual(len(self._prep_jobs(order_id)), 2)
 
     def test_tenant_policy_is_active_without_environment_override(self):
         table = self.session.get(models.Table, self.table_id)
@@ -193,10 +318,10 @@ class TestPaidFirstOrders(PgClientTestCase):
     def test_mor_d04_expired_round_can_cancel_but_late_capture_cannot_print(self):
         order_id = self._draft()
         with patch.object(main, "_hitpay_create_payment_request",
-                          return_value={"id": "req-paid-first", "url": "https://checkout.test/payment"}):
+                          return_value={"id": "req-paid-first", "url": HOSTED_URL}):
             self.assertEqual(self._checkout(order_id).status_code, 200)
         with patch.object(main, "_hitpay_retrieve_payment_request",
-                          return_value={"id": "req-paid-first", "status": "expired"}):
+                          return_value={**self._provider_payment(order_id), "status": "expired", "payments": []}):
             cancelled = self.client.delete(f"/menu/{self.token}/order/{order_id}", params={"qr_access": self.qr})
             self.assertEqual(cancelled.status_code, 200, cancelled.text)
         next_order = self._draft(key="round-after-expiry")

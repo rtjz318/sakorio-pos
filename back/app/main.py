@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from uuid import uuid4
 
 from PIL import Image, ImageOps
@@ -14465,6 +14465,7 @@ class HitPayPaymentRequestCreate(_BaseModel):
     redirect_path: str | None = None
     qr_access: str | None = None
     staff_access: str | None = None
+    check_only: bool = False
 
 
 @app.post("/menu/{table_token}/call-waiter")
@@ -16521,7 +16522,7 @@ def cancel_order(
             if not tenant:
                 raise HTTPException(status_code=404, detail="Restaurant not found")
             payment = _verify_paid_first_hitpay(session, tenant, order)
-            if str(payment.get("status") or "").lower() not in {"expired", "canceled", "cancelled", "inactive"}:
+            if not _paid_first_hitpay_matches(payment, tenant, order) or not _hitpay_closed_unpaid(payment):
                 raise HTTPException(status_code=409, detail="Online checkout is still payable or paid. Check with staff before trying again.")
     
     # Security: Validate that order belongs to this session
@@ -16637,9 +16638,11 @@ def _hitpay_amount_to_cents(value: Any) -> int | None:
         return None
     try:
         amount = Decimal(str(value).strip())
+        if amount.is_finite():
+            return int((amount * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
     except (InvalidOperation, ValueError):
         return None
-    return int((amount * Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return None
 
 
 def _frontend_base_url(request: Request) -> str | None:
@@ -16702,6 +16705,10 @@ def _log_hitpay_request_exception(
     )
 
 
+def _hitpay_checkout_reference(order: models.Order) -> str:
+    return order.hitpay_checkout_reference or f"pos-order-{order.id}"
+
+
 def _hitpay_create_payment_request(
     *,
     api_key: str,
@@ -16718,21 +16725,24 @@ def _hitpay_create_payment_request(
         "amount": _amount_cents_to_hitpay_amount(amount_cents),
         "currency": currency.upper(),
         "purpose": f"Order #{order.id} at {tenant.name} - {table.name}",
-        "reference_number": f"pos-order-{order.id}",
+        "reference_number": _hitpay_checkout_reference(order),
         "allow_repeated_payments": "false",
     }
     if redirect_url:
         payload["redirect_url"] = redirect_url
-    if order.payment_before_prep:
-        payload["expires_after"] = "15 minutes"
     if order.customer_name:
         payload["name"] = order.customer_name
 
+    if order.payment_before_prep:
+        payload["expires_after"] = "15 mins"
+        request_body = {"json": {**payload, "amount": float(payload["amount"])}, "headers": _hitpay_headers(api_key)}
+    else:
+        request_body = {"data": payload, "headers": _hitpay_headers(api_key, "application/x-www-form-urlencoded")}
     resp = requests.post(
         url,
-        data=payload,
-        headers=_hitpay_headers(api_key, "application/x-www-form-urlencoded"),
+        **request_body,
         timeout=15,
+        allow_redirects=False,
     )
     resp.raise_for_status()
     try:
@@ -16749,10 +16759,46 @@ def _hitpay_create_payment_request(
 
 
 def _hitpay_retrieve_payment_request(*, api_key: str, mode: str, request_id: str) -> dict:
-    url = f"{_hitpay_api_base(mode)}/payment-requests/{request_id}"
+    url = f"{_hitpay_api_base(mode)}/payment-requests/{quote(request_id, safe='')}"
     resp = requests.get(url, headers=_hitpay_headers(api_key), timeout=10)
     resp.raise_for_status()
     return resp.json()
+
+
+def _hitpay_find_payment_request(*, api_key: str, mode: str, reference: str) -> str | None:
+    """Only recover an exact, unique reference. Search absence is not proof of failure."""
+    resp = requests.get(f"{_hitpay_api_base(mode)}/payment-requests", headers=_hitpay_headers(api_key),
+                        params={"search": reference, "current_page": 1, "per_page": 100}, timeout=10)
+    resp.raise_for_status()
+    payload = resp.json()
+    rows = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(rows, list) or len(rows) >= 100:
+        return None
+    if isinstance(payload, dict):
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
+        if payload.get("next_page_url") or links.get("next") or str(payload.get("last_page", meta.get("last_page", 1))) != "1":
+            return None
+    matches = [row for row in rows if isinstance(row, dict) and row.get("reference_number") == reference]
+    return str(matches[0]["id"]) if len(matches) == 1 and matches[0].get("id") else None
+
+
+def _hitpay_create_validation_fields(exc: requests.RequestException) -> tuple[str, ...] | None:
+    """Only a definitive validation response proves the create call did not succeed."""
+    response = getattr(exc, "response", None)
+    if response is None or response.status_code != 422:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or payload.get("id") or payload.get("url"):
+        return None
+    errors = payload.get("errors")
+    if not isinstance(errors, dict) or not errors:
+        return None
+    safe_fields = {"amount", "currency", "expires_after", "redirect_url", "reference_number", "payment_methods", "name"}
+    return tuple(sorted(safe_fields.intersection(errors)))
 
 
 def _hitpay_status_is_paid(data: dict[str, Any]) -> bool:
@@ -16860,17 +16906,22 @@ def _verify_paid_first_hitpay(session: Session, tenant: models.Tenant, order: mo
     return payment
 
 
-def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None) -> dict:
-    payment = _verify_paid_first_hitpay(session, tenant, order)
-    if not _hitpay_status_is_paid(payment):
-        raise HTTPException(status_code=409, detail="HitPay has not confirmed payment. No kitchen ticket has been released.")
-    if (
-        payment.get("reference_number") != f"pos-order-{order.id}"
+def _paid_first_hitpay_matches(payment: dict, tenant: models.Tenant, order: models.Order) -> bool:
+    return not (
+        payment.get("reference_number") != _hitpay_checkout_reference(order)
         or order.hitpay_expected_cents is None
         or _hitpay_amount_to_cents(payment.get("amount")) != order.hitpay_expected_cents
         or str(payment.get("currency") or "").upper() != order.hitpay_expected_currency
         or calculate_order_totals(order.items, tenant=tenant, order=order).total_cents != order.hitpay_expected_cents
-    ):
+    )
+
+
+def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None,
+                             *, verified_payment: dict | None = None) -> dict:
+    payment = verified_payment if verified_payment is not None else _verify_paid_first_hitpay(session, tenant, order)
+    if not _hitpay_status_is_paid(payment):
+        raise HTTPException(status_code=409, detail="HitPay has not confirmed payment. No kitchen ticket has been released.")
+    if not _paid_first_hitpay_matches(payment, tenant, order):
         raise HTTPException(status_code=409, detail="Payment amount, currency or reference needs reconciliation.")
     charges = payment.get("payments")
     successful = [p for p in charges if isinstance(p, dict) and p.get("id") and _hitpay_status_is_paid(p)] if isinstance(charges, list) else []
@@ -16889,6 +16940,82 @@ def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: mo
         provider_reference=f"HitPay {order.hitpay_payment_request_id}", provider_charge_id=str(charge["id"]),
     )
     return {"status": "paid", "order_id": order.id}
+
+
+def _hitpay_closed_unpaid(payment: dict) -> bool:
+    payments = payment.get("payments")
+    return (
+        str(payment.get("status") or "").lower() in {"expired", "canceled", "cancelled", "inactive"}
+        and isinstance(payments, list)
+        and all(isinstance(charge, dict) and str(charge.get("status") or "").lower()
+                in {"failed", "canceled", "cancelled", "void"} for charge in payments)
+    )
+
+
+def _hitpay_hosted_checkout_url(value: Any, mode: str) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        url = urlsplit(value)
+    except ValueError:
+        return None
+    suffix = "hit-pay.com" if mode == "live" else "sandbox.hit-pay.com"
+    if url.scheme == "https" and url.netloc in {f"checkout.{suffix}", f"securecheckout.{suffix}"}:
+        return value
+    return None
+
+
+def _paid_first_checkout_review(order: models.Order) -> HTTPException:
+    return HTTPException(409, detail={
+        "code": "HITPAY_PAYMENT_REVIEW",
+        "message": f"We couldn’t confirm the payment status for order #{order.id}. Please don’t pay again. Ask staff to check HitPay.",
+    })
+
+
+def _recover_paid_first_checkout(session: Session, tenant: models.Tenant, order: models.Order, table: models.Table) -> dict:
+    """Inspect or recover one provider request. Never create another here."""
+    api_key = _tenant_hitpay_api_key(tenant)
+    if not api_key:
+        raise _paid_first_checkout_review(order)
+    mode = _hitpay_mode(tenant)
+    reference = _hitpay_checkout_reference(order)
+    try:
+        request_id = order.hitpay_payment_request_id or _hitpay_find_payment_request(
+            api_key=api_key, mode=mode, reference=reference,
+        )
+        if not request_id:
+            raise _paid_first_checkout_review(order)
+        payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=mode, request_id=request_id)
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning("HitPay status lookup failed tenant=%s order=%s reference=%s status=%s",
+                       tenant.id, order.id, reference, getattr(getattr(exc, "response", None), "status_code", None))
+        raise _paid_first_checkout_review(order) from exc
+    if (not isinstance(payment, dict) or str(payment.get("id") or "") != request_id
+            or not _paid_first_hitpay_matches(payment, tenant, order)):
+        raise _paid_first_checkout_review(order)
+    # A refunded, successful, or in-flight charge cannot be retried as unpaid.
+    if _hitpay_status_is_paid(payment):
+        order.hitpay_payment_request_id = request_id
+        return _settle_paid_first_hitpay(session, tenant, order, table, verified_payment=payment)
+    if _hitpay_closed_unpaid(payment):
+        order.hitpay_payment_request_id = request_id
+        session.add(order)
+        return {"status": "expired", "order_id": order.id}
+    payments = payment.get("payments")
+    if (str(payment.get("status") or "").lower() not in {"pending", "failed"}
+            or (payments is not None and (not isinstance(payments, list) or any(
+                not isinstance(charge, dict) or str(charge.get("status") or "").lower()
+                not in {"failed", "canceled", "cancelled", "void"} for charge in payments
+            )))):
+        raise _paid_first_checkout_review(order)
+    url = _hitpay_hosted_checkout_url(payment.get("url") or order.hitpay_checkout_url, mode)
+    if not url:
+        raise _paid_first_checkout_review(order)
+    order.hitpay_payment_request_id = request_id
+    order.hitpay_checkout_url = url
+    session.add(order)
+    session.commit()
+    return {"status": "payable", "checkout_url": url, "hitpay_payment_request_id": request_id, "order_id": order.id}
 
 
 # ============ PAYMENTS (Public - for customer checkout) ============
@@ -16926,8 +17053,6 @@ def create_hitpay_payment_request(
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.status == models.OrderStatus.paid or order.paid_at is not None:
-        raise HTTPException(status_code=400, detail="Order is already paid")
 
     items = session.exec(
         select(models.OrderItem).where(models.OrderItem.order_id == order_id)
@@ -16943,6 +17068,18 @@ def create_hitpay_payment_request(
         and current_user.tenant_id == tenant.id
         and has_permission(current_user, Permission.ORDER_MARK_PAID)
     )
+    check_only = bool(payment_request and payment_request.check_only)
+    if check_only and not staff_checkout:
+        raise HTTPException(403, "Only authorized staff can check payment from POS.")
+    if order.status == models.OrderStatus.paid or order.paid_at is not None:
+        if order.payment_before_prep and order.tenant_id == table.tenant_id and (staff_checkout or (
+            _is_order_in_current_table_session(order, table) and _has_valid_table_access(
+            table_token, qr_access=payment_request.qr_access if payment_request else None,
+            staff_access=payment_request.staff_access if payment_request else None,
+        ))) and order.payment_method == "hitpay" and order.prep_released_at is not None:
+            return {"status": "paid", "order_id": order.id}
+        raise HTTPException(400, "Order is already paid")
+    replacing_expired = False
     if order.payment_before_prep:
         if not staff_checkout and not _has_valid_table_access(
             table_token,
@@ -16953,14 +17090,14 @@ def create_hitpay_payment_request(
         if order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id or order.deleted_at or order.status == models.OrderStatus.cancelled:
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
         if order.hitpay_checkout_started_at:
-            if order.hitpay_payment_request_id and order.hitpay_checkout_url:
-                payment = _verify_paid_first_hitpay(session, tenant, order)
-                if _hitpay_status_is_paid(payment):
-                    raise HTTPException(status_code=409, detail="HitPay reports payment. Wait for confirmation rather than paying again.")
-                if str(payment.get("status") or "").lower() in {"expired", "canceled", "cancelled", "inactive"}:
-                    raise HTTPException(status_code=409, detail="This link is no longer payable. Cancel the unpaid round and start again.")
-                return {"checkout_url": order.hitpay_checkout_url, "hitpay_payment_request_id": order.hitpay_payment_request_id, "order_id": order.id}
-            raise HTTPException(status_code=409, detail="The previous checkout attempt needs reconciliation. Do not pay again yet.")
+            recovered = _recover_paid_first_checkout(session, tenant, order, table)
+            if check_only or recovered["status"] != "expired":
+                if check_only:
+                    return {"status": recovered["status"], "order_id": order.id}
+                return recovered
+            replacing_expired = True
+    if check_only:
+        return {"status": "not_started", "order_id": order.id}
     if not tenant.customer_online_payment_enabled and not staff_checkout:
         raise HTTPException(
             status_code=403,
@@ -17005,8 +17142,13 @@ def create_hitpay_payment_request(
         order.hitpay_checkout_started_at = datetime.now(timezone.utc)
         order.hitpay_expected_cents = total_cents
         order.hitpay_expected_currency = currency.upper()
+        if replacing_expired:
+            order.hitpay_checkout_reference = f"pos-order-{order.id}-{uuid4().hex}"
+        order.hitpay_payment_request_id = None
+        order.hitpay_checkout_url = None
         session.add(order)
         session.commit()
+    attempt_started = order.hitpay_checkout_started_at
 
     try:
         hitpay_request = _hitpay_create_payment_request(
@@ -17020,6 +17162,23 @@ def create_hitpay_payment_request(
             redirect_url=redirect_url,
         )
     except requests.RequestException as e:
+        if order.payment_before_prep:
+            invalid_fields = _hitpay_create_validation_fields(e)
+            logger.warning("HitPay checkout create failed tenant=%s order=%s reference=%s status=%s error=%s validation_fields=%s",
+                           tenant.id, order_id, _hitpay_checkout_reference(order),
+                           getattr(getattr(e, "response", None), "status_code", None), type(e).__name__, invalid_fields)
+            if invalid_fields is not None:
+                locked = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
+                if (locked and locked.hitpay_checkout_started_at == attempt_started
+                        and not locked.hitpay_payment_request_id and not locked.paid_at):
+                    locked.hitpay_checkout_started_at = None
+                    locked.hitpay_expected_cents = None
+                    locked.hitpay_expected_currency = None
+                    session.add(locked)
+                    session.commit()
+                    raise HTTPException(502, detail={"code": "HITPAY_REQUEST_REJECTED", "message":
+                        f"HitPay rejected checkout for order #{order_id}. Ask staff to check the payment setup before retrying."}) from e
+            raise _paid_first_checkout_review(order) from e
         _log_hitpay_request_exception(
             "create payment request", e, api_key=hitpay_api_key
         )
@@ -17027,6 +17186,15 @@ def create_hitpay_payment_request(
 
     hitpay_id = hitpay_request.get("id")
     checkout_url = hitpay_request.get("url")
+    if order.payment_before_prep:
+        checkout_url = _hitpay_hosted_checkout_url(checkout_url, _hitpay_mode(tenant))
+        if not hitpay_id or not checkout_url:
+            raise _paid_first_checkout_review(order)
+        order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
+        if order.paid_at and order.payment_method == "hitpay" and order.prep_released_at:
+            return {"status": "paid", "order_id": order_id}
+        if order.hitpay_checkout_started_at != attempt_started or (order.hitpay_payment_request_id and order.hitpay_payment_request_id != str(hitpay_id)):
+            raise _paid_first_checkout_review(order)
     if not hitpay_id or not checkout_url:
         raise HTTPException(
             status_code=502,
@@ -17174,7 +17342,7 @@ async def hitpay_webhook(
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
         order_ref = str(metadata.get("order_id") or "")
         if not order_ref and reference_number.startswith("pos-order-"):
-            order_ref = reference_number.removeprefix("pos-order-")
+            order_ref = reference_number.removeprefix("pos-order-").split("-", 1)[0]
         if order_ref.isdigit():
             order = session.get(models.Order, int(order_ref), with_for_update=True)
 
@@ -17205,12 +17373,20 @@ async def hitpay_webhook(
         return {"status": "ignored", "order_id": order.id}
 
     if order.payment_before_prep:
-        if request_id != order.hitpay_payment_request_id:
-            # If completion raced ahead of local linkage, signal retry. Never use
-            # a webhook's reference alone as a payment match for a paid-first tab.
-            raise HTTPException(status_code=409, detail="Payment request linkage is not confirmed.")
         if order.prep_released_at is not None and order.paid_at is not None:
-            return {"status": "paid", "order_id": order.id}
+            if request_id == order.hitpay_payment_request_id:
+                return {"status": "paid", "order_id": order.id}
+            logger.warning("HitPay completion for a different request after settlement: order=%s", order.id)
+            return {"status": "ignored"}
+        if request_id != order.hitpay_payment_request_id:
+            if order.hitpay_payment_request_id or not order.hitpay_checkout_started_at:
+                logger.warning("HitPay completion outside current checkout: order=%s", order.id)
+                return {"status": "ignored"}
+            if str(payload.get("reference_number") or "") != _hitpay_checkout_reference(order):
+                logger.warning("HitPay completion reference differs from current checkout: order=%s", order.id)
+                return {"status": "ignored"}
+            # Never settle on webhook contents alone: retrieve this ID using this tenant's key.
+            order.hitpay_payment_request_id = request_id
         table = session.get(models.Table, order.table_id) if order.table_id else None
         return _settle_paid_first_hitpay(session, tenant, order, table)
 

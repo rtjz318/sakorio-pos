@@ -2942,10 +2942,11 @@ export class ApiService {
     tableToken: string,
     redirectPath?: string | null,
     access?: { qrAccess?: string | null; staffAccess?: string | null },
-  ): Observable<{ checkout_url: string; hitpay_payment_request_id: string; order_id: number }> {
+  ): Observable<{ checkout_url?: string; hitpay_payment_request_id?: string; status?: 'payable' | 'paid'; order_id: number }> {
     return this.http.post<{
-      checkout_url: string;
-      hitpay_payment_request_id: string;
+      checkout_url?: string;
+      hitpay_payment_request_id?: string;
+      status?: 'payable' | 'paid';
       order_id: number;
     }>(
       `${this.apiUrl}/orders/${orderId}/create-hitpay-payment-request?table_token=${tableToken}`,
@@ -2954,6 +2955,15 @@ export class ApiService {
         qr_access: access?.qrAccess,
         staff_access: access?.staffAccess,
       }
+    );
+  }
+
+  checkHitPayCheckoutStatus(orderId: number, tableToken: string): Observable<{
+    status: 'paid' | 'payable' | 'expired' | 'not_started'; order_id: number;
+  }> {
+    return this.http.post<{ status: 'paid' | 'payable' | 'expired' | 'not_started'; order_id: number }>(
+      `${this.apiUrl}/orders/${orderId}/create-hitpay-payment-request`, { check_only: true },
+      { params: { table_token: tableToken } },
     );
   }
 

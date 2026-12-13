@@ -1262,6 +1262,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                 @if (error()) {
                   <div class="error-banner" role="alert">{{ error() }}</div>
                 }
+                @if (hitPayStatusNotice(); as statusNotice) {
+                  <div class="notice-banner" role="status">{{ statusNotice }}</div>
+                }
 
                 <nav class="pos-service-tabs" aria-label="POS table views">
                   <button
@@ -1650,6 +1653,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <strong>{{ primarySettlementModeLabel() }}</strong>
                           <small>{{ settlementActionSupportCopy() }}</small>
                         </div>
+                        @if (payableLiveBillOrder()?.online_checkout_started) {
+                          <button type="button" class="btn btn-secondary btn-sm" (click)="checkHitPayStatus()" [disabled]="processingCheckout()">
+                            Check HitPay status
+                          </button>
+                        }
                         <button
                           type="button"
                           id="pos-drawer-settlement-submit"
@@ -6220,6 +6228,7 @@ export class CashierPosComponent {
   posDrawerView = signal<PosDrawerView>('menu');
   lastCheckoutOutcome = signal<PosCheckoutOutcome | null>(null);
   hitPayFlowState = signal<PosHitPayFlowState>('idle');
+  hitPayStatusNotice = signal<string | null>(null);
   tableHistoryExpanded = signal(false);
   qrLinkCopiedTableId = signal<number | null>(null);
   qrHandoffTableId = signal<number | null>(null);
@@ -7203,6 +7212,7 @@ export class CashierPosComponent {
   }
 
   openTableWorkspace(table: CanvasTable): void {
+    this.hitPayStatusNotice.set(null);
     this.tableWorkspaceOpen.set(true);
     this.posDrawerView.set(this.tableCurrentOrder(table) ? 'orders' : 'menu');
     this.focusTableForSale(table);
@@ -8289,6 +8299,7 @@ export class CashierPosComponent {
   }
 
   async submitCart(mode: PosCheckoutMode): Promise<void> {
+    this.hitPayStatusNotice.set(null);
     const table = this.cartBoundTable() || this.effectiveCheckoutTable();
     if (!table?.id) {
       this.error.set('Select a table before sending or settling the ticket.');
@@ -8393,6 +8404,14 @@ export class CashierPosComponent {
             this.buildCashierHitPayReturnPath(table.id, orderId),
           ),
         );
+        if (payment.status === 'paid') {
+          hitPayCheckoutWindow?.close();
+          this.clearCart();
+          this.hitPayFlowState.set('idle');
+          this.lastCheckoutOutcome.set({ mode: 'hitpay', tableName: table.name, orderId, amountCents: checkoutAmountCents });
+          await this.refreshPosData({ setLoading: false, clearError: false });
+          return;
+        }
         if (!payment?.checkout_url) {
           this.hitPayFlowState.set('failed');
           throw new Error('HitPay did not return a checkout link.');
@@ -8432,6 +8451,31 @@ export class CashierPosComponent {
           'Unable to complete the cashier action. The bill/cart state was kept on this table; retry or refresh the board before continuing.',
         ),
       );
+    } finally {
+      this.processingCheckout.set(false);
+    }
+  }
+
+  async checkHitPayStatus(): Promise<void> {
+    const table = this.effectiveCheckoutTable();
+    const order = this.payableLiveBillOrder();
+    if (!table?.id || !order?.id || !order.online_checkout_started || this.processingCheckout()) return;
+    this.processingCheckout.set(true);
+    this.error.set(null);
+    this.hitPayStatusNotice.set(null);
+    try {
+      const access = await this.ensureStaffAccess(table.id);
+      const result = await firstValueFrom(this.api.checkHitPayCheckoutStatus(order.id, access.table_token));
+      if (result.status === 'paid') {
+        this.hitPayFlowState.set('idle');
+        this.lastCheckoutOutcome.set({ mode: 'hitpay', tableName: table.name, orderId: order.id, amountCents: order.total_cents || 0 });
+      } else {
+        this.hitPayStatusNotice.set(result.status === 'payable' ? 'The original HitPay link is still available.' :
+          result.status === 'expired' ? 'HitPay confirmed the previous link is closed and unpaid.' : 'No HitPay checkout started.');
+      }
+      await this.refreshPosData({ setLoading: false, clearError: false });
+    } catch (err) {
+      this.error.set(this.getErrorMessage(err, `Could not confirm HitPay status for order #${order.id}. Do not take another payment.`));
     } finally {
       this.processingCheckout.set(false);
     }

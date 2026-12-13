@@ -93,7 +93,8 @@ export class PaymentSuccessComponent implements OnInit {
       this.loading.set(false);
       return;
     }
-    this.api.confirmHitPayPayment(orderIdNum, token).subscribe({
+    const checkout = this.route.snapshot.queryParamMap.get('checkout');
+    this.api.confirmHitPayPayment(orderIdNum, token, checkout).subscribe({
       next: () => {
         this.loading.set(false);
       },

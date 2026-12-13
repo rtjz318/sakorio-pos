@@ -2964,11 +2964,13 @@ export class ApiService {
 
   confirmHitPayPayment(
     orderId: number,
-    tableToken: string
+    tableToken: string,
+    checkout?: string | null,
   ): Observable<{ status: string; order_id: number }> {
+    let params = new HttpParams().set('table_token', tableToken);
+    if (checkout) params = params.set('checkout', checkout);
     return this.http.post<{ status: string; order_id: number }>(
-      `${this.apiUrl}/orders/${orderId}/confirm-hitpay-payment?table_token=${tableToken}`,
-      {}
+      `${this.apiUrl}/orders/${orderId}/confirm-hitpay-payment`, {}, { params },
     );
   }
 

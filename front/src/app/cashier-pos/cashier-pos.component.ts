@@ -9607,6 +9607,7 @@ export class CashierPosComponent {
     }
 
     const rawReturnStatus = (this.route.snapshot.queryParamMap.get('status') || '').trim().toLowerCase();
+    const checkout = this.route.snapshot.queryParamMap.get('checkout');
     const tableId = Number(this.route.snapshot.queryParamMap.get('tableId'));
     const orderId = Number(this.route.snapshot.queryParamMap.get('orderId'));
     const normalizedTableId = Number.isFinite(tableId) && tableId > 0 ? tableId : null;
@@ -9644,7 +9645,7 @@ export class CashierPosComponent {
 
     try {
       const access = await this.ensureStaffAccess(table.id);
-      const result = await firstValueFrom(this.api.confirmHitPayPayment(normalizedOrderId, access.table_token).pipe(timeout(15000)));
+      const result = await firstValueFrom(this.api.confirmHitPayPayment(normalizedOrderId, access.table_token, checkout).pipe(timeout(15000)));
       if (result.status !== 'paid') return;
       const confirmedOrder =
         this.orders().find((order) => order.id === normalizedOrderId && order.table_id === table.id);
@@ -9667,6 +9668,7 @@ export class CashierPosComponent {
         provider: null,
         status: null,
         reference: null,
+        checkout: null,
       },
       queryParamsHandling: 'merge',
       replaceUrl: true,

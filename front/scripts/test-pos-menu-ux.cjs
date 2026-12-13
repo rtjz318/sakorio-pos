@@ -228,6 +228,10 @@ async function verifyCustomerEditsUnpaidOrder(browser) {
   });
   await page.route(original, route => route.fulfill({ contentType: 'text/html', body: '<h1>Original hosted checkout</h1>' }));
   await page.route(revised, route => route.fulfill({ contentType: 'text/html', body: '<h1>Revised hosted checkout</h1>' }));
+  await page.route('**/api/orders/41/confirm-hitpay-payment?*', route => {
+    assert.equal(new URL(route.request().url()).searchParams.get('checkout'), 'old-attempt');
+    return route.fulfill({ status: 409, json: { detail: 'This checkout was replaced. Return to your order for the latest payment status.' } });
+  });
   await page.route('**/api/menu/qa-table/order/41/items/2?*', route => {
     assert.equal(route.request().method(), 'DELETE');
     assert.equal(new URL(route.request().url()).searchParams.get('qr_access'), 'local-fixture');
@@ -247,7 +251,9 @@ async function verifyCustomerEditsUnpaidOrder(browser) {
   await tracker.getByRole('button', { name: 'Pay with HitPay' }).click();
   await page.getByRole('heading', { name: 'Revised hosted checkout' }).waitFor();
   assert.equal(checkouts, 2);
-  console.log('PASS UX-C11 customer: HitPay → Back → remove one of two items → open revised checkout');
+  await page.goto(new URL('/menu/qa-table/payment-success?order_id=41&checkout=old-attempt', base).href);
+  await page.getByText('This checkout was replaced.', { exact: false }).waitFor();
+  console.log('PASS UX-C11 customer: HitPay → Back → remove one item → pay revised total; stale return cannot confirm');
   await page.close();
 }
 

@@ -1016,6 +1016,17 @@ class Order(TenantMixin, table=True):
     billing_customer: BillingCustomer | None = Relationship(back_populates="orders")
 
 
+class RetiredHitPayCheckout(SQLModel, table=True):
+    __tablename__ = "retired_hitpay_checkout"
+
+    reference: str = Field(primary_key=True)
+    order_id: int = Field(foreign_key="order.id", ondelete="CASCADE", index=True)
+    request_id: str | None = Field(default=None, index=True)
+    expected_cents: int | None = None
+    expected_currency: str | None = None
+    verified_paid_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+
+
 class ReceiptAdjustmentType(str, Enum):
     item_refund = "item_refund"
     receipt_void = "receipt_void"

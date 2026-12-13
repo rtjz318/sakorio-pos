@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 from io import BytesIO
 from pathlib import Path
 from typing import Annotated, Any, Dict, List, Tuple
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
 from PIL import Image, ImageOps
@@ -16429,10 +16429,9 @@ def remove_order_item(
             detail=f"Cannot remove items that are {status_label}. Only pending items can be removed."
         )
     
-    # Retire checkout locally in the same transaction as the edit. Keep the
-    # old request and amount until it can be closed, so nobody is sent back
-    # to stale checkout or offered another potentially payable link.
-    if order.payment_before_prep and order.hitpay_checkout_started_at:
+    # Retire checkout locally rather than holding an edited bill to its old amount.
+    had_checkout = bool(order.payment_before_prep and order.hitpay_checkout_started_at)
+    if had_checkout:
         order.hitpay_checkout_superseded = True
         order.hitpay_checkout_url = None
     # Soft delete: Mark as removed (NEVER actually delete)
@@ -16448,10 +16447,15 @@ def remove_order_item(
     if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
         order.status = compute_order_status_from_items(all_items)
     _release_empty_paid_first_draft(session, order, table, all_items)
+    retired = None
+    if had_checkout and order.status != models.OrderStatus.cancelled:
+        retired = _archive_edited_hitpay_checkout(session, order)
     
     session.add(order)
     session.commit()
-    if order.hitpay_checkout_superseded:
+    if retired:
+        background_tasks.add_task(_close_archived_hitpay_link, retired)
+    elif had_checkout:
         background_tasks.add_task(_close_cancelled_hitpay_link, order_id)
     
     # Calculate new total (exclude removed items)
@@ -17024,6 +17028,66 @@ def _hitpay_matches_frozen_checkout(payment: dict, order: models.Order, request_
     )
 
 
+def _archive_edited_hitpay_checkout(session: Session, order: models.Order) -> str:
+    """Under the order lock, preserve the retired payment identity and free the bill for a new amount."""
+    reference = _hitpay_checkout_reference(order)
+    session.add(models.RetiredHitPayCheckout(
+        reference=reference, order_id=order.id, request_id=order.hitpay_payment_request_id,
+        expected_cents=order.hitpay_expected_cents, expected_currency=order.hitpay_expected_currency,
+    ))
+    _reset_hitpay_checkout(order)
+    return reference
+
+
+def _archived_hitpay_payment_matches(payment: dict, attempt: models.RetiredHitPayCheckout, request_id: str) -> bool:
+    return (
+        payment.get("id") == request_id and payment.get("reference_number") == attempt.reference
+        and attempt.expected_cents is not None
+        and _hitpay_amount_to_cents(payment.get("amount")) == attempt.expected_cents
+        and str(payment.get("currency") or "").upper() == attempt.expected_currency
+    )
+
+
+def _record_archived_hitpay_payment(session: Session, attempt: models.RetiredHitPayCheckout,
+                                    request_id: str, tenant_id: int) -> None:
+    # Store a review marker apart from settlement/refunds; replay never prints.
+    attempt = session.get(models.RetiredHitPayCheckout, attempt.reference, populate_existing=True, with_for_update=True)
+    if attempt and not attempt.verified_paid_at and attempt.request_id in (None, request_id):
+        attempt.request_id = request_id
+        attempt.verified_paid_at = datetime.now(timezone.utc)
+        session.add(attempt)
+        session.commit()
+        logger.error("HitPay payment on edited checkout; review in merchant dashboard: tenant=%s order=%s request=%s",
+                     tenant_id, attempt.order_id, request_id)
+
+
+def _close_archived_hitpay_link(reference: str) -> None:
+    """Best effort only. Checkout at the revised price never waits for this."""
+    with Session(engine) as session:
+        attempt = session.get(models.RetiredHitPayCheckout, reference)
+        order = session.get(models.Order, attempt.order_id) if attempt else None
+        tenant = session.get(models.Tenant, order.tenant_id) if order else None
+        api_key = _tenant_hitpay_api_key(tenant)
+        if not attempt or not api_key or attempt.verified_paid_at:
+            return
+        mode = _hitpay_mode(tenant)
+        try:
+            request_id = attempt.request_id or _hitpay_find_payment_request(api_key=api_key, mode=mode, reference=reference)
+            if not request_id:
+                return
+            payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=mode, request_id=request_id)
+            if not isinstance(payment, dict) or not _archived_hitpay_payment_matches(payment, attempt, request_id):
+                return
+            if _hitpay_status_is_paid(payment):
+                _record_archived_hitpay_payment(session, attempt, request_id, tenant.id)
+            elif (str(payment.get("status") or "").lower() in {"pending", "failed"}
+                  and ("payments" not in payment or _hitpay_no_unresolved_attempts(payment))):
+                _hitpay_delete_incomplete_request(api_key=api_key, mode=mode, request_id=request_id)
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("Could not close retired HitPay link: order=%s reference=%s error=%s",
+                           attempt.order_id, reference, type(exc).__name__)
+
+
 def _log_hitpay_payment_after_terminal_switch(order: models.Order, request_id: str) -> None:
     logger.error("HitPay payment after terminal switch; review in merchant dashboard: tenant=%s order=%s request=%s terminal_paid=%s",
                  order.tenant_id, order.id, request_id, order.paid_at is not None and order.payment_method == "terminal")
@@ -17293,7 +17357,9 @@ def _recover_paid_first_checkout(session: Session, tenant: models.Tenant, order:
 # ============ PAYMENTS (Public - for customer checkout) ============
 
 
-@app.post("/orders/{order_id}/create-hitpay-payment-request")
+@app.post("/orders/{order_id}/create-hitpay-payment-request", responses={
+    200: {"description": "Checkout uses the revised bill without waiting for the retired payment link."},
+})
 @limiter.limit(f"{getattr(settings, 'rate_limit_payment_per_minute', 10)}/minute")
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_payment_per_order_per_hour', 3)}/hour",
@@ -17302,6 +17368,7 @@ def _recover_paid_first_checkout(session: Session, tenant: models.Tenant, order:
 def create_hitpay_payment_request(
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     order_id: int,
     table_token: str,
     current_user: Annotated[
@@ -17359,19 +17426,7 @@ def create_hitpay_payment_request(
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
         if order.staff_terminal_checkout:
             raise HTTPException(409, "Staff switched this bill to terminal payment. Do not pay online.")
-        if order.hitpay_checkout_superseded:
-            # A retry must not hold the lock while HitPay is being contacted:
-            # it must remain possible to remove another item or cancel.
-            session.commit()
-            _close_cancelled_hitpay_link(order_id)
-            order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
-            session.refresh(table)
-            if (order.status == models.OrderStatus.cancelled or order.deleted_at or _order_is_settled(order)
-                    or order.staff_terminal_checkout or not table.is_active or table.active_order_id != order.id):
-                raise HTTPException(409, "This round is no longer active for payment.")
-            if order.hitpay_checkout_superseded:
-                raise _retired_hitpay_checkout_pending()
-        if order.hitpay_checkout_started_at:
+        if order.hitpay_checkout_started_at and not order.hitpay_checkout_superseded:
             stored_url = _hitpay_hosted_checkout_url(order.hitpay_checkout_url, _hitpay_mode(tenant))
             if not check_only and not (payment_request and payment_request.refresh_link) and order.hitpay_payment_request_id and stored_url:
                 return {"status": "payable", "checkout_url": stored_url,
@@ -17423,7 +17478,11 @@ def create_hitpay_payment_request(
             else None
         )
     currency = _resolve_tenant_payment_currency(tenant)
+    retired_reference = None
     if order.payment_before_prep:
+        # Also recover previously edited bills that were left on the old hold.
+        if order.hitpay_checkout_superseded:
+            retired_reference = _archive_edited_hitpay_checkout(session, order)
         # Persist the unknown-attempt guard before any provider call. If the
         # call times out or the process dies, fail closed instead of issuing a second link.
         order.hitpay_checkout_started_at = datetime.now(timezone.utc)
@@ -17436,6 +17495,11 @@ def create_hitpay_payment_request(
         session.add(order)
         session.commit()
     attempt_started = order.hitpay_checkout_started_at
+    attempt_reference = _hitpay_checkout_reference(order)
+    if order.payment_before_prep and redirect_url:
+        parts = urlsplit(redirect_url)
+        query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "checkout"]
+        redirect_url = urlunsplit(parts._replace(query=urlencode([*query, ("checkout", attempt_reference)])))
 
     try:
         hitpay_request = _hitpay_create_payment_request(
@@ -17452,11 +17516,11 @@ def create_hitpay_payment_request(
         if order.payment_before_prep:
             invalid_fields = _hitpay_create_validation_fields(e)
             logger.warning("HitPay checkout create failed tenant=%s order=%s reference=%s status=%s error=%s validation_fields=%s",
-                           tenant.id, order_id, _hitpay_checkout_reference(order),
+                           tenant.id, order_id, attempt_reference,
                            getattr(getattr(e, "response", None), "status_code", None), type(e).__name__, invalid_fields)
             if invalid_fields is not None:
                 locked = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
-                if (locked and locked.hitpay_checkout_started_at == attempt_started
+                if (locked and _hitpay_checkout_reference(locked) == attempt_reference and locked.hitpay_checkout_started_at == attempt_started
                         and not locked.hitpay_payment_request_id and not locked.paid_at):
                     _reset_hitpay_checkout(locked)
                     session.add(locked)
@@ -17473,6 +17537,14 @@ def create_hitpay_payment_request(
     checkout_url = hitpay_request.get("url")
     if order.payment_before_prep:
         order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
+        if _hitpay_checkout_reference(order) != attempt_reference:
+            retired = session.get(models.RetiredHitPayCheckout, attempt_reference, with_for_update=True)
+            if retired and hitpay_id and not retired.request_id:
+                retired.request_id = str(hitpay_id)
+                session.add(retired)
+                session.commit()
+                _close_archived_hitpay_link(attempt_reference)
+            raise HTTPException(409, "Your order changed. Select Pay with HitPay to open checkout for the new total.")
         if order.status == models.OrderStatus.cancelled or order.hitpay_checkout_superseded:
             # Creation was already in flight when the customer removed items.
             # Keep its ID for reconciliation, but never return a payable URL.
@@ -17505,6 +17577,8 @@ def create_hitpay_payment_request(
         order.hitpay_checkout_url = str(checkout_url)
     session.add(order)
     session.commit()
+    if retired_reference:
+        background_tasks.add_task(_close_archived_hitpay_link, retired_reference)
 
     return {
         "checkout_url": checkout_url,
@@ -17525,6 +17599,7 @@ def confirm_hitpay_payment(
     order_id: int,
     table_token: str,
     session: Session = Depends(get_session),
+    checkout: str | None = Query(None, max_length=100),
 ) -> dict:
     """Verify a HitPay payment request is completed and mark our order as paid."""
     table = session.exec(
@@ -17543,6 +17618,15 @@ def confirm_hitpay_payment(
 
     if order.staff_terminal_checkout:
         raise HTTPException(409, "Staff switched this bill to terminal payment. If you already paid online, show staff your HitPay receipt.")
+    if order.payment_before_prep:
+        if checkout and checkout != _hitpay_checkout_reference(order):
+            raise HTTPException(409, "This checkout was replaced. Return to your order for the latest payment status.")
+        # Redirects generated before checkout references were included cannot
+        # safely confirm a newer amount on behalf of an older link.
+        if not checkout and session.exec(select(models.RetiredHitPayCheckout.reference).where(
+            models.RetiredHitPayCheckout.order_id == order_id,
+        ).limit(1)).first():
+            raise HTTPException(409, "Return to your order for the latest payment status.")
 
     if order.status == models.OrderStatus.paid and order.paid_at is not None:
         return {
@@ -17636,11 +17720,14 @@ async def hitpay_webhook(
         raise HTTPException(status_code=400, detail="Missing HitPay payment request id")
     request_id = str(request_id)
 
-    order = session.exec(
+    reference_number = str(payload.get("reference_number") or "")
+    retired = session.exec(select(models.RetiredHitPayCheckout).where(
+        models.RetiredHitPayCheckout.request_id == request_id,
+    )).first() or (session.get(models.RetiredHitPayCheckout, reference_number) if reference_number else None)
+    order = session.get(models.Order, retired.order_id, with_for_update=True) if retired else session.exec(
         select(models.Order).where(models.Order.hitpay_payment_request_id == request_id).with_for_update()
     ).first()
     if not order:
-        reference_number = str(payload.get("reference_number") or "")
         metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
         order_ref = str(metadata.get("order_id") or "")
         if not order_ref and reference_number.startswith("pos-order-"):
@@ -17673,6 +17760,29 @@ async def hitpay_webhook(
     )
     if not should_mark_paid:
         return {"status": "ignored", "order_id": order.id}
+
+    if not retired and order.payment_before_prep and request_id != order.hitpay_payment_request_id:
+        # An edit may have committed while this callback waited for the order lock.
+        retired = session.exec(select(models.RetiredHitPayCheckout).where(
+            models.RetiredHitPayCheckout.order_id == order.id,
+            models.RetiredHitPayCheckout.request_id == request_id,
+        )).first() or (session.get(models.RetiredHitPayCheckout, reference_number) if reference_number else None)
+    if retired:
+        if retired.order_id != order.id or retired.request_id not in (None, request_id):
+            return {"status": "ignored"}
+        if retired.verified_paid_at:
+            return {"status": "manual_review", "order_id": order.id}
+        api_key = _tenant_hitpay_api_key(tenant)
+        if not api_key:
+            raise HTTPException(502, "Could not verify the previous HitPay checkout.")
+        try:
+            payment = _hitpay_retrieve_payment_request(api_key=api_key, mode=_hitpay_mode(tenant), request_id=request_id)
+        except (requests.RequestException, ValueError) as exc:
+            raise HTTPException(502, "Could not verify the previous HitPay checkout.") from exc
+        if isinstance(payment, dict) and _archived_hitpay_payment_matches(payment, retired, request_id) and _hitpay_status_is_paid(payment):
+            _record_archived_hitpay_payment(session, retired, request_id, tenant.id)
+            return {"status": "manual_review", "order_id": order.id}
+        return {"status": "ignored"}
 
     if order.payment_before_prep:
         if order.staff_terminal_checkout:

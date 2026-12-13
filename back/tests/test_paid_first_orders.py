@@ -403,32 +403,40 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(result.json()["items_remaining"], 1)
             self.assertEqual(result.json()["new_total_cents"], 1280)
             order = self.session.get(models.Order, order_id, populate_existing=True)
-            self.assertTrue(order.hitpay_checkout_superseded)
+            self.assertFalse(order.hitpay_checkout_superseded)
             self.assertIsNone(order.hitpay_checkout_url)
-            self.assertEqual(order.hitpay_expected_cents, 1560)
-            self.assertEqual(order.hitpay_payment_request_id, provider["id"])
-            checkout = self._checkout(order_id)
-            self.assertEqual(checkout.status_code, 409, checkout.text)
-            self.assertEqual(checkout.json()["detail"]["code"], "HITPAY_PREVIOUS_LINK_CLOSING")
-            create.assert_called_once()
+            archived = self.session.get(models.RetiredHitPayCheckout, provider["reference_number"])
+            self.assertEqual(archived.expected_cents, 1560)
+            self.assertEqual(archived.request_id, provider["id"])
+            revised = self._checkout(order_id)
+            self.assertEqual(revised.status_code, 200, revised.text)
+            self.assertEqual(revised.json()["hitpay_payment_request_id"], "revised")
+            self.assertTrue(revised.json()["checkout_url"].endswith("/revised"))
+            self.assertEqual(create.call_args.kwargs["amount_cents"], 1280)
+            new_reference = main._hitpay_checkout_reference(create.call_args.kwargs["order"])
+            self.assertNotEqual(new_reference, provider["reference_number"])
+            self.assertEqual(self._checkout(order_id).json()["hitpay_payment_request_id"], "revised")
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(retrieve.call_count, 1)  # Best-effort cleanup only, never required by replacement.
             retrieve.side_effect = None
             retrieve.return_value = provider  # Completed old request cannot release edited order.
-            payload = json.dumps(provider).encode()
+            payload = json.dumps({"id": provider["id"], "status": "completed"}).encode()
             result = self.client.post("/payments/hitpay/webhook", content=payload, headers={
                 "Hitpay-Signature": hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest(),
                 "Hitpay-Event-Type": "payment_request.completed",
             })
-            self.assertEqual(result.status_code, 409, result.text)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["status"], "manual_review")
+            self.assertIsNotNone(self.session.get(models.RetiredHitPayCheckout, archived.reference, populate_existing=True).verified_paid_at)
             self.assertEqual(self._all_print_jobs(order_id), [])
-            # Separate provider outcome: after confirmed closure, a fresh
-            # attempt can use the new total and a different reference.
-            retrieve.return_value = provider | {"status": "expired", "payments": []}
-            revised = self._checkout(order_id)
-            self.assertEqual(revised.status_code, 200, revised.text)
-            self.assertEqual(revised.json()["hitpay_payment_request_id"], "revised")
-            self.assertEqual(create.call_args.kwargs["amount_cents"], 1280)
-            self.assertNotEqual(main._hitpay_checkout_reference(create.call_args.kwargs["order"]), provider["reference_number"])
-        self.assertEqual(self._all_print_jobs(order_id), [])
+            confirm = f"/orders/{order_id}/confirm-hitpay-payment"
+            self.assertEqual(self.client.post(confirm, params={"table_token": self.token, "checkout": archived.reference}).status_code, 409)
+            self.assertEqual(self._confirm(order_id).status_code, 409)
+            retrieve.return_value = provider | {"id": "revised", "amount": "12.80", "reference_number": new_reference,
+                "payments": [{"id": "new-charge", "status": "succeeded", "amount": "12.80", "currency": "SGD"}]}
+            self.assertEqual(self.client.post(confirm, params={"table_token": self.token, "checkout": new_reference}).status_code, 200)
+            self.assertEqual(self.client.post(confirm, params={"table_token": self.token, "checkout": archived.reference}).status_code, 409)
+        self.assertEqual(len(self._prep_jobs(order_id)), 1)
 
     def test_remove_one_closes_old_link_in_background(self):
         order_id, path = self._two_line_draft()
@@ -447,6 +455,27 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertIsNone(order.hitpay_checkout_started_at)
         self.assertNotEqual(main._hitpay_checkout_reference(order), pending["reference_number"])
         self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_existing_edited_bill_on_old_hold_gets_a_new_link(self):
+        order_id, path = self._two_line_draft()
+        self.assertEqual(self.client.delete(path, params={"qr_access": self.qr}).status_code, 200)
+        order = self.session.get(models.Order, order_id)
+        order.hitpay_checkout_started_at = datetime.now(timezone.utc)
+        order.hitpay_checkout_superseded = True
+        order.hitpay_payment_request_id = "previous-hold"
+        order.hitpay_expected_cents = 1560
+        order.hitpay_expected_currency = "SGD"
+        self.session.add(order)
+        self.session.commit()
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": "new-link", "url": HOSTED_URL}) as create,
+              patch.object(main, "_close_archived_hitpay_link") as cleanup,
+              patch.object(main, "_hitpay_retrieve_payment_request", side_effect=requests.Timeout) as retrieve):
+            result = self._checkout(order_id)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["hitpay_payment_request_id"], "new-link")
+        self.assertEqual(create.call_args.kwargs["amount_cents"], 1280)
+        cleanup.assert_called_once_with(f"pos-order-{order_id}")
+        retrieve.assert_not_called()
 
     def test_staff_switches_to_terminal_records_payment_then_closes_table(self):
         order_id = self._draft()
@@ -572,14 +601,16 @@ class TestPaidFirstOrders(PgClientTestCase):
             return {"id": "in-flight", "url": HOSTED_URL}
 
         with (patch.object(main, "_hitpay_create_payment_request", side_effect=remove_during_create),
-              patch.object(main, "_close_cancelled_hitpay_link") as close):
+              patch.object(main, "_close_archived_hitpay_link") as close):
             checkout = self._checkout(order_id)
         self.assertEqual(checkout.status_code, 409, checkout.text)
         self.assertNotIn(HOSTED_URL, checkout.text)
         self.assertEqual(close.call_count, 2)
         order = self.session.get(models.Order, order_id, populate_existing=True)
-        self.assertTrue(order.hitpay_checkout_superseded)
-        self.assertEqual(order.hitpay_payment_request_id, "in-flight")
+        self.assertFalse(order.hitpay_checkout_superseded)
+        self.assertIsNone(order.hitpay_payment_request_id)
+        retired = self.session.get(models.RetiredHitPayCheckout, f"pos-order-{order_id}")
+        self.assertEqual(retired.request_id, "in-flight")
         self.assertIsNone(order.hitpay_checkout_url)
         self.assertEqual(self._all_print_jobs(order_id), [])
 

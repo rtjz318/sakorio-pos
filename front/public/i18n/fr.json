@@ -932,6 +932,7 @@
     "ATTENDANCE_REGISTRO_HORARIO_ERROR": "Impossible de télécharger le attendance workbook. Réessayez."
   },
   "TABLES": {
+    "OPEN_TABLE": "Ouvrir la table",
     "TITLE": "Tables",
     "FLOOR_PLAN": "Plan des tables",
     "LIST_VIEW": "Vue liste",

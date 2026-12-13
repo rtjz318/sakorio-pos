@@ -3,6 +3,7 @@ import { Component, DestroyRef, HostListener, computed, inject, signal } from '@
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
+import { TranslatePipe } from '@ngx-translate/core';
 import { catchError, forkJoin, firstValueFrom, of } from 'rxjs';
 import {
   ApiService,
@@ -108,7 +109,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 @Component({
   selector: 'app-cashier-pos',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, StaffPosToolbarComponent],
+  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, StaffPosToolbarComponent, TranslatePipe],
   template: `
     <app-sidebar>
       <div class="page-shell">
@@ -353,14 +354,22 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       </div>
                     </button>
 
-                    <div class="table-card-actions" [class.table-card-actions--triple]="canClearTable(table)">
-                      @if (canClearTable(table)) {
+                    <div class="table-card-actions">
+                      @if (!table.is_active) {
                         <button
                           type="button"
-                          class="btn btn-secondary btn-sm btn-table-clear"
+                          class="btn btn-secondary btn-sm btn-table-session"
+                          (click)="openTableForQr(table)"
+                          [disabled]="tableActionBusy()">
+                          {{ (pendingTableId() === table.id ? 'COMMON.LOADING' : 'TABLES.OPEN_TABLE') | translate }}
+                        </button>
+                      } @else if (canClearTable(table) || canReleaseEmptyTable(table)) {
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-sm btn-table-session"
                           (click)="clearTable(table)"
-                          [disabled]="pendingTableId() === table.id">
-                          {{ pendingTableId() === table.id ? 'Closing...' : 'Close table' }}
+                          [disabled]="tableActionBusy() || hasUnsentTableCart(table)">
+                          {{ 'TABLES.CLOSE_TABLE' | translate }}
                         </button>
                       }
                       <button
@@ -1262,19 +1271,20 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     <button type="button" class="btn btn-secondary btn-sm" (click)="setPosDrawerView('orders')">
                       Current orders
                     </button>
-                    @if (canClearTable(serviceTable)) {
-                      <button type="button" class="btn btn-primary btn-sm" (click)="clearTable(serviceTable)" [disabled]="pendingTableId() === serviceTable.id">
-                        {{ pendingTableId() === serviceTable.id ? 'Closing...' : 'Close table' }}
+                    @if (!serviceTable.is_active) {
+                      <button type="button" class="btn btn-secondary btn-sm" (click)="openTableForQr(serviceTable)" [disabled]="tableActionBusy()">
+                        {{ (pendingTableId() === serviceTable.id ? 'COMMON.LOADING' : 'TABLES.OPEN_TABLE') | translate }}
                       </button>
-                    } @else if (canReleaseEmptyTable(serviceTable)) {
+                    } @else if (canClearTable(serviceTable) || canReleaseEmptyTable(serviceTable)) {
                       <button
                         type="button"
                         class="btn btn-secondary btn-sm"
-                        (click)="releaseEmptyTable(serviceTable)"
-                        [disabled]="pendingTableId() === serviceTable.id">
-                        {{ pendingTableId() === serviceTable.id ? 'Releasing...' : 'Release table' }}
+                        (click)="clearTable(serviceTable)"
+                        [disabled]="tableActionBusy() || hasUnsentTableCart(serviceTable)">
+                        {{ 'TABLES.CLOSE_TABLE' | translate }}
                       </button>
-                    } @else if (hasCheckoutWork()) {
+                    }
+                    @if ((!serviceTable.is_active || !canClearTable(serviceTable) || paymentBeforePrep()) && hasCheckoutWork()) {
                       <button
                         type="button"
                         class="btn btn-primary btn-sm"
@@ -1282,7 +1292,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         (click)="setPosDrawerView('checkout')">
                         Pay bill
                       </button>
-                    } @else {
+                    } @else if (!canClearTable(serviceTable) || paymentBeforePrep()) {
                       <button type="button" class="btn btn-primary btn-sm" (click)="setPosDrawerView('menu')">Add items</button>
                     }
                   </div>
@@ -1825,7 +1835,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
             aria-labelledby="pos-clear-table-title"
           >
             <p class="pos-service-eyebrow">Final confirmation</p>
-            <h2 id="pos-clear-table-title">{{ canClearTable(tableToClear) ? 'Close' : 'Release' }} {{ tableToClear.name }}?</h2>
+            <h2 id="pos-clear-table-title">{{ 'TABLES.CLOSE_TABLE_CONFIRM' | translate: { name: tableToClear.name } }}</h2>
             @if (canClearTable(tableToClear)) {
               <p>
                 This resets the table for the next guest, ends the current QR ordering session,
@@ -1833,8 +1843,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
               </p>
             } @else {
               <p>
-                This releases the empty table, ends the current QR ordering session, and returns it to Available.
-                Use this when a queue or reservation guest was seated by mistake before any bill was sent.
+                This ends the empty table’s QR ordering session and returns it to Available.
               </p>
             }
             @if (tableToClear.seated_reservation) {
@@ -1845,7 +1854,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
             }
             <div class="inline-hint inline-hint--info">
               <span>
-                {{ canClearTable(tableToClear) ? 'After close' : 'After release' }},
+                After closing,
                 <strong>{{ tableToClear.name }}</strong> becomes available.
               </span>
             </div>
@@ -1854,7 +1863,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                 Keep table open
               </button>
               <button type="button" class="btn btn-primary" (click)="confirmClearTable()" [disabled]="pendingTableId() === tableToClear.id">
-                {{ pendingTableId() === tableToClear.id ? 'Working...' : (canClearTable(tableToClear) ? 'Yes, close table' : 'Yes, release table') }}
+                {{ (pendingTableId() === tableToClear.id ? 'COMMON.LOADING' : 'TABLES.CLOSE_TABLE') | translate }}
               </button>
             </div>
           </section>
@@ -3510,8 +3519,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       border-top: 1px solid color-mix(in srgb, var(--color-border) 74%, white);
     }
 
-    .table-card-actions--triple {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
+    .table-card-actions .btn-table-session {
+      grid-column: 1 / -1;
     }
 
     .table-card-actions .btn {
@@ -3859,15 +3868,10 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
         line-height: 1.16;
       }
 
-      .table-card-actions,
-      .table-card-actions--triple {
+      .table-card-actions {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
         gap: 0.36rem !important;
-      }
-
-      .table-card-actions--triple .btn-table-clear {
-        grid-column: 1 / -1;
       }
 
       .table-card-actions .btn {
@@ -6868,7 +6872,7 @@ export class CashierPosComponent {
       return 'Payment received - close the table';
     }
     if (this.canReleaseEmptyTable(table)) {
-      return 'Start order or release this empty table';
+      return 'Start an order or close this empty table';
     }
     if (this.cartItemCount() > 0) {
       return 'Send this round to kitchen';
@@ -6887,7 +6891,7 @@ export class CashierPosComponent {
       return `${table.name} is settled. Clear it to move this visit into History.`;
     }
     if (this.canReleaseEmptyTable(table)) {
-      return 'No bill has been sent yet. Release the table if this seating was a mistake.';
+      return 'No bill has been sent yet. Close the table if the guests have left.';
     }
     if (this.cartItemCount() > 0) {
       const cartCount = this.cartItemCount();
@@ -8942,43 +8946,39 @@ export class CashierPosComponent {
     );
   }
 
-  async toggleTableState(table: CanvasTable): Promise<void> {
-    if (!table.id) return;
+  tableActionBusy(): boolean {
+    return this.pendingTableId() != null || this.processingCheckout() || !!this.pendingClearTable();
+  }
+
+  hasUnsentTableCart(table: CanvasTable): boolean {
+    return this.cartTableId() === table.id && this.cartLines().length > 0;
+  }
+
+  async openTableForQr(table: CanvasTable): Promise<void> {
+    if (!table.id || table.is_active || this.tableActionBusy()) return;
     this.pendingTableId.set(table.id);
     this.error.set(null);
 
     try {
-      if (table.is_active) {
-        await firstValueFrom(this.api.closeTable(table.id));
-        if (this.cartTableId() === table.id) {
-          this.clearCart();
-        }
-        this.notice.set(`${table.name} is closed for new orders.`);
-      } else {
-        await firstValueFrom(this.api.activateTable(table.id));
-        this.notice.set(`${table.name} is now accepting orders.`);
-      }
+      await firstValueFrom(this.api.activateTable(table.id));
+      this.notice.set(`${table.name} is open for QR ordering.`);
       await this.refreshPosData({ setLoading: false, clearError: false });
     } catch (err) {
-      this.error.set(
-        this.getErrorMessage(
-          err,
-          table.is_active ? 'Unable to close the table.' : 'Unable to activate the table.',
-        ),
-      );
+      this.error.set(this.getErrorMessage(err, 'Unable to open the table.'));
     } finally {
       this.pendingTableId.set(null);
     }
   }
 
   canClearTable(table: CanvasTable | null | undefined): boolean {
-    if (!table?.id || !table.is_active || !table.active_order_id) {
+    if (!table?.id || !table.is_active) {
       return false;
     }
 
-    const currentOrder = this.tableCurrentOrder(table);
+    const current = this.ordersForCurrentVisit(table);
+    if (current.some(order => !this.isPaid(order))) return false;
     const paymentState = String(table.payment_status || '').toLowerCase();
-    return paymentState === 'paid' || !!(currentOrder && this.isPaid(currentOrder));
+    return paymentState === 'paid' || current.some(order => this.isPaid(order));
   }
 
   paidTableNeedsClose(table: CanvasTable | null | undefined): boolean {
@@ -8993,11 +8993,14 @@ export class CashierPosComponent {
       return false;
     }
 
-    if (this.cartTableId() === table.id && this.cartLines().length > 0) {
-      return false;
-    }
+    return this.ordersForCurrentVisit(table).length === 0;
+  }
 
-    return this.posCurrentSessionOrders().length === 0;
+  private ordersForCurrentVisit(table: CanvasTable): Order[] {
+    return this.orders().filter(order =>
+      order.table_id === table.id && !this.isCancelledOrder(order) &&
+      this.isCurrentTableSessionOrder(order, table),
+    );
   }
 
   isReadyForCashier(table: CanvasTable | null | undefined): boolean {
@@ -9014,23 +9017,15 @@ export class CashierPosComponent {
   }
 
   async clearTable(table: CanvasTable): Promise<void> {
-    if (!table.id) {
+    if (!table.id || this.tableActionBusy()) {
+      return;
+    }
+    if (this.hasUnsentTableCart(table)) {
+      this.error.set(`Finish or clear ${table.name}'s unsent cart before closing the table.`);
       return;
     }
     if (!this.canClearTable(table) && !this.canReleaseEmptyTable(table)) {
       this.error.set(`${table.name} still has an unpaid bill. Collect payment before clearing the table.`);
-      return;
-    }
-
-    this.pendingClearTable.set(table);
-  }
-
-  async releaseEmptyTable(table: CanvasTable): Promise<void> {
-    if (!table.id) {
-      return;
-    }
-    if (!this.canReleaseEmptyTable(table)) {
-      this.error.set(`${table.name} cannot be released while it has a cart or bill. Finish or clear the work first.`);
       return;
     }
 
@@ -9046,12 +9041,17 @@ export class CashierPosComponent {
 
   async confirmClearTable(): Promise<void> {
     const tableToClear = this.pendingClearTable();
-    if (!tableToClear?.id) {
+    if (!tableToClear?.id || this.pendingTableId() != null || this.processingCheckout()) {
       return;
     }
 
     const tableId = tableToClear.id;
-    const table = this.tables().find((candidate) => candidate.id === tableId) ?? tableToClear;
+    const table = this.tables().find((candidate) => candidate.id === tableId);
+    if (!table || this.hasUnsentTableCart(table)) {
+      this.pendingClearTable.set(null);
+      this.error.set('Refresh the floor and finish or clear any unsent cart before closing this table.');
+      return;
+    }
     if (!this.canClearTable(table) && !this.canReleaseEmptyTable(table)) {
       this.pendingClearTable.set(null);
       this.error.set(`${table.name} still has an unpaid bill. Collect payment before clearing the table.`);
@@ -9066,9 +9066,6 @@ export class CashierPosComponent {
       await firstValueFrom(
         releasingEmptyTable ? this.api.releaseEmptyTable(tableId) : this.api.closeTable(tableId),
       );
-      if (this.cartTableId() === tableId) {
-        this.clearCart();
-      }
       const reservationFinishedCopy = table.seated_reservation
         ? ` Linked reservation #${table.seated_reservation.reservation_id} was finished.`
         : '';
@@ -9082,7 +9079,9 @@ export class CashierPosComponent {
         this.selectedOrderId.set(null);
         this.syncSelectionToQuery(null, null);
       }
-      this.queueReadyTableAfterReload(tableId, 'catalog', false);
+      if (this.selectedTableId() == null && !this.cartItemCount()) {
+        this.queueReadyTableAfterReload(tableId, 'catalog', false);
+      }
       await this.refreshPosData({ setLoading: false, clearError: false });
     } catch (err) {
       this.error.set(this.getErrorMessage(err, 'Unable to close the table.'));

@@ -100,6 +100,28 @@ class TestCashierOrderLifecycle(PgClientTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return next(row for row in response.json() if row["id"] == self.table_id)
 
+    def test_cashier_opens_and_closes_an_empty_table_without_creating_an_order(self) -> None:
+        activated = self.client.post(f"/tables/{self.table_id}/activate", headers=self.headers)
+        self.assertEqual(activated.status_code, 200, activated.text)
+        self.assertTrue(activated.json()["is_active"])
+        self.assertIsNone(activated.json()["active_order_id"])
+        self.assertTrue(self._table_status()["is_active"])
+        released = self.client.post(f"/tables/{self.table_id}/release-empty", headers=self.headers)
+        self.assertEqual(released.status_code, 200, released.text)
+        self.assertFalse(self._table_status()["is_active"])
+
+    def test_duplicate_open_preserves_current_visit_and_unpaid_bill(self) -> None:
+        activated = self.client.post(f"/tables/{self.table_id}/activate", headers=self.headers)
+        self.assertEqual(activated.status_code, 200, activated.text)
+        order_id = self._add_item()["order_id"]
+        repeated = self.client.post(f"/tables/{self.table_id}/activate", headers=self.headers)
+        self.assertEqual(repeated.status_code, 200, repeated.text)
+        self.assertEqual(repeated.json()["active_order_id"], order_id)
+        self.assertEqual(repeated.json()["activated_at"], activated.json()["activated_at"])
+        release = self.client.post(f"/tables/{self.table_id}/release-empty", headers=self.headers)
+        self.assertEqual(release.status_code, 400, release.text)
+        self.assertEqual(self._table_status()["active_order_id"], order_id)
+
     def test_cashier_reuses_one_bill_until_payment_then_clears_table(self) -> None:
         activate = self.client.post(
             f"/tables/{self.table_id}/activate",

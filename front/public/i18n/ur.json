@@ -959,6 +959,7 @@
     "ATTENDANCE_REGISTRO_HORARIO_ERROR": "نہیں ہو سکا ڈاؤن لوڈ رجسٹرو ہوراریو ایکسپورٹ. دوبارہ کوشش کریں."
   },
   "TABLES": {
+    "OPEN_TABLE": "میز کھولیں",
     "TITLE": "میزیں",
     "FLOOR_PLAN": "فرش کا پلان",
     "LIST_VIEW": "لسٹ ویو",

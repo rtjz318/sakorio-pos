@@ -957,6 +957,7 @@
     "ATTENDANCE_REGISTRO_HORARIO_ERROR": "No se pudo descargar el attendance workbook. Inténtalo de nuevo."
   },
   "TABLES": {
+    "OPEN_TABLE": "Abrir mesa",
     "TITLE": "Mesas",
     "FLOOR_PLAN": "Plano del Local",
     "LIST_VIEW": "Vista de Lista",

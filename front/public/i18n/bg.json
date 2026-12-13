@@ -958,6 +958,7 @@
     "ATTENDANCE_REGISTRO_HORARIO_ERROR": "Експортът attendance workbook не можа да бъде изтеглен. Опитайте отново."
   },
   "TABLES": {
+    "OPEN_TABLE": "Отвори масата",
     "TITLE": "Маси",
     "FLOOR_PLAN": "Скици",
     "LIST_VIEW": "Списъчен изгледСписък",

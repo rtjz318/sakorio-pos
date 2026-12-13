@@ -794,6 +794,7 @@
     "TITLE": "酒吧显示屏"
   },
   "TABLES": {
+    "OPEN_TABLE": "开放餐桌",
     "TITLE": "餐桌",
     "ADD_TABLE": "添加餐桌",
     "EDIT_TABLE": "编辑餐桌",

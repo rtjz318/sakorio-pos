@@ -769,6 +769,7 @@
     "cancelled": "Cancel·lat"
   },
   "TABLES": {
+    "OPEN_TABLE": "Obrir taula",
     "TITLE": "Taules",
     "ADD_TABLE": "Afegir taula",
     "EDIT_TABLE": "Editar taula",

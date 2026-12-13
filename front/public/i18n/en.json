@@ -963,6 +963,7 @@
     "ATTENDANCE_REGISTRO_HORARIO_ERROR": "Could not download the attendance workbook export. Try again."
   },
   "TABLES": {
+    "OPEN_TABLE": "Open Table",
     "TITLE": "Tables",
     "FLOOR_PLAN": "Floor Plan",
     "LIST_VIEW": "List View",

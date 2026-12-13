@@ -12211,27 +12211,23 @@ def activate_table(
         select(models.Table).where(
             models.Table.id == table_id,
             models.Table.tenant_id == current_user.tenant_id,
-        )
+        ).with_for_update()
     ).first()
 
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
 
     # Activate table only; order is created when customer adds first items via POST /menu/.../order
-    if table.is_active and table.active_order_id:
-        active_order = session.get(models.Order, table.active_order_id)
-        if active_order and active_order.payment_before_prep:
-            raise HTTPException(status_code=409, detail="Finish the current paid-first visit before resetting the table.")
-    _activate_table_for_seated_party(table)
-
-    session.commit()
-    session.refresh(table)
+    if not table.is_active:
+        _activate_table_for_seated_party(table)
+        session.commit()
+        session.refresh(table)
 
     return JSONResponse(content={
         "id": table.id,
         "name": table.name,
         "is_active": True,
-        "active_order_id": None,
+        "active_order_id": table.active_order_id,
         "activated_at": table.activated_at.isoformat() if table.activated_at else None,
     })
 
@@ -12423,7 +12419,7 @@ def release_empty_table(
         select(models.Table).where(
             models.Table.id == table_id,
             models.Table.tenant_id == current_user.tenant_id,
-        )
+        ).with_for_update()
     ).first()
 
     if not table:
@@ -12441,6 +12437,8 @@ def release_empty_table(
     for order in current_session_orders:
         if not _is_order_in_current_table_session(order, table):
             continue
+        if _awaiting_prep_release(order) and order.hitpay_checkout_started_at:
+            raise HTTPException(409, "Reconcile the pending online checkout before closing this table.")
 
         all_items = session.exec(
             select(models.OrderItem).where(models.OrderItem.order_id == order.id)

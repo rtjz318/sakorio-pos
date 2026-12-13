@@ -772,6 +772,7 @@
     "cancelled": "Storniert"
   },
   "TABLES": {
+    "OPEN_TABLE": "Tisch öffnen",
     "TITLE": "Tische",
     "ADD_TABLE": "Tisch hinzufügen",
     "EDIT_TABLE": "Tisch bearbeiten",

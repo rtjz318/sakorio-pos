@@ -59,6 +59,7 @@ class Settings(BaseSettings):
     morinaga_lunch_pricing_tenant_id: int | None = Field(
         default=None, gt=0, validation_alias="MORINAGA_LUNCH_PRICING_TENANT_ID"
     )
+    paid_first_tenant_id: int | None = Field(default=None, gt=0, validation_alias="PAID_FIRST_TENANT_ID")
 
     # CORS configuration
     cors_origins: str = Field(

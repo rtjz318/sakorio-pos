@@ -124,7 +124,7 @@ def enqueue_kitchen_receipts(
         label = station_name or ("Bar" if route == "bar" else "Kitchen")
         grouped[(station_id, label, route)].append(line)
 
-    batch_id = uuid4().hex
+    batch_id = "paid-release" if order.payment_before_prep else uuid4().hex
     created_at = datetime.now(timezone.utc)
     jobs: list[models.PrintJob] = []
     sequence = 0

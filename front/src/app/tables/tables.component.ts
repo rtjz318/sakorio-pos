@@ -1094,7 +1094,9 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                         </button>
                       } @else {
                         <button type="button" class="quick-submit" (click)="submitQuickOrder()" [disabled]="!quickOrderCart().length || quickOrderSubmitting()">
-                          {{ quickOrderSubmitting() ? 'Sending…' : (serviceTable.active_order_id ? 'Add to order & kitchen' : 'Open table & send') }}
+                          {{ serviceTable.payment_before_prep
+                            ? (quickOrderSubmitting() ? 'Saving…' : 'Save for payment')
+                            : (quickOrderSubmitting() ? 'Sending…' : (serviceTable.active_order_id ? 'Add to order & kitchen' : 'Open table & send')) }}
                         </button>
                       }
                     </div>
@@ -3388,7 +3390,10 @@ export class TablesComponent implements OnInit {
         this.tables.update((tables) => tables.map((candidate) => candidate.id === table.id ? updatedTable : candidate));
         this.quickOrderCart.set([]);
         this.quickOrderSubmitting.set(false);
-        this.quickOrderSuccess.set(`${items.reduce((sum, item) => sum + item.quantity, 0)} item${items.reduce((sum, item) => sum + item.quantity, 0) === 1 ? '' : 's'} sent to the kitchen.`);
+        const itemCount = items.reduce((sum, item) => sum + item.quantity, 0);
+        this.quickOrderSuccess.set(response?.payment_before_prep
+          ? 'Order saved. Collect and record payment in POS to send it to the kitchen.'
+          : `${itemCount} item${itemCount === 1 ? '' : 's'} sent to the kitchen.`);
         this.loadQuickTableData(table.id!);
       },
       error: (err) => {

@@ -39,6 +39,8 @@ interface PlacedOrder {
   serviceCharge?: number;
   tax?: number;
   status: string;
+  paymentBeforePrep?: boolean;
+  onlineCheckoutStarted?: boolean;
 }
 
 interface MenuCategoryGroup {
@@ -96,6 +98,8 @@ export class MenuComponent implements OnInit, OnDestroy {
   tenantPublicBackgroundColor = signal<string | null>(null);
   tenantHitPayConfigured = signal(false);
   customerOnlinePaymentEnabled = signal(true);
+  paymentBeforePrep = signal(false);
+  unpaidRoundExists = (order: PlacedOrder) => !!order.paymentBeforePrep;
   tenantHeaderBackgroundFilename = signal<string | null>(null);
 
   // Cart & Orders
@@ -438,6 +442,7 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.tenantHeaderBackgroundFilename.set(data.tenant_header_background_filename ?? null);
 
         this.tenantHitPayConfigured.set(!!data.tenant_hitpay_configured);
+        this.paymentBeforePrep.set(!!data.tenant_payment_before_prep);
         this.customerOnlinePaymentEnabled.set(
           data.tenant_customer_online_payment_enabled !== false,
         );
@@ -1136,6 +1141,9 @@ export class MenuComponent implements OnInit, OnDestroy {
     if (this.submitting()) {
       return;
     }
+    if (this.paymentBeforePrep() &&
+        (!this.customerOnlinePaymentEnabled() || !this.tenantHitPayConfigured() ||
+         this.placedOrders().some(this.unpaidRoundExists))) return;
 
     // Check if table is active
     if (!this.tableIsActive()) {
@@ -1206,23 +1214,16 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.cartExpanded.set(false);
         this.orderNotes = '';
         this.lastOrderId.set(orderId);
-        this.showSuccessToast.set(true);
-        setTimeout(() => this.showSuccessToast.set(false), 3000);
+        const paidFirst = this.paymentBeforePrep() || response.payment_before_prep;
+        if (!paidFirst) {
+          this.showSuccessToast.set(true);
+          setTimeout(() => this.showSuccessToast.set(false), 3000);
+        }
         this.ordersExpanded.set(true);
         this.submitting.set(false);
         this.activeSubmissionKey = null;
 
-        this.loadStoredOrders();
-
-        // Auto-trigger payment if immediate payment is required
-        if (this.immediatePaymentRequired()) {
-          setTimeout(() => {
-            const currentOrder = this.placedOrders().find(o => o.id === orderId);
-            if (currentOrder) {
-              this.startCheckout(currentOrder);
-            }
-          }, 500);
-        }
+        this.loadStoredOrders(paidFirst || this.immediatePaymentRequired() ? orderId : undefined);
       },
       error: (err) => {
         this.submitting.set(false);
@@ -1295,7 +1296,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   // ============================================
   // ORDER STORAGE
   // ============================================
-  loadStoredOrders() {
+  loadStoredOrders(checkoutOrderId?: number) {
     // Fetch the table's active shared order from the backend.
     // The backend returns the order linked to table.active_order_id,
     // which is the single shared order for the current table session.
@@ -1329,10 +1330,14 @@ export class MenuComponent implements OnInit, OnDestroy {
             serviceChargePercent: response.order.service_charge_percent,
             serviceCharge: response.order.service_charge_cents,
             tax: response.order.tax_cents,
-            status: response.order.status
+            status: response.order.status,
+            paymentBeforePrep: !!response.order.payment_before_prep,
+            onlineCheckoutStarted: !!response.order.online_checkout_started,
           };
           this.placedOrders.set([order]);
+          if (order.paymentBeforePrep) this.paymentBeforePrep.set(true);
           this.saveOrders();
+          if (order.id === checkoutOrderId) this.startCheckout(order);
         } else {
           // No active order with items -- clear displayed orders
           this.placedOrders.set([]);
@@ -1377,7 +1382,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       return;
     }
 
-    this.api.cancelOrder(this.tableToken, orderId, this.sessionId).subscribe({
+    this.api.cancelOrder(this.tableToken, orderId, this.sessionId, this.qrAccess ?? undefined, this.staffAccess ?? undefined).subscribe({
       next: () => {
         this.placedOrders.set([]);
         localStorage.removeItem(`orders_${this.tableToken}`);
@@ -1463,13 +1468,22 @@ export class MenuComponent implements OnInit, OnDestroy {
   selectPayHitPay() {
     if (!this.currentOrderId || !this.tableToken) return;
     if (!this.customerOnlinePaymentEnabled()) {
-      alert('Online payment is currently unavailable. Please pay at the cashier.');
+      if (!this.paymentBeforePrep()) {
+        alert('Online payment is currently unavailable. Please pay at the cashier.');
+      }
       return;
     }
     this.paymentRequestSending.set(true);
-    this.api.createHitPayPaymentRequest(this.currentOrderId, this.tableToken).subscribe({
+    this.api.createHitPayPaymentRequest(this.currentOrderId, this.tableToken, null, {
+      qrAccess: this.qrAccess, staffAccess: this.staffAccess,
+    }).subscribe({
       next: (res) => {
         if (res.checkout_url) {
+          try {
+            sessionStorage.setItem(`hitpay-return:${this.tableToken}`, JSON.stringify({
+              qr_access: this.qrAccess, staff_access: this.staffAccess,
+            }));
+          } catch { /* Checkout still works if browser storage is unavailable. */ }
           window.location.href = res.checkout_url;
         } else {
           this.paymentRequestSending.set(false);
@@ -1478,12 +1492,15 @@ export class MenuComponent implements OnInit, OnDestroy {
       },
       error: (err) => {
         this.paymentRequestSending.set(false);
-        alert(err.error?.detail || 'Failed to start HitPay payment.');
+        const detail = err.error?.detail;
+        alert(typeof detail === 'string' ? detail : detail?.message || 'Failed to start HitPay payment.');
+        if (this.paymentBeforePrep()) this.loadStoredOrders();
       },
     });
   }
 
   payAtCashier() {
+    if (this.paymentBeforePrep() || this.placedOrders().some(order => order.paymentBeforePrep)) return;
     if (!this.currentOrderId || !this.tableToken || this.paymentRequestSending()) return;
     this.paymentRequestSending.set(true);
 

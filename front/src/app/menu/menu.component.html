@@ -171,7 +171,7 @@
         <div class="order-status-bar-inner">
           <span class="order-status-bar-dot" [class]="'status-' + order.status" aria-hidden="true"></span>
           <span class="order-status-bar-label">{{ 'ORDERS.YOUR_ORDER_STATUS' | translate }}:</span>
-          <span class="order-status-bar-value">{{ ('ORDER_STATUS.' + order.status) | translate }}</span>
+          <span class="order-status-bar-value">{{ (order.paymentBeforePrep ? 'PAYMENTS.AWAITING_KITCHEN_RELEASE' : 'ORDER_STATUS.' + order.status) | translate }}</span>
         </div>
         }
       </section>
@@ -188,7 +188,7 @@
           </div>
           <div class="order-info">
             <span class="order-label">{{ 'ORDERS.ORDER_ID' | translate }} {{ order.id }}</span>
-            <span class="order-status-text">{{ 'ORDERS.STATUS' | translate }}: {{ ('ORDER_STATUS.' + order.status) | translate }}</span>
+            <span class="order-status-text">{{ (order.paymentBeforePrep ? 'PAYMENTS.AWAITING_KITCHEN_RELEASE' : 'ORDER_STATUS.' + order.status) | translate }}</span>
           </div>
           <span class="order-total-badge">{{ formatPrice(order.total) }}</span>
           <svg class="chevron-toggle" [class.expanded]="ordersExpanded()" width="20" height="20" viewBox="0 0 24 24"
@@ -204,7 +204,7 @@
             <div class="order-item-row">
               <div class="item-status-dot" [class]="'status-' + (item.status || 'pending')"></div>
               <span class="item-qty-badge">
-                @if (!isPaid() && item.status === 'pending' && item.itemId) {
+                @if (!isPaid() && !order.paymentBeforePrep && item.status === 'pending' && item.itemId) {
                 <input type="number" [value]="item.quantity"
                   (change)="updateItemQuantity(order.id, item.itemId!, +$any($event.target).value)" min="1"
                   class="quantity-input" />
@@ -219,12 +219,12 @@
                 }
               </div>
               <span class="item-price">{{ formatPrice(item.product.price_cents * item.quantity) }}</span>
-              @if (item.status) {
+              @if (item.status && !order.paymentBeforePrep) {
               <span class="item-status-label" [class]="'status-' + item.status">
                 {{ getItemStatusLabel(item.status) }}
               </span>
               }
-              @if (!isPaid() && item.itemId && item.status === 'pending') {
+              @if (!isPaid() && !order.paymentBeforePrep && item.itemId && item.status === 'pending') {
               <button class="remove-item-btn" (click)="removeItemFromOrder(order.id, item.itemId!)" title="Remove item">
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M18 6L6 18M6 6l12 12" />
@@ -578,6 +578,11 @@
         </div>
       </div>
 
+      @if (paymentBeforePrep() && (!customerOnlinePaymentEnabled() || !tenantHitPayConfigured())) {
+        <p role="status">{{ 'PAYMENTS.PAID_FIRST_UNAVAILABLE' | translate }}</p>
+      } @else if (paymentBeforePrep() && placedOrders().some(unpaidRoundExists)) {
+        <p role="status">{{ 'PAYMENTS.FINISH_CURRENT_PAYMENT' | translate }}</p>
+      } @else {
       <button class="place-order-btn" (click)="submitOrder()" [disabled]="submitting()">
         @if (submitting()) {
         <span class="btn-loading">
@@ -585,9 +590,10 @@
           {{ 'COMMON.LOADING' | translate }}
         </span>
         } @else {
-        {{ placedOrders().length > 0 ? ('MENU.ADD_TO_ORDER' | translate) : ('MENU.PLACE_ORDER' | translate) }}
+        {{ (paymentBeforePrep() ? 'PAYMENTS.PAY_NOW' : placedOrders().length > 0 ? 'MENU.ADD_TO_ORDER' : 'MENU.PLACE_ORDER') | translate }}
         }
       </button>
+      }
     </div>
     }
   </div>
@@ -894,10 +900,11 @@
           } @else {
           <div class="payment-option-notice" role="status">
             <strong>{{ 'PAYMENTS.ONLINE_PAYMENT_UNAVAILABLE' | translate }}</strong>
-            <span>{{ 'PAYMENTS.ONLINE_PAYMENT_UNAVAILABLE_DESC' | translate }}</span>
+            <span>{{ (paymentBeforePrep() ? 'PAYMENTS.PAID_FIRST_UNAVAILABLE' : 'PAYMENTS.ONLINE_PAYMENT_UNAVAILABLE_DESC') | translate }}</span>
           </div>
           }
 
+          @if (!paymentBeforePrep()) {
           <button class="payment-option-btn" (click)="payAtCashier()" [disabled]="paymentRequestSending()">
             <div class="payment-option-icon">
               @if (paymentRequestSending()) {
@@ -920,6 +927,7 @@
             </svg>
             }
           </button>
+          }
 
         </div>
         }

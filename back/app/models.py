@@ -973,6 +973,13 @@ class Order(TenantMixin, table=True):
     paid_by_user_id: int | None = None  # Who marked it as paid (staff)
     payment_method: str | None = None  # 'hitpay', 'cash', 'terminal', etc.
     hitpay_payment_request_id: str | None = Field(default=None, index=True)
+    payment_before_prep: bool = False
+    prep_released_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+    hitpay_checkout_started_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+    hitpay_checkout_url: str | None = None
+    hitpay_expected_cents: int | None = None
+    hitpay_expected_currency: str | None = None
+    hitpay_charge_id: str | None = None
     tip_percent_applied: int | None = None  # Preset % charged as tip when staff marked paid (null = no tip)
     tip_amount_cents: int | None = None  # Tip amount in cents (gross; VAT split uses tenant tip_tax_rate_percent)
     tip_attributed_user_id: int | None = Field(default=None, foreign_key="user.id")

@@ -1019,7 +1019,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     <small>{{ settlementActionSupportCopy() }}</small>
                   </div>
                   <div class="settlement-summary-actions">
-                    @if (cartItemCount() > 0) {
+                    @if (cartItemCount() > 0 && !paymentBeforePrep()) {
                       <button
                         type="button"
                         class="btn btn-secondary btn-lg settlement-submit-btn"
@@ -1507,7 +1507,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <strong>{{ checkoutSummaryTotalCopy() }}</strong>
                         </div>
                         <div class="pos-service-cart-actions">
-                          @if (cartLines().length > 0) {
+                          @if (cartLines().length > 0 && !paymentBeforePrep()) {
                             <button
                               type="button"
                               class="pos-service-submit pos-service-submit--secondary"
@@ -1635,6 +1635,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             <strong>Send this round before payment</strong>
                             <small>Kitchen receives the ticket, the bill stays open, and you can add more items or collect payment later.</small>
                           </div>
+                          @if (!paymentBeforePrep()) {
                           <div class="action-row action-row--secondary">
                             <button
                               type="button"
@@ -1644,6 +1645,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                               {{ processingCheckout() ? 'Sending...' : 'Send order to kitchen' }}
                             </button>
                           </div>
+                          }
                         </section>
                       }
                       @if (hitPayFlowState() !== 'idle') {
@@ -6611,7 +6613,8 @@ export class CashierPosComponent {
     }
     return order;
   });
-  hitPayConfigured = computed(() => !!this.settings()?.hitpay_api_key?.trim());
+  paymentBeforePrep = computed(() => !!this.settings()?.payment_before_prep);
+  hitPayConfigured = computed(() => !!(this.settings()?.tenant_hitpay_configured || this.settings()?.hitpay_api_key?.trim()));
   checkoutItemCount = computed(() => {
     const liveBillItems = this.checkoutExistingOrderItemCount();
     const cartItems = this.cartItemCount();
@@ -6778,11 +6781,15 @@ export class CashierPosComponent {
   canSubmitCart = computed(() =>
     !!this.effectiveCheckoutTable() &&
     this.hasCheckoutWork() &&
+    !(this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) &&
+    (!this.payableLiveBillOrder()?.online_checkout_started ||
+      (this.primaryCheckoutMode() === 'hitpay' && this.cartItemCount() === 0)) &&
     !this.cartTableConflict() &&
     !this.processingCheckout(),
   );
 
   canSendOrderToKitchen = computed(() =>
+    !this.paymentBeforePrep() &&
     !!this.effectiveCheckoutTable() &&
     this.cartItemCount() > 0 &&
     !this.cartTableConflict() &&
@@ -6791,6 +6798,14 @@ export class CashierPosComponent {
 
   checkoutPrimaryActionText(): string {
     const amount = this.checkoutSummaryTotalCopy();
+    if (this.paymentBeforePrep() || this.payableLiveBillOrder()?.payment_before_prep) {
+      switch (this.primaryCheckoutMode()) {
+        case 'cash': return `Record cash received - ${amount}`;
+        case 'card_terminal': return `Record terminal payment - ${amount}`;
+        case 'hitpay': return this.payableLiveBillOrder()?.online_checkout_started
+          ? `Resume HitPay - ${amount}` : `Open HitPay - ${amount}`;
+      }
+    }
     const prefix = this.cartItemCount() > 0 ? 'Send & ' : '';
     switch (this.primaryCheckoutMode()) {
       case 'card_terminal':
@@ -7255,7 +7270,9 @@ export class CashierPosComponent {
       this.notice.set(
         enabled
           ? 'Customer online payment is on. QR guests can pay online.'
-          : 'Customer online payment is off. QR guests will pay at the cashier.',
+          : this.paymentBeforePrep()
+            ? 'Customer online payment is off. Staff must take new orders in POS.'
+            : 'Customer online payment is off. QR guests will pay at the cashier.',
       );
     } catch (err) {
       this.error.set(this.getErrorMessage(err, 'Unable to update customer online payment.'));
@@ -7675,6 +7692,15 @@ export class CashierPosComponent {
   }
 
   settlementActionSupportCopy(): string {
+    if (this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) {
+      return 'Pay the existing round separately before adding items. Clear the local cart to settle it here.';
+    }
+    if (this.payableLiveBillOrder()?.online_checkout_started) {
+      return 'Check the existing HitPay payment before collecting another payment or adding items.';
+    }
+    if (this.paymentBeforePrep() || this.payableLiveBillOrder()?.payment_before_prep) {
+      return 'Record cash or terminal payment only after collection. The kitchen receives this round once payment is confirmed.';
+    }
     if (this.cartItemCount() > 0 && this.hasPayableLiveBill()) {
       return 'Send the add-ons and settle the full live bill now, or send this round first and collect payment later.';
     }
@@ -8480,6 +8506,15 @@ export class CashierPosComponent {
     const tableId = table.id;
     const liveBill = this.payableLiveBillOrder();
     const hasCartLines = this.cartLines().length > 0;
+    const checkoutAmountCents = this.checkoutAmountCents();
+    if (liveBill?.payment_before_prep && hasCartLines) {
+      this.error.set('Finish the existing round before adding more items.');
+      return;
+    }
+    if (liveBill?.online_checkout_started && (mode !== 'hitpay' || hasCartLines)) {
+      this.error.set('Check the existing HitPay payment before taking another payment or adding items.');
+      return;
+    }
     if (!hasCartLines && !liveBill) {
       this.error.set('Add at least one item before payment.');
       return;
@@ -8527,13 +8562,15 @@ export class CashierPosComponent {
           throw new Error('The backend did not return a valid order id.');
         }
         orderId = createdOrderId;
+        if (orderResponse?.payment_before_prep) {
+          // The draft already exists on the server. A failed payment retry must not resubmit its lines.
+          this.cartLines.set([]);
+        }
       }
 
       if (!orderId) {
         throw new Error('No payable order could be found for this table.');
       }
-
-      const checkoutAmountCents = this.checkoutAmountCents();
 
       if (mode === 'cash' || mode === 'card_terminal') {
         await firstValueFrom(this.api.markOrderPaid(orderId, mode));
@@ -8591,6 +8628,9 @@ export class CashierPosComponent {
         this.hitPayFlowState.set('failed');
       }
       if (isMenuPriceChanged(err)) await this.refreshDraftPrices();
+      if (this.paymentBeforePrep()) {
+        await this.refreshPosData({ setLoading: false, clearError: false });
+      }
       this.error.set(
         this.getRecoverableCashierErrorMessage(
           err,
@@ -8603,6 +8643,10 @@ export class CashierPosComponent {
   }
 
   async sendOrderToKitchen(): Promise<void> {
+    if (this.paymentBeforePrep()) {
+      this.error.set('Collect and record payment before sending this round to the kitchen.');
+      return;
+    }
     const table = this.cartBoundTable() || this.effectiveCheckoutTable();
     if (!table?.id) {
       this.error.set('Select a table before sending the order.');
@@ -8921,6 +8965,9 @@ export class CashierPosComponent {
   }
 
   paidTableNeedsClose(table: CanvasTable | null | undefined): boolean {
+    if (this.paymentBeforePrep() || (table && this.tableCurrentOrder(table)?.payment_before_prep)) {
+      return false;
+    }
     return this.canClearTable(table);
   }
 

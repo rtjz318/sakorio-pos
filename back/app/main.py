@@ -3615,6 +3615,7 @@ def get_tenant_service_settings(
         ),
         "customer_online_payment_enabled": bool(tenant.customer_online_payment_enabled),
         "tenant_hitpay_configured": bool(_tenant_hitpay_api_key(tenant)),
+        "payment_before_prep": _paid_first_enabled(tenant.id),
         "ui_modules": resolve_tenant_ui_modules(tenant.ui_modules),
     }
     apply_tenant_currency_api_dict(tenant_dict)
@@ -8565,6 +8566,7 @@ def list_tables_with_status(
             "status": status,
             "operational_status": operational_status,
             "payment_status": payment_status,
+            "payment_before_prep": _paid_first_enabled(table.tenant_id),
             "payment_summary": payment_summary,
             "is_active": table.is_active,
             "activated_at": table.activated_at.isoformat() if table.activated_at else None,
@@ -8871,11 +8873,20 @@ def delete_table(
         select(models.Table).where(
             models.Table.id == table_id,
             models.Table.tenant_id == current_user.tenant_id,
-        )
+        ).with_for_update()
     ).first()
 
     if not table:
         raise HTTPException(status_code=404, detail=api_error_payload("table_not_found", lang))
+
+    if table.is_active and (
+        _paid_first_enabled(table.tenant_id)
+        or any(order.payment_before_prep and _is_order_in_current_table_session(order, table)
+               for order in session.exec(select(models.Order).where(
+                   models.Order.table_id == table.id, models.Order.payment_before_prep == True,
+               )).all())
+    ):
+        raise HTTPException(status_code=409, detail="Settle or cancel the current visit and close the table before deleting it.")
 
     has_orders = session.exec(
         select(models.Order).where(
@@ -9476,6 +9487,47 @@ def _order_item_is_active(item: models.OrderItem) -> bool:
 
 def _order_is_settled(order: models.Order) -> bool:
     return order.status == models.OrderStatus.paid or order.paid_at is not None
+
+
+def _paid_first_enabled(tenant_id: int | None) -> bool:
+    return tenant_id is not None and tenant_id == settings.paid_first_tenant_id
+
+
+def _awaiting_prep_release(order: models.Order) -> bool:
+    return order.payment_before_prep and order.prep_released_at is None
+
+
+def _guard_frozen_paid_first_order(order: models.Order) -> None:
+    if order.payment_before_prep and (order.hitpay_checkout_started_at or _order_is_settled(order)):
+        raise HTTPException(status_code=409, detail="This order is locked for payment. Reconcile it before editing.")
+
+
+def _release_paid_first_order(session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None) -> None:
+    """Called under the order row lock, in the same transaction as settlement."""
+    if not _awaiting_prep_release(order):
+        return
+    if (
+        not order.paid_at or order.deleted_at or not table or not table.is_active
+        or order.table_id != table.id or order.tenant_id != table.tenant_id
+        or table.active_order_id != order.id
+    ):
+        raise HTTPException(status_code=409, detail="Payment needs reconciliation; this table round is no longer active.")
+    items = [i for i in order.items if _order_item_is_active(i)]
+    if not items or any(i.status != models.OrderItemStatus.pending for i in items):
+        raise HTTPException(status_code=409, detail="This round cannot be released. Ask staff to reconcile the order.")
+    lines = [
+        {"product_id": i.product_id, "name": i.product_name, "quantity": i.quantity,
+         "notes": i.notes, "customization": i.customization_summary, "modifiers": i.line_modifiers_summary}
+        for i in sorted(items, key=lambda item: item.id or 0)
+    ]
+    enqueue_kitchen_receipts(session, tenant=tenant, table=table, order=order, lines=lines)
+    order.prep_released_at = order.paid_at
+    if getattr(tenant, "inventory_tracking_enabled", False):
+        try:
+            with session.begin_nested():
+                deduct_inventory_for_order(session, order, tenant, order.paid_by_user_id, items=items)
+        except Exception:
+            logger.exception("Inventory deduction needs review for paid order %s", order.id)
 
 
 _TABLE_PAYMENT_PRIORITY = {
@@ -12161,6 +12213,10 @@ def activate_table(
         raise HTTPException(status_code=404, detail="Table not found")
 
     # Activate table only; order is created when customer adds first items via POST /menu/.../order
+    if table.is_active and table.active_order_id:
+        active_order = session.get(models.Order, table.active_order_id)
+        if active_order and active_order.payment_before_prep:
+            raise HTTPException(status_code=409, detail="Finish the current paid-first visit before resetting the table.")
     _activate_table_for_seated_party(table)
 
     session.commit()
@@ -12195,7 +12251,7 @@ def close_table(
         select(models.Table).where(
             models.Table.id == table_id,
             models.Table.tenant_id == current_user.tenant_id,
-        )
+        ).with_for_update()
     ).first()
 
     if not table:
@@ -12206,7 +12262,7 @@ def close_table(
             models.Order.tenant_id == current_user.tenant_id,
             models.Order.table_id == table.id,
             models.Order.deleted_at.is_(None),
-        )
+        ).with_for_update()
     ).all()
     open_order_ids: list[int] = []
     finalized_kitchen_item_count = 0
@@ -12220,6 +12276,13 @@ def close_table(
             select(models.OrderItem).where(models.OrderItem.order_id == order.id)
         ).all()
         active_count = sum(1 for it in all_items if _order_item_is_active(it))
+        if _awaiting_prep_release(order) and order.hitpay_checkout_started_at:
+            raise HTTPException(status_code=409, detail="Reconcile the pending online checkout before closing this table.")
+        if order.payment_before_prep and any(
+            _order_item_is_active(it) and it.status != models.OrderItemStatus.delivered
+            for it in all_items
+        ) and _order_is_settled(order):
+            raise HTTPException(status_code=409, detail="Mark the paid round served before closing this table.")
 
         # If there is an active order with no active items, delete it so we don't keep empty orders.
         if order.id == table.active_order_id and active_count == 0:
@@ -12490,18 +12553,14 @@ def move_table_bill(
     waiter cannot accidentally mix different guests' orders. Use joined-table
     setup before seating for true combined tables.
     """
-    source = session.exec(
+    tables = session.exec(
         select(models.Table).where(
-            models.Table.id == table_id,
+            models.Table.id.in_([table_id, body.target_table_id]),
             models.Table.tenant_id == current_user.tenant_id,
-        )
-    ).first()
-    target = session.exec(
-        select(models.Table).where(
-            models.Table.id == body.target_table_id,
-            models.Table.tenant_id == current_user.tenant_id,
-        )
-    ).first()
+        ).order_by(models.Table.id).with_for_update()
+    ).all()
+    table_by_id = {table.id: table for table in tables}
+    source, target = table_by_id.get(table_id), table_by_id.get(body.target_table_id)
 
     if not source:
         raise HTTPException(status_code=404, detail="Source table not found")
@@ -12547,11 +12606,13 @@ def move_table_bill(
             models.Order.tenant_id == current_user.tenant_id,
             models.Order.table_id == source.id,
             models.Order.deleted_at.is_(None),
-        )
+        ).with_for_update()
     ).all()
     orders_to_move = [
         order for order in current_session_orders if _is_order_in_current_table_session(order, source)
     ]
+    if any(_awaiting_prep_release(order) and order.status != models.OrderStatus.cancelled for order in orders_to_move):
+        raise HTTPException(status_code=409, detail="Finish or cancel the pending payment before moving this table.")
 
     seated_reservations = session.exec(
         select(models.Reservation).where(
@@ -13353,6 +13414,7 @@ def get_menu(
         "tenant_immediate_payment_required": tenant.immediate_payment_required
         if tenant
         else False,
+        "tenant_payment_before_prep": _paid_first_enabled(table.tenant_id),
         "tenant_service_charge_percent": int(tenant.service_charge_percent or 0)
         if tenant
         else 0,
@@ -13474,7 +13536,9 @@ def get_current_order(
             ).all()
 
         for order in potential_orders:
-            if "[PAID:" not in (order.notes or ""):
+            if not _order_is_settled(order) and (
+                not order.payment_before_prep or _is_order_in_current_table_session(order, table)
+            ):
                 active_order = order
                 break
 
@@ -13511,6 +13575,8 @@ def get_current_order(
         "order": {
             "id": active_order.id,
             "status": computed_status.value,
+            "payment_before_prep": active_order.payment_before_prep,
+            "online_checkout_started": active_order.hitpay_checkout_started_at is not None,
             "notes": active_order.notes,
             "session_id": active_order.session_id,
             "customer_name": active_order.customer_name,
@@ -13723,7 +13789,7 @@ def create_order(
 ) -> dict:
     """Public endpoint - add items to the table's shared order."""
     table = session.exec(
-        select(models.Table).where(models.Table.token == table_token)
+        select(models.Table).where(models.Table.token == table_token).with_for_update()
     ).first()
 
     if not table:
@@ -13760,6 +13826,12 @@ def create_order(
     tenant = session.get(models.Tenant, table.tenant_id)
     if not tenant:
         raise HTTPException(status_code=404, detail="Restaurant not found")
+    paid_first = _paid_first_enabled(tenant.id)
+    staff_ordering = bool(order_data.staff_access and _verify_staff_menu_token(table_token, order_data.staff_access))
+    if paid_first and not staff_ordering and (
+        not tenant.customer_online_payment_enabled or not _tenant_hitpay_api_key(tenant)
+    ):
+        raise HTTPException(status_code=403, detail="Online ordering is unavailable. No order was placed.")
 
     # ============ TABLE ACTIVATION ============
     # Check if table is active (staff has opened it)
@@ -13773,9 +13845,24 @@ def create_order(
     # Order is created when table is activated only as a slot; we create it on first item add.
     # If no active order yet, we will create one below (requires at least one item).
     idempotency_key = (order_data.idempotency_key or "").strip()[:128] or None
+    if paid_first and idempotency_key:
+        previous = session.exec(select(models.Order).where(
+            models.Order.tenant_id == table.tenant_id,
+            models.Order.table_id == table.id,
+            models.Order.payment_before_prep == True,
+            models.Order.last_submission_key == idempotency_key,
+        )).first()
+        if previous and _is_order_in_current_table_session(previous, table):
+            return JSONResponse(content={
+                "status": "duplicate_ignored",
+                "order_id": previous.id,
+                "session_id": previous.session_id,
+                "duplicate": True,
+                "payment_before_prep": True,
+            })
     order = None
     if table.active_order_id:
-        order = session.get(models.Order, table.active_order_id)
+        order = session.get(models.Order, table.active_order_id, with_for_update=True, populate_existing=True)
         if order and idempotency_key and order.last_submission_key == idempotency_key:
             return JSONResponse(content={
                 "status": "duplicate_ignored",
@@ -13783,7 +13870,10 @@ def create_order(
                 "session_id": order.session_id,
                 "customer_name": order.customer_name,
                 "duplicate": True,
+                "payment_before_prep": order.payment_before_prep,
             })
+        if paid_first and order and order.payment_before_prep and _order_is_settled(order):
+            order = None  # A separately paid round can follow a previously released round.
         if order and _order_is_settled(order):
             raise HTTPException(
                 status_code=409,
@@ -13795,6 +13885,10 @@ def create_order(
             )
         if order and order.status == models.OrderStatus.cancelled:
             order = None  # Cancelled empty/old slot; allow a fresh order if the table is still active.
+        if paid_first and order and not order.payment_before_prep:
+            raise HTTPException(status_code=409, detail="Settle the earlier bill and reset this table before starting a paid-first round.")
+        if order and order.payment_before_prep:
+            raise HTTPException(status_code=409, detail="Finish payment or cancel the unpaid round before adding more items.")
 
     if order is None:
         # No order yet, or previous shared order was paid/cancelled: create new order only if customer is adding items
@@ -13808,6 +13902,7 @@ def create_order(
             tenant_id=table.tenant_id,
             status=models.OrderStatus.pending,
             session_id=None,
+            payment_before_prep=paid_first,
         )
         snapshot_order_billing_rules(new_order, tenant)
         session.add(new_order)
@@ -13821,6 +13916,7 @@ def create_order(
         is_new_order = False
 
     payment_request_withdrawn = False
+    _guard_frozen_paid_first_order(order)
     if order.hitpay_payment_request_id:
         raise HTTPException(
             status_code=409,
@@ -14147,20 +14243,15 @@ def create_order(
         order.last_submission_at = datetime.now(timezone.utc)
         session.add(order)
 
-    enqueue_kitchen_receipts(
-        session,
-        tenant=tenant,
-        table=table,
-        order=order,
-        lines=print_lines,
-    )
+    if not order.payment_before_prep:
+        enqueue_kitchen_receipts(session, tenant=tenant, table=table, order=order, lines=print_lines)
     
     session.commit()
     session.refresh(order)
 
     # Auto-deduct inventory if enabled for tenant
     tenant = session.get(models.Tenant, table.tenant_id)
-    if tenant and getattr(tenant, "inventory_tracking_enabled", False):
+    if tenant and not order.payment_before_prep and getattr(tenant, "inventory_tracking_enabled", False):
         try:
             deduct_inventory_for_order(session, order, tenant)
             session.commit()
@@ -14171,7 +14262,7 @@ def create_order(
 
     # Publish to Redis for real-time updates
     publish_order_update(table.tenant_id, {
-        "type": "new_order" if is_new_order else "items_added",
+        "type": "payment_pending" if order.payment_before_prep else ("new_order" if is_new_order else "items_added"),
         "order_id": order.id,
         "table_name": table.name,
         "status": order.status.value,
@@ -14185,6 +14276,7 @@ def create_order(
         "session_id": order.session_id,
         "customer_name": order.customer_name,
         "payment_request_withdrawn": payment_request_withdrawn,
+        "payment_before_prep": order.payment_before_prep,
     })
 
 
@@ -14296,6 +14388,9 @@ def request_payment(
     if not order or order.table_id != table.id:
         raise HTTPException(status_code=404, detail="Order not found for this table.")
 
+    if order.payment_before_prep or _paid_first_enabled(table.tenant_id):
+        raise HTTPException(status_code=409, detail="Pay at cashier is unavailable for QR orders. Use online checkout.")
+
     if order.status == models.OrderStatus.paid:
         raise HTTPException(status_code=400, detail="Order is already paid.")
 
@@ -14355,6 +14450,8 @@ class CallWaiterRequest(_BaseModel):
 
 class HitPayPaymentRequestCreate(_BaseModel):
     redirect_path: str | None = None
+    qr_access: str | None = None
+    staff_access: str | None = None
 
 
 @app.post("/menu/{table_token}/call-waiter")
@@ -14637,8 +14734,10 @@ def compute_order_status_from_items(items: list[models.OrderItem]) -> models.Ord
 def list_orders(
     current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_READ))],
     include_removed: bool = Query(False, description="Include removed items in response"),
+    for_kitchen: bool = Query(False, description="Only orders released to preparation"),
     session: Session = Depends(get_session)
 ) -> list[dict]:
+    kitchen_view = for_kitchen is True or current_user.role in {models.UserRole.kitchen, models.UserRole.bartender}
     orders = session.exec(
         select(models.Order)
         .where(models.Order.tenant_id == current_user.tenant_id)
@@ -14676,6 +14775,8 @@ def list_orders(
 
     result = []
     for order in orders:
+        if kitchen_view and _awaiting_prep_release(order):
+            continue
         table = session.exec(select(models.Table).where(models.Table.id == order.table_id)).first()
         
         # Get items, optionally including removed ones
@@ -14836,6 +14937,9 @@ def list_orders(
             "created_at": order.created_at.isoformat(),
             "paid_at": order.paid_at.isoformat() if order.paid_at else None,
             "payment_method": order.payment_method,
+            "payment_before_prep": order.payment_before_prep,
+            "prep_released_at": order.prep_released_at.isoformat() if order.prep_released_at else None,
+            "online_checkout_started": bool(order.hitpay_checkout_started_at),
             "staff_urgent": bool(getattr(order, "staff_urgent", False)),
             "items": order_items_json,
             "subtotal_cents": subtotal_cents,
@@ -14889,13 +14993,15 @@ def update_order_status(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id,
-        )
+        ).with_for_update()
     ).first()
 
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.payment_before_prep:
+        raise HTTPException(status_code=409, detail="Use item preparation actions after payment, or the receipt workflow for corrections.")
 
     # Update order status
     order.status = status_update.status
@@ -14954,7 +15060,7 @@ def mark_order_paid(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
@@ -14965,6 +15071,11 @@ def mark_order_paid(
         raise HTTPException(status_code=400, detail="Order is already paid.")
     if order.status == models.OrderStatus.cancelled:
         raise HTTPException(status_code=400, detail="Cannot mark a cancelled order as paid.")
+    if order.payment_before_prep:
+        if order.hitpay_checkout_started_at:
+            raise HTTPException(status_code=409, detail="An online checkout is already in progress. Check it before collecting another payment.")
+        if _normalize_order_payment_method(payment_data.payment_method) not in {"cash", "terminal"}:
+            raise HTTPException(status_code=400, detail="Only cash or confirmed terminal payments can be recorded manually.")
     
     tenant = session.get(models.Tenant, current_user.tenant_id)
     if not tenant:
@@ -14985,6 +15096,7 @@ def mark_order_paid(
 
     session.add(order)
     table = session.get(models.Table, order.table_id) if order.table_id else None
+    _release_paid_first_order(session, tenant, order, table)
     enqueue_customer_receipt(
         session,
         tenant=tenant,
@@ -14998,6 +15110,7 @@ def mark_order_paid(
         "type": "order_paid",
         "order_id": order.id,
         "table_name": table.name if table else "Unknown",
+        "prep_released": order.payment_before_prep,
         "payment_method": order.payment_method
     }, table_id=order.table_id)
 
@@ -15026,7 +15139,7 @@ def finish_order(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id,
-        )
+        ).with_for_update()
     ).first()
 
     if not order:
@@ -15037,6 +15150,8 @@ def finish_order(
         raise HTTPException(status_code=400, detail="Order is already paid.")
     if order.status == models.OrderStatus.cancelled:
         raise HTTPException(status_code=400, detail="Cannot finish a cancelled order.")
+    if order.payment_before_prep:
+        raise HTTPException(status_code=409, detail="Collect payment first, then mark items served when they are delivered.")
 
     tenant = session.get(models.Tenant, current_user.tenant_id)
     if not tenant:
@@ -15107,13 +15222,15 @@ def unmark_order_paid(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id
-        )
+        ).with_for_update()
     ).first()
 
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.payment_before_prep:
+        raise HTTPException(status_code=409, detail="Paid-first orders require the receipt correction workflow.")
     if order.status == models.OrderStatus.cancelled:
         raise HTTPException(status_code=400, detail="Cannot unmark a cancelled order.")
     if order.status != models.OrderStatus.paid and order.paid_at is None:
@@ -15166,10 +15283,12 @@ def delete_order(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id,
-        )
+        ).with_for_update()
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.payment_before_prep:
+        raise HTTPException(status_code=409, detail="Paid-first orders must be cancelled or refunded, not deleted.")
     if order.deleted_at is not None:
         raise HTTPException(status_code=400, detail="Order is already deleted")
     if order.paid_at is not None or order.status == models.OrderStatus.paid:
@@ -15346,10 +15465,12 @@ def void_receipt(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id,
             models.Order.deleted_at.is_(None),
-        )
+        ).with_for_update()
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Receipt not found")
+    if not _order_is_settled(order):
+        _guard_frozen_paid_first_order(order)
     if _receipt_has_void(session, current_user.tenant_id, order_id):
         raise HTTPException(status_code=409, detail="This receipt has already been voided.")
 
@@ -15703,11 +15824,13 @@ def update_order_item_status(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.payment_before_prep and (not order.prep_released_at or not order.paid_at or order.status == models.OrderStatus.cancelled or order.deleted_at):
+        raise HTTPException(status_code=409, detail="Preparation is unavailable until payment is confirmed.")
     
     item = session.exec(
         select(models.OrderItem).where(
@@ -15778,6 +15901,8 @@ def reset_item_status(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if _awaiting_prep_release(order):
+        raise HTTPException(status_code=409, detail="Preparation is unavailable until payment is confirmed.")
     
     item = session.exec(
         select(models.OrderItem).where(
@@ -15847,11 +15972,12 @@ def cancel_order_item_staff(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    _guard_frozen_paid_first_order(order)
     
     item = session.exec(
         select(models.OrderItem).where(
@@ -15928,11 +16054,12 @@ def update_order_item_staff(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    _guard_frozen_paid_first_order(order)
     if order.paid_at is not None or order.status in (
         models.OrderStatus.paid,
         models.OrderStatus.cancelled,
@@ -16028,11 +16155,12 @@ def remove_order_item_staff(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.tenant_id == current_user.tenant_id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    _guard_frozen_paid_first_order(order)
     if order.paid_at is not None or order.status in (
         models.OrderStatus.paid,
         models.OrderStatus.cancelled,
@@ -16130,6 +16258,8 @@ def remove_order_item(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.payment_before_prep:
+        raise HTTPException(status_code=409, detail="Paid-first rounds cannot be edited from this link.")
     
     # Security: Validate that order belongs to this session
     # If order has a session_id, request must provide matching session_id
@@ -16223,6 +16353,8 @@ def update_order_item_quantity(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.payment_before_prep:
+        raise HTTPException(status_code=409, detail="Paid-first rounds cannot be edited from this link.")
     
     # Security: Validate that order belongs to this session
     # If order has a session_id, request must provide matching session_id
@@ -16301,10 +16433,12 @@ def cancel_order(
     table_token: str,
     order_id: int,
     session_id: str | None = Query(None, description="Session identifier for order validation"),
+    qr_access: str | None = None,
+    staff_access: str | None = None,
     session: Session = Depends(get_session)
 ) -> dict:
     """Cancel entire order (soft delete - customer)."""
-    table = session.exec(select(models.Table).where(models.Table.token == table_token)).first()
+    table = session.exec(select(models.Table).where(models.Table.token == table_token).with_for_update()).first()
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
     
@@ -16312,11 +16446,23 @@ def cancel_order(
         select(models.Order).where(
             models.Order.id == order_id,
             models.Order.table_id == table.id
-        )
+        ).with_for_update()
     ).first()
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.payment_before_prep:
+        if not _has_valid_table_access(table_token, staff_access=staff_access, qr_access=qr_access):
+            raise HTTPException(status_code=403, detail="Scan your table QR again before cancelling.")
+        if not _awaiting_prep_release(order) or _order_is_settled(order) or table.active_order_id != order.id:
+            raise HTTPException(status_code=409, detail="This round cannot be cancelled here.")
+        if order.hitpay_checkout_started_at:
+            tenant = session.get(models.Tenant, order.tenant_id)
+            if not tenant:
+                raise HTTPException(status_code=404, detail="Restaurant not found")
+            payment = _verify_paid_first_hitpay(session, tenant, order)
+            if str(payment.get("status") or "").lower() not in {"expired", "canceled", "cancelled", "inactive"}:
+                raise HTTPException(status_code=409, detail="Online checkout is still payable or paid. Check with staff before trying again.")
     
     # Security: Validate that order belongs to this session
     # If order has a session_id, request must provide matching session_id
@@ -16517,6 +16663,8 @@ def _hitpay_create_payment_request(
     }
     if redirect_url:
         payload["redirect_url"] = redirect_url
+    if order.payment_before_prep:
+        payload["expires_after"] = "15 minutes"
     if order.customer_name:
         payload["name"] = order.customer_name
 
@@ -16596,6 +16744,7 @@ def _mark_order_paid_from_provider(
     table: models.Table | None,
     payment_method: str,
     provider_reference: str,
+    provider_charge_id: str | None = None,
 ) -> None:
     if order.status == models.OrderStatus.paid and order.paid_at is not None:
         return
@@ -16603,11 +16752,13 @@ def _mark_order_paid_from_provider(
     order.status = models.OrderStatus.paid
     order.payment_method = _normalize_order_payment_method(payment_method)
     order.paid_at = datetime.now(timezone.utc)
+    order.hitpay_charge_id = provider_charge_id
     order.bill_requested_at = None
     paid_note = f"[PAID: {provider_reference}]"
     if paid_note not in (order.notes or ""):
         order.notes = f"{order.notes or ''}\n{paid_note}".strip()
     session.add(order)
+    _release_paid_first_order(session, tenant, order, table)
     enqueue_customer_receipt(
         session,
         tenant=tenant,
@@ -16624,9 +16775,57 @@ def _mark_order_paid_from_provider(
             "table_name": table.name if table else None,
             "status": order.status.value,
             "payment_method": order.payment_method,
+            "prep_released": order.payment_before_prep,
         },
         table_id=order.table_id,
     )
+
+
+def _verify_paid_first_hitpay(session: Session, tenant: models.Tenant, order: models.Order) -> dict:
+    """Webhook and browser return converge on the same provider-verified, locked round."""
+    api_key = _tenant_hitpay_api_key(tenant)
+    if not api_key or not order.hitpay_payment_request_id:
+        raise HTTPException(status_code=409, detail="No linked online payment to verify.")
+    try:
+        payment = _hitpay_retrieve_payment_request(
+            api_key=api_key, mode=_hitpay_mode(tenant), request_id=order.hitpay_payment_request_id,
+        )
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(status_code=502, detail="Could not verify payment with HitPay. Do not collect again yet.") from exc
+    if not isinstance(payment, dict) or str(payment.get("id") or "") != order.hitpay_payment_request_id:
+        raise HTTPException(status_code=409, detail="The provider request does not match this order.")
+    return payment
+
+
+def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None) -> dict:
+    payment = _verify_paid_first_hitpay(session, tenant, order)
+    if not _hitpay_status_is_paid(payment):
+        raise HTTPException(status_code=409, detail="HitPay has not confirmed payment. No kitchen ticket has been released.")
+    if (
+        payment.get("reference_number") != f"pos-order-{order.id}"
+        or order.hitpay_expected_cents is None
+        or _hitpay_amount_to_cents(payment.get("amount")) != order.hitpay_expected_cents
+        or str(payment.get("currency") or "").upper() != order.hitpay_expected_currency
+        or calculate_order_totals(order.items, tenant=tenant, order=order).total_cents != order.hitpay_expected_cents
+    ):
+        raise HTTPException(status_code=409, detail="Payment amount, currency or reference needs reconciliation.")
+    charges = payment.get("payments")
+    successful = [p for p in charges if isinstance(p, dict) and p.get("id") and _hitpay_status_is_paid(p)] if isinstance(charges, list) else []
+    if len(successful) != 1:
+        raise HTTPException(status_code=409, detail="Could not identify a single completed charge. Reconcile in HitPay before preparing food.")
+    charge = successful[0]
+    if (charge.get("amount") is not None and _hitpay_amount_to_cents(charge["amount"]) != order.hitpay_expected_cents) or (
+        charge.get("currency") and str(charge["currency"]).upper() != order.hitpay_expected_currency
+    ):
+        raise HTTPException(status_code=409, detail="The captured charge does not match this round.")
+    if order.status == models.OrderStatus.cancelled or order.deleted_at or not table or not table.is_active or table.active_order_id != order.id:
+        logger.error("Paid-first checkout needs reconciliation: order=%s request=%s", order.id, order.hitpay_payment_request_id)
+        raise HTTPException(status_code=409, detail="Payment needs reconciliation; this round is no longer active.")
+    _mark_order_paid_from_provider(
+        session=session, tenant=tenant, order=order, table=table, payment_method="hitpay",
+        provider_reference=f"HitPay {order.hitpay_payment_request_id}", provider_charge_id=str(charge["id"]),
+    )
+    return {"status": "paid", "order_id": order.id}
 
 
 # ============ PAYMENTS (Public - for customer checkout) ============
@@ -16660,7 +16859,7 @@ def create_hitpay_payment_request(
     order = session.exec(
         select(models.Order).where(
             models.Order.id == order_id, models.Order.table_id == table.id
-        )
+        ).with_for_update()
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -16681,10 +16880,28 @@ def create_hitpay_payment_request(
         and current_user.tenant_id == tenant.id
         and has_permission(current_user, Permission.ORDER_MARK_PAID)
     )
+    if order.payment_before_prep:
+        if not staff_checkout and not _has_valid_table_access(
+            table_token,
+            qr_access=payment_request.qr_access if payment_request else None,
+            staff_access=payment_request.staff_access if payment_request else None,
+        ):
+            raise HTTPException(status_code=403, detail="Scan your table QR again to start checkout.")
+        if order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id or order.deleted_at or order.status == models.OrderStatus.cancelled:
+            raise HTTPException(status_code=409, detail="This round is not active for payment.")
+        if order.hitpay_checkout_started_at:
+            if order.hitpay_payment_request_id and order.hitpay_checkout_url:
+                payment = _verify_paid_first_hitpay(session, tenant, order)
+                if _hitpay_status_is_paid(payment):
+                    raise HTTPException(status_code=409, detail="HitPay reports payment. Wait for confirmation rather than paying again.")
+                if str(payment.get("status") or "").lower() in {"expired", "canceled", "cancelled", "inactive"}:
+                    raise HTTPException(status_code=409, detail="This link is no longer payable. Cancel the unpaid round and start again.")
+                return {"checkout_url": order.hitpay_checkout_url, "hitpay_payment_request_id": order.hitpay_payment_request_id, "order_id": order.id}
+            raise HTTPException(status_code=409, detail="The previous checkout attempt needs reconciliation. Do not pay again yet.")
     if not tenant.customer_online_payment_enabled and not staff_checkout:
         raise HTTPException(
             status_code=403,
-            detail="Online payment is currently unavailable. Please pay at the cashier.",
+            detail=("Online payment is currently unavailable." if order.payment_before_prep else "Online payment is currently unavailable. Please pay at the cashier."),
         )
     total_cents = calculate_order_totals(items, tenant=tenant, order=order).total_cents
     if total_cents <= 0:
@@ -16705,6 +16922,8 @@ def create_hitpay_payment_request(
     )
     redirect_url: str | None = None
     if redirect_path:
+        if order.payment_before_prep and not staff_checkout:
+            raise HTTPException(status_code=403, detail="Only staff can use a POS checkout return.")
         if not redirect_path.startswith("/pos"):
             raise HTTPException(status_code=400, detail="redirect_path must target /pos")
         request_base = _request_base_url(request)
@@ -16717,6 +16936,14 @@ def create_hitpay_payment_request(
             else None
         )
     currency = _resolve_tenant_payment_currency(tenant)
+    if order.payment_before_prep:
+        # Persist the unknown-attempt guard before any provider call. If the
+        # call times out or the process dies, fail closed instead of issuing a second link.
+        order.hitpay_checkout_started_at = datetime.now(timezone.utc)
+        order.hitpay_expected_cents = total_cents
+        order.hitpay_expected_currency = currency.upper()
+        session.add(order)
+        session.commit()
 
     try:
         hitpay_request = _hitpay_create_payment_request(
@@ -16744,6 +16971,8 @@ def create_hitpay_payment_request(
         )
 
     order.hitpay_payment_request_id = str(hitpay_id)
+    if order.payment_before_prep:
+        order.hitpay_checkout_url = str(checkout_url)
     session.add(order)
     session.commit()
 
@@ -16777,7 +17006,7 @@ def confirm_hitpay_payment(
     order = session.exec(
         select(models.Order).where(
             models.Order.id == order_id, models.Order.table_id == table.id
-        )
+        ).with_for_update()
     ).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -16801,6 +17030,8 @@ def confirm_hitpay_payment(
     ).first()
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
+    if order.payment_before_prep:
+        return _settle_paid_first_hitpay(session, tenant, order, table)
 
     hitpay_api_key = _tenant_hitpay_api_key(tenant)
     if not hitpay_api_key:
@@ -16873,7 +17104,7 @@ async def hitpay_webhook(
     request_id = str(request_id)
 
     order = session.exec(
-        select(models.Order).where(models.Order.hitpay_payment_request_id == request_id)
+        select(models.Order).where(models.Order.hitpay_payment_request_id == request_id).with_for_update()
     ).first()
     if not order:
         reference_number = str(payload.get("reference_number") or "")
@@ -16882,7 +17113,7 @@ async def hitpay_webhook(
         if not order_ref and reference_number.startswith("pos-order-"):
             order_ref = reference_number.removeprefix("pos-order-")
         if order_ref.isdigit():
-            order = session.get(models.Order, int(order_ref))
+            order = session.get(models.Order, int(order_ref), with_for_update=True)
 
     if not order:
         # Do not let unauthenticated webhook callers enumerate valid HitPay request IDs.
@@ -16909,6 +17140,16 @@ async def hitpay_webhook(
     )
     if not should_mark_paid:
         return {"status": "ignored", "order_id": order.id}
+
+    if order.payment_before_prep:
+        if request_id != order.hitpay_payment_request_id:
+            # If completion raced ahead of local linkage, signal retry. Never use
+            # a webhook's reference alone as a payment match for a paid-first tab.
+            raise HTTPException(status_code=409, detail="Payment request linkage is not confirmed.")
+        if order.prep_released_at is not None and order.paid_at is not None:
+            return {"status": "paid", "order_id": order.id}
+        table = session.get(models.Table, order.table_id) if order.table_id else None
+        return _settle_paid_first_hitpay(session, tenant, order, table)
 
     items = session.exec(
         select(models.OrderItem).where(models.OrderItem.order_id == order.id)

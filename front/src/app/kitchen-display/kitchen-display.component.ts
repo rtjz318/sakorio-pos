@@ -1936,7 +1936,8 @@ export class KitchenDisplayComponent implements OnInit, AfterViewInit, OnDestroy
       this.wsSub = this.api.orderUpdates$.subscribe((update: unknown) => {
         if (update && typeof update === 'object' && 'type' in update) {
           const type = (update as { type: string }).type;
-          if (this.soundEnabled() && ['new_order', 'items_added'].includes(type)) {
+          const paidRelease = type === 'order_paid' && 'prep_released' in update && update.prep_released === true;
+          if (this.soundEnabled() && (paidRelease || ['new_order', 'items_added'].includes(type))) {
             this.audio.playRestaurantOrderChange();
           }
           this.loadOrders({ background: true });
@@ -2161,7 +2162,7 @@ export class KitchenDisplayComponent implements OnInit, AfterViewInit, OnDestroy
       this.loading.set(true);
     }
 
-    this.api.getOrders(false).subscribe({
+    this.api.getOrders(false, true).subscribe({
       next: (list) => {
         this.orders.set(list);
         this.lastRefreshAt.set(new Date());

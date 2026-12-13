@@ -1,0 +1,185 @@
+"""Pay-before-kitchen acceptance against local PostgreSQL and mocked HitPay."""
+import hashlib
+import hmac
+import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+from uuid import uuid4
+
+import requests
+from pg_client_mixin import PgClientTestCase
+from sqlmodel import select
+
+from app import main, models, security
+
+
+class TestPaidFirstOrders(PgClientTestCase):
+    def setUp(self):
+        super().setUp()
+        tenant = models.Tenant(
+            name="Paid First QA", currency_code="SGD", hitpay_mode="sandbox",
+            hitpay_api_key="qa-key", hitpay_webhook_salt="qa-salt",
+        )
+        self.session.add(tenant)
+        self.session.flush()
+        floor = models.Floor(name="Main", tenant_id=tenant.id)
+        self.session.add(floor)
+        self.session.flush()
+        table = models.Table(
+            name="QA table", tenant_id=tenant.id, floor_id=floor.id,
+            is_active=True, activated_at=datetime.now(timezone.utc),
+        )
+        product = models.Product(name="QA ramen", tenant_id=tenant.id, price_cents=1280)
+        user = models.User(
+            email=f"paid-first-{uuid4().hex}@sakorio.sg", hashed_password="unused-in-test",
+            full_name="QA Cashier", tenant_id=tenant.id, role=models.UserRole.owner,
+        )
+        self.session.add_all([table, product, user])
+        self.session.commit()
+        self.table_id, self.token, self.product_id = table.id, table.token, product.id
+        self.qr = main._sign_public_table_qr_access(table.token)
+        access = security.create_access_token(
+            {"sub": user.email, "tenant_id": tenant.id, "token_version": user.token_version},
+            expires_delta=timedelta(minutes=30),
+        )
+        self.headers = {"Authorization": f"Bearer {access}"}
+        self.enterContext(patch.object(main.settings, "paid_first_tenant_id", tenant.id))
+
+    def _draft(self, key="round-1", staff=False):
+        payload = {"items": [{"product_id": self.product_id, "quantity": 2}], "idempotency_key": key}
+        if staff:
+            response = self.client.post("/orders/staff", json={**payload, "table_id": self.table_id}, headers=self.headers)
+        else:
+            response = self.client.post(f"/menu/{self.token}/order", json={**payload, "qr_access": self.qr})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertTrue(response.json()["payment_before_prep"])
+        return response.json()["order_id"]
+
+    def _prep_jobs(self, order_id):
+        return self.session.exec(select(models.PrintJob).where(
+            models.PrintJob.order_id == order_id,
+            models.PrintJob.job_type.in_(["kitchen_receipt", "bar_receipt"]),
+        )).all()
+
+    def _kitchen_ids(self):
+        response = self.client.get("/orders", params={"for_kitchen": "true"}, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        return {order["id"] for order in response.json()}
+
+    def _take_cash(self, order_id):
+        return self.client.put(f"/orders/{order_id}/mark-paid", json={"payment_method": "cash"}, headers=self.headers)
+
+    def _checkout(self, order_id, access=True):
+        return self.client.post(f"/orders/{order_id}/create-hitpay-payment-request",
+                                params={"table_token": self.token}, json={"qr_access": self.qr} if access else {})
+
+    def _confirm(self, order_id):
+        return self.client.post(f"/orders/{order_id}/confirm-hitpay-payment", params={"table_token": self.token})
+
+    def _provider_payment(self, order_id):
+        return {"id": "req-paid-first", "status": "completed", "amount": "25.60",
+                "reference_number": f"pos-order-{order_id}", "currency": "SGD",
+                "payments": [{"id": "charge-paid-first", "status": "succeeded", "amount": "25.60", "currency": "SGD"}]}
+
+    def test_mor_d01_unpaid_qr_cannot_release_and_no_public_cashier_fallback(self):
+        order_id = self._draft()
+        self.assertNotIn(order_id, self._kitchen_ids())
+        self.assertEqual(self._prep_jobs(order_id), [])
+        current = self.client.get(f"/menu/{self.token}/order", params={"qr_access": self.qr}).json()
+        self.assertTrue(current["order"]["payment_before_prep"])
+        item_id = current["order"]["items"][0]["id"]
+        rejected = self.client.put(f"/orders/{order_id}/items/{item_id}/status",
+                                   json={"status": "preparing"}, headers=self.headers)
+        self.assertEqual(rejected.status_code, 409, rejected.text)
+        legacy = self.client.post(f"/menu/{self.token}/order/{order_id}/request-payment",
+                                  json={"qr_access": self.qr, "payment_method": "card_terminal"})
+        self.assertEqual(legacy.status_code, 409, legacy.text)
+        self.assertEqual(self._checkout(order_id, access=False).status_code, 403)
+        self.assertEqual(self._prep_jobs(order_id), [])
+
+    def test_mor_d02_payment_releases_once_and_second_round_is_independent(self):
+        first = self._draft(staff=True)
+        self.assertNotIn(first, self._kitchen_ids())
+        close = self.client.post(f"/tables/{self.table_id}/close", headers=self.headers)
+        self.assertGreaterEqual(close.status_code, 400)
+        paid = self._take_cash(first)
+        self.assertEqual(paid.status_code, 200, paid.text)
+        self.assertIn(first, self._kitchen_ids())
+        self.assertEqual(len(self._prep_jobs(first)), 2)
+        self.assertGreaterEqual(self._take_cash(first).status_code, 400)
+        second = self._draft(key="round-2")
+        self.assertNotEqual(first, second)
+        self.assertNotIn(second, self._kitchen_ids())
+        self.assertEqual(self._prep_jobs(second), [])
+        self.assertEqual(self._take_cash(second).status_code, 200)
+        self.assertEqual(len(self._prep_jobs(first)), 2)
+        self.assertEqual(len(self._prep_jobs(second)), 2)
+
+    def test_mor_d03_verified_capture_and_webhook_replay(self):
+        order_id = self._draft()
+        checkout = {"id": "req-paid-first", "url": "https://checkout.test/payment"}
+        with patch.object(main, "_hitpay_create_payment_request", return_value=checkout) as create:
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            provider = self._provider_payment(order_id)
+            with patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "status": "pending"}):
+                self.assertEqual(self._checkout(order_id).status_code, 200)
+                self.assertEqual(self._confirm(order_id).status_code, 409)
+            create.assert_called_once()
+        self.assertEqual(self._take_cash(order_id).status_code, 409)
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value={**provider, "amount": "10.00"}):
+            self.assertEqual(self._confirm(order_id).status_code, 409)
+        self.assertNotIn(order_id, self._kitchen_ids())
+        payload = json.dumps(provider).encode()
+        signature = hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest()
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider) as retrieve:
+            for _ in range(2):
+                result = self.client.post("/payments/hitpay/webhook", content=payload, headers={
+                    "Content-Type": "application/json", "Hitpay-Signature": signature,
+                    "Hitpay-Event-Type": "payment_request.completed",
+                })
+                self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(self._confirm(order_id).status_code, 200)
+            retrieve.assert_called_once()
+        order = self.session.get(models.Order, order_id)
+        self.assertEqual(order.hitpay_charge_id, "charge-paid-first")
+        self.assertIsNotNone(order.prep_released_at)
+        self.assertEqual(len(self._prep_jobs(order_id)), 2)
+
+    def test_mor_d04_uncertain_provider_create_blocks_retry_and_release(self):
+        order_id = self._draft()
+        with patch.object(main, "_hitpay_create_payment_request", side_effect=requests.Timeout()) as create:
+            self.assertEqual(self._checkout(order_id).status_code, 502)
+            self.assertEqual(self._checkout(order_id).status_code, 409)
+            create.assert_called_once()
+        self.assertEqual(self._take_cash(order_id).status_code, 409)
+        self.assertEqual(self._prep_jobs(order_id), [])
+
+    def test_mor_d04_expired_round_can_cancel_but_late_capture_cannot_print(self):
+        order_id = self._draft()
+        with patch.object(main, "_hitpay_create_payment_request",
+                          return_value={"id": "req-paid-first", "url": "https://checkout.test/payment"}):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+        with patch.object(main, "_hitpay_retrieve_payment_request",
+                          return_value={"id": "req-paid-first", "status": "expired"}):
+            cancelled = self.client.delete(f"/menu/{self.token}/order/{order_id}", params={"qr_access": self.qr})
+            self.assertEqual(cancelled.status_code, 200, cancelled.text)
+        next_order = self._draft(key="round-after-expiry")
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=self._provider_payment(order_id)):
+            late = self._confirm(order_id)
+            self.assertEqual(late.status_code, 409, late.text)
+        self.assertEqual(self._prep_jobs(order_id), [])
+        self.assertEqual(self._prep_jobs(next_order), [])
+
+    def test_mor_d02_confirmed_terminal_payment_and_served_then_close(self):
+        order_id = self._draft(staff=True)
+        response = self.client.put(f"/orders/{order_id}/mark-paid",
+                                   json={"payment_method": "card_terminal"}, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        close = self.client.post(f"/tables/{self.table_id}/close", headers=self.headers)
+        self.assertEqual(close.status_code, 409, close.text)
+        item = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).one()
+        served = self.client.put(f"/orders/{order_id}/items/{item.id}/status",
+                                 json={"status": "delivered"}, headers=self.headers)
+        self.assertEqual(served.status_code, 200, served.text)
+        close = self.client.post(f"/tables/{self.table_id}/close", headers=self.headers)
+        self.assertEqual(close.status_code, 200, close.text)

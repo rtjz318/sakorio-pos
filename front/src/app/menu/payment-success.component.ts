@@ -13,19 +13,19 @@ import { TranslateModule } from '@ngx-translate/core';
         <p>{{ 'PAYMENTS.PROCESSING' | translate }}</p>
       } @else if (error()) {
         <p class="error">{{ errorMessage() }}</p>
-        <a [routerLink]="['/menu', tableToken()]">{{ 'COMMON.BACK' | translate }}</a>
+        <a [routerLink]="['/menu', tableToken()]" [queryParams]="menuQuery()">{{ 'COMMON.BACK' | translate }}</a>
       } @else if (paymentState() === 'cancelled') {
         <h1>Payment not completed</h1>
         <p>Your HitPay checkout was cancelled or left unpaid. Your order is still open.</p>
-        <a [routerLink]="['/menu', tableToken()]" class="btn btn-primary">Back to payment options</a>
+        <a [routerLink]="['/menu', tableToken()]" [queryParams]="menuQuery()" class="btn btn-primary">Back to payment options</a>
       } @else if (paymentState() === 'failed') {
         <h1>Payment needs attention</h1>
         <p>HitPay returned an unsuccessful payment status. Please retry or ask staff for help.</p>
-        <a [routerLink]="['/menu', tableToken()]" class="btn btn-primary">Back to payment options</a>
+        <a [routerLink]="['/menu', tableToken()]" [queryParams]="menuQuery()" class="btn btn-primary">Back to payment options</a>
       } @else {
         <h1>{{ 'PAYMENTS.SUCCESS_TITLE' | translate }}</h1>
         <p>{{ 'PAYMENTS.SUCCESS_MESSAGE' | translate }}</p>
-        <a [routerLink]="['/menu', tableToken()]" class="btn btn-primary">{{ 'MENU.BACK_TO_MENU' | translate }}</a>
+        <a [routerLink]="['/menu', tableToken()]" [queryParams]="menuQuery()" class="btn btn-primary">{{ 'MENU.BACK_TO_MENU' | translate }}</a>
       }
     </div>
   `,
@@ -55,6 +55,7 @@ export class PaymentSuccessComponent implements OnInit {
   error = signal(false);
   errorMessage = signal('');
   tableToken = signal('');
+  menuQuery = signal<{ qr_access?: string; staff_access?: string }>({});
   paymentState = signal<'success' | 'cancelled' | 'failed'>('success');
 
   ngOnInit() {
@@ -67,6 +68,16 @@ export class PaymentSuccessComponent implements OnInit {
       return;
     }
     this.tableToken.set(token);
+    try {
+      const stored = typeof window === 'undefined' ? null : sessionStorage.getItem(`hitpay-return:${token}`);
+      if (stored) {
+        const access = JSON.parse(stored);
+        this.menuQuery.set({
+          qr_access: typeof access.qr_access === 'string' ? access.qr_access : undefined,
+          staff_access: typeof access.staff_access === 'string' ? access.staff_access : undefined,
+        });
+      }
+    } catch { /* The printed QR can reopen the menu if browser storage is unavailable. */ }
     const returnStatus = (this.route.snapshot.queryParamMap.get('status') || '').trim().toLowerCase();
     const successfulStatuses = new Set(['', 'completed', 'complete', 'success', 'succeeded', 'paid']);
     if (!successfulStatuses.has(returnStatus)) {
@@ -88,7 +99,8 @@ export class PaymentSuccessComponent implements OnInit {
       },
       error: (err) => {
         this.error.set(true);
-        this.errorMessage.set(err.error?.detail || 'Payment confirmation failed.');
+        const detail = err.error?.detail;
+        this.errorMessage.set(typeof detail === 'string' ? detail : detail?.message || 'Payment confirmation failed.');
         this.loading.set(false);
       },
     });

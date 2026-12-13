@@ -1099,6 +1099,7 @@ export interface TablePaymentSummary {
 }
 
 export interface CanvasTable extends Table {
+  payment_before_prep?: boolean;
   status?: 'available' | 'occupied' | 'reserved';
   /** Finer state for floor canvas (order pipeline vs seated without order). From GET /tables/with-status. */
   operational_status?: TableOperationalStatus;
@@ -1425,6 +1426,9 @@ export interface BillingCustomer {
 
 export interface Order {
   id: number;
+  payment_before_prep?: boolean;
+  prep_released_at?: string | null;
+  online_checkout_started?: boolean;
   table_name: string;
   table_id?: number | null;
   table_token?: string | null;
@@ -1476,6 +1480,7 @@ export interface ReceiptAdjustment {
 
 export interface MenuResponse {
   table_name: string;
+  tenant_payment_before_prep?: boolean;
   table_id: number;
   tenant_id: number;
   tenant_name: string;
@@ -1518,6 +1523,7 @@ export interface Tax {
 
 export interface TenantSettings {
   id?: number;
+  payment_before_prep?: boolean;
   name: string;
   /** True only for non-production training/demo restaurants. */
   is_demo?: boolean;
@@ -2535,9 +2541,11 @@ export class ApiService {
   }
 
   // Orders
-  getOrders(includeRemoved: boolean = false): Observable<Order[]> {
-    const params = includeRemoved ? { params: { include_removed: 'true' } } : {};
-    return this.http.get<Order[]>(`${this.apiUrl}/orders`, params);
+  getOrders(includeRemoved = false, forKitchen = false): Observable<Order[]> {
+    const params: Record<string, string> = {};
+    if (includeRemoved) params['include_removed'] = 'true';
+    if (forKitchen) params['for_kitchen'] = 'true';
+    return this.http.get<Order[]>(`${this.apiUrl}/orders`, { params });
   }
 
   /** Staff-only: get a short-lived token to open the public menu for a table without PIN. */
@@ -2581,12 +2589,12 @@ export class ApiService {
     return this.http.put(url, { quantity });
   }
 
-  cancelOrder(tableToken: string, orderId: number, sessionId?: string): Observable<any> {
-    let url = `${this.apiUrl}/menu/${tableToken}/order/${orderId}`;
-    if (sessionId) {
-      url += `?session_id=${encodeURIComponent(sessionId)}`;
-    }
-    return this.http.delete(url);
+  cancelOrder(tableToken: string, orderId: number, sessionId?: string, qrAccess?: string, staffAccess?: string): Observable<any> {
+    let params = new HttpParams();
+    if (sessionId) params = params.set('session_id', sessionId);
+    if (qrAccess) params = params.set('qr_access', qrAccess);
+    if (staffAccess) params = params.set('staff_access', staffAccess);
+    return this.http.delete(`${this.apiUrl}/menu/${tableToken}/order/${orderId}`, { params });
   }
 
   // Restaurant staff endpoints
@@ -2884,6 +2892,7 @@ export class ApiService {
     orderId: number,
     tableToken: string,
     redirectPath?: string | null,
+    access?: { qrAccess?: string | null; staffAccess?: string | null },
   ): Observable<{ checkout_url: string; hitpay_payment_request_id: string; order_id: number }> {
     return this.http.post<{
       checkout_url: string;
@@ -2891,7 +2900,11 @@ export class ApiService {
       order_id: number;
     }>(
       `${this.apiUrl}/orders/${orderId}/create-hitpay-payment-request?table_token=${tableToken}`,
-      { redirect_path: redirectPath ?? null }
+      {
+        redirect_path: redirectPath ?? null,
+        qr_access: access?.qrAccess,
+        staff_access: access?.staffAccess,
+      }
     );
   }
 

@@ -958,7 +958,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                       <select class="form-select" [(ngModel)]="addItemProductId" name="addProduct">
                         <option [ngValue]="null">{{ 'COMMON.SELECT' | translate }}</option>
                         @for (p of editOrderTenantProducts(); track p.id) {
-                          <option [ngValue]="p.id">{{ p.name }} — {{ formatPrice(p.price_cents) }}</option>
+                          <option [ngValue]="p.id">{{ p.name }} — {{ formatPrice(p.effective_price_cents ?? p.price_cents) }}</option>
                         }
                       </select>
                       <input type="number" class="quantity-input" [(ngModel)]="addItemQuantity" min="1" name="addQty" />
@@ -3441,6 +3441,8 @@ export class OrdersComponent implements OnInit, OnDestroy {
       product_id: this.addItemProductId,
       quantity: this.addItemQuantity,
       source: 'tenant_product',
+      expected_base_price_cents: this.editOrderTenantProducts().find(p => p.id === this.addItemProductId)
+        ?.effective_price_cents,
     };
     if (lm) row.line_modifiers = lm;
     const items: OrderItemCreate[] = [row];
@@ -3454,8 +3456,13 @@ export class OrdersComponent implements OnInit, OnDestroy {
         this.addItemModifiersSubstitute = '';
         this.refreshEditOrder(order.id);
       },
-      error: () => {
+      error: (err) => {
         this.addingItem.set(false);
+        if (err.status === 409 && err.error?.detail?.code === 'MENU_PRICE_CHANGED') {
+          this.api.getTenantProducts(true).subscribe({ next: list => this.editOrderTenantProducts.set(list), error: () => {} });
+          this.showToast(err.error.detail.message, 'error');
+          return;
+        }
         this.showToast(this.translate.instant('ORDERS.FAILED_TO_UPDATE_ITEM'), 'error');
       }
     });

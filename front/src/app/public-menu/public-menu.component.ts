@@ -22,6 +22,7 @@ import {
 import { LanguagePickerComponent } from '../shared/language-picker.component';
 import { LanguageService } from '../services/language.service';
 import { LegalLinksComponent } from '../shared/legal-links.component';
+import { MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
 
 @Component({
   selector: 'app-public-menu',
@@ -38,6 +39,7 @@ export class PublicMenuComponent implements OnInit, OnDestroy {
   private sanitizer = inject(DomSanitizer);
   private title = inject(Title);
   private destroyRef = inject(DestroyRef);
+  private readonly priceBoundary = new MenuPriceBoundaryRefresh();
 
   tenantId = signal(0);
   tenant = signal<TenantSummary | null>(null);
@@ -98,14 +100,14 @@ export class PublicMenuComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
-    // Title reset handled by next navigation.
+    this.priceBoundary.destroy();
   }
 
   private loadMenu(tenantId: number): void {
     this.menuLoading.set(true);
-    this.api.getPublicTenantMenu(tenantId).subscribe({
+    this.api.getPublicTenantMenu(tenantId).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: (data) => {
-        this.menu.set(data);
+        this.setMenu(data);
         this.menuLoading.set(false);
         this.loading.set(false);
         this.updateDocumentTitle();
@@ -123,15 +125,20 @@ export class PublicMenuComponent implements OnInit, OnDestroy {
     const tid = this.tenantId();
     if (!tid) return;
     this.menuLoading.set(true);
-    this.api.getPublicTenantMenu(tid).subscribe({
+    this.api.getPublicTenantMenu(tid).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: (data) => {
-        this.menu.set(data);
+        this.setMenu(data);
         this.menuLoading.set(false);
       },
       error: () => {
         this.menuLoading.set(false);
       },
     });
+  }
+
+  private setMenu(data: PublicTenantMenuResponse): void {
+    this.menu.set(data);
+    this.priceBoundary.schedule(data.categories.flatMap(category => category.products), () => this.reloadMenu());
   }
 
   categories(): PublicTenantMenuCategory[] {

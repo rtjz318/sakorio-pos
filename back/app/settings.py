@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     hitpay_webhook_salt: str = Field(default="", validation_alias="HITPAY_WEBHOOK_SALT")
     hitpay_mode: str = Field(default="sandbox", validation_alias="HITPAY_MODE")
 
+    # Opt in only after validating the menu and updating restaurant order clients.
+    morinaga_lunch_pricing_tenant_id: int | None = Field(
+        default=None, gt=0, validation_alias="MORINAGA_LUNCH_PRICING_TENANT_ID"
+    )
+
     # CORS configuration
     cors_origins: str = Field(
         default="http://localhost:4200", validation_alias="CORS_ORIGINS"

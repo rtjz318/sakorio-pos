@@ -1386,6 +1386,7 @@ class OrderItemCreate(SQLModel):
     quantity: int
     notes: str | None = None
     source: str | None = None  # "tenant_product" or "product" to distinguish between TenantProduct and legacy Product
+    expected_base_price_cents: int | None = Field(default=None, ge=0)  # An acknowledgement, never a price override
     # Values: str | int | list[str] (multi-select choice), etc.
     customization_answers: dict[str, Any] | None = None  # {"question_id": value}
     # Structured remove/add/substitute (validated in API); optional extra on top of product questions

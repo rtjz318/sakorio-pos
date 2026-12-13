@@ -10,6 +10,7 @@ from sqlmodel import Session, select
 
 from . import models
 from .category_codes import get_public_category_display_label
+from .lunch_menu_pricing import lunch_menu_price
 from .tenant_currency import normalize_tenant_currency_fields
 from .translation_service import TranslationService
 
@@ -172,6 +173,7 @@ def _load_flat_products(
 
     tenant = session.get(models.Tenant, tenant_id)
     today = _tenant_today(tenant)
+    price_time = datetime.now(timezone.utc)
 
     tenant_products = [
         tp
@@ -220,12 +222,15 @@ def _load_flat_products(
             lang,
         )
 
+        lunch = lunch_menu_price(tenant_id, tp.name, tp.price_cents, price_time)
+        price = lunch.effective_cents if lunch else tp.price_cents
         products.append(
             {
                 "id": tp.id,
                 "name": name,
-                "price_cents": tp.price_cents,
-                "price_formatted": format_public_price(tp.price_cents, lang),
+                "price_cents": price,
+                "price_formatted": format_public_price(price, lang),
+                **(lunch.presentation() if lunch else {}),
                 "description": description,
                 "category": category,
                 "subcategory": subcategory,
@@ -243,12 +248,15 @@ def _load_flat_products(
         description = _translated_description(
             session, tenant_id, "product", lp.id, lp.description, lang
         )
+        lunch = lunch_menu_price(tenant_id, lp.name, lp.price_cents, price_time)
+        price = lunch.effective_cents if lunch else lp.price_cents
         products.append(
             {
                 "id": lp.id,
                 "name": name,
-                "price_cents": lp.price_cents,
-                "price_formatted": format_public_price(lp.price_cents, lang),
+                "price_cents": price,
+                "price_formatted": format_public_price(price, lang),
+                **(lunch.presentation() if lunch else {}),
                 "description": description,
                 "category": lp.category,
                 "subcategory": lp.subcategory,

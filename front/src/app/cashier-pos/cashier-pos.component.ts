@@ -18,6 +18,7 @@ import {
 import { getCustomerPublicOrigin } from '../shared/host-portal.util';
 import { SidebarComponent } from '../shared/sidebar.component';
 import { StaffPosToolbarComponent } from '../shared/staff-pos-toolbar.component';
+import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
 import {
   effectiveProductPriceCents,
   questionChoiceOptions as resolveQuestionChoiceOptions,
@@ -32,6 +33,7 @@ interface PosSellableProduct {
   id: number;
   name: string;
   priceCents: number;
+  expectedBasePriceCents?: number;
   source: PosProductSource;
   category: string | null;
   description: string | null;
@@ -50,6 +52,7 @@ interface PosCartLine {
   productId: number;
   name: string;
   priceCents: number;
+  expectedBasePriceCents?: number;
   quantity: number;
   source: PosProductSource;
   notes?: string;
@@ -6463,7 +6466,8 @@ export class CashierPosComponent {
         return {
           id: product.id!,
           name: product.name,
-          priceCents: product.price_cents,
+          priceCents: product.effective_price_cents ?? product.price_cents,
+          expectedBasePriceCents: product.effective_price_cents,
           source: 'tenant_product',
           // Prefer the linked product category so the cashier category filter matches menu structure.
           category: linkedLegacy?.category || linkedLegacy?.subcategory || product.catalog_name || null,
@@ -6495,7 +6499,8 @@ export class CashierPosComponent {
       .map<PosSellableProduct>((product) => ({
         id: product.id!,
         name: product.name,
-        priceCents: product.price_cents,
+        priceCents: product.effective_price_cents ?? product.price_cents,
+        expectedBasePriceCents: product.effective_price_cents,
         source: 'product',
         category: product.category || product.subcategory || null,
         description: product.description || null,
@@ -7159,6 +7164,7 @@ export class CashierPosComponent {
       .subscribe(() => this.scheduleQueueBoardRefresh());
     this.api.connectWebSocket();
     this.destroyRef.onDestroy(() => {
+      this.priceBoundary.destroy();
       if (this.queueRefreshTimer) {
         clearTimeout(this.queueRefreshTimer);
       }
@@ -7258,6 +7264,8 @@ export class CashierPosComponent {
     }
   }
 
+  private readonly priceBoundary = new MenuPriceBoundaryRefresh();
+
   private async refreshPosData(
     options: {
       setLoading?: boolean;
@@ -7320,6 +7328,11 @@ export class CashierPosComponent {
       this.orders.set(orders);
       this.tenantProducts.set(tenantProducts);
       this.legacyProducts.set(legacyProducts);
+      if (!loadWarnings.includes('tenant menu') && !loadWarnings.includes('legacy menu')) {
+        this.priceBoundary.schedule([...tenantProducts, ...legacyProducts], () => {
+          void this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+        });
+      }
       this.guestQueueEntries.set(guestQueueEntries);
       if (setLoading) {
         this.loading.set(false);
@@ -8235,6 +8248,7 @@ export class CashierPosComponent {
           productId: product.id,
           name: product.name,
           priceCents: effectiveProductPriceCents(product.priceCents, product.questions, customizationAnswers),
+          expectedBasePriceCents: product.expectedBasePriceCents,
           quantity: 1,
           source: product.source,
           notes: '',
@@ -8494,6 +8508,7 @@ export class CashierPosComponent {
             product_id: line.productId,
             quantity: line.quantity,
             source: line.source,
+            expected_base_price_cents: line.expectedBasePriceCents,
             notes: line.notes?.trim() || undefined,
             customization_answers: line.customizationAnswers,
           })),
@@ -8575,6 +8590,7 @@ export class CashierPosComponent {
       if (mode === 'hitpay') {
         this.hitPayFlowState.set('failed');
       }
+      if (isMenuPriceChanged(err)) await this.refreshDraftPrices();
       this.error.set(
         this.getRecoverableCashierErrorMessage(
           err,
@@ -8612,6 +8628,7 @@ export class CashierPosComponent {
           product_id: line.productId,
           quantity: line.quantity,
           source: line.source,
+          expected_base_price_cents: line.expectedBasePriceCents,
           notes: line.notes?.trim() || undefined,
           customization_answers: line.customizationAnswers,
         })),
@@ -8641,6 +8658,7 @@ export class CashierPosComponent {
       );
       await this.refreshCreatedOrder(orderId);
     } catch (err) {
+      if (isMenuPriceChanged(err)) await this.refreshDraftPrices();
       this.error.set(
         this.getRecoverableCashierErrorMessage(
           err,
@@ -8650,6 +8668,19 @@ export class CashierPosComponent {
     } finally {
       this.processingCheckout.set(false);
     }
+  }
+
+  private async refreshDraftPrices(): Promise<void> {
+    await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+    const menu = this.sellableProducts();
+    this.cartLines.update(lines => lines.map(line => {
+      const product = menu.find(p => p.id === line.productId && p.source === line.source);
+      return product ? {
+        ...line,
+        priceCents: effectiveProductPriceCents(product.priceCents, product.questions, line.customizationAnswers),
+        expectedBasePriceCents: product.expectedBasePriceCents,
+      } : line;
+    }));
   }
 
   private async refreshCreatedOrder(orderId: number): Promise<void> {

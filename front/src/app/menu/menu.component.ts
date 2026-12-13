@@ -10,6 +10,7 @@ import { FocusFirstInputDirective } from '../shared/focus-first-input.directive'
 import { LanguagePickerComponent } from '../shared/language-picker.component';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { getSubcategoryLabel as resolveSubcategoryLabel } from '../shared/product-subcategory-label.util';
+import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
 import {
   effectiveProductPriceCents,
   questionChoiceOptions,
@@ -226,6 +227,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy() {
+    this.priceBoundary.destroy();
     this.ws?.close();
   }
 
@@ -376,7 +378,9 @@ export class MenuComponent implements OnInit, OnDestroy {
   // ============================================
   // MENU LOADING
   // ============================================
-  loadMenu() {
+  private readonly priceBoundary = new MenuPriceBoundaryRefresh();
+
+  loadMenu(repriceCart = false) {
     this.api.getMenu(
       this.tableToken,
       this.staffAccess ?? undefined,
@@ -388,6 +392,15 @@ export class MenuComponent implements OnInit, OnDestroy {
           _source: product._source || 'unknown'
         }));
         this.products.set(productsWithSource);
+        this.priceBoundary.schedule(productsWithSource, () => this.loadMenu());
+        if (repriceCart) {
+          this.cart.update(lines => lines.map(line => {
+            const current = productsWithSource.find(product =>
+              product.id === line.product.id && product._source === line.product._source);
+            return current ? { ...line, product: current } : line;
+          }));
+          this.cartExpanded.set(true);
+        }
         this.tenantName.set(data.tenant_name);
         this.tableName.set(data.table_name);
         this.tenantId = data.tenant_id;
@@ -402,8 +415,8 @@ export class MenuComponent implements OnInit, OnDestroy {
         });
         this.availableCategories.set(Array.from(categories).sort());
 
-        this.updateSubcategories(null);
-        this.applyFilter(null, null);
+        this.updateSubcategories(this.selectedCategory());
+        this.applyFilter(this.selectedCategory(), this.selectedSubcategory());
 
         if (data.tenant_logo && data.tenant_id) {
           this.tenantLogo.set(`${environment.apiUrl}/uploads/${data.tenant_id}/logo/${data.tenant_logo}`);
@@ -1148,6 +1161,8 @@ export class MenuComponent implements OnInit, OnDestroy {
       quantity: item.quantity,
       notes: item.notes || undefined,
       source: item.product._source || undefined,
+      expected_base_price_cents: item.product.effective_price_cents == null
+        ? undefined : item.product.price_cents,
       customization_answers: item.customization_answers && Object.keys(item.customization_answers).length > 0 ? item.customization_answers : undefined
     }));
 
@@ -1213,6 +1228,7 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.submitting.set(false);
         this.activeSubmissionKey = null;
         const detail = err.error?.detail;
+        if (isMenuPriceChanged(err)) this.loadMenu(true);
         const errorMsg = typeof detail === 'string'
           ? detail
           : detail?.message || 'Failed to place order.';

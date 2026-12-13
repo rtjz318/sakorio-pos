@@ -54,6 +54,7 @@ from .delivery_integration_routes import (
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
 from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts
+from .lunch_menu_pricing import lunch_menu_price
 from .order_pricing import (
     calculate_order_totals,
     percentage_cents,
@@ -1357,6 +1358,8 @@ def get_public_tenant_menu(
     body = build_public_tenant_menu(session, tenant_id, lang)
     if body is None:
         raise HTTPException(status_code=404, detail=api_error_payload("tenant_not_found", lang))
+    if tenant_id == settings.morinaga_lunch_pricing_tenant_id:
+        response.headers["Cache-Control"] = "no-store"
     return body
 
 
@@ -5194,8 +5197,12 @@ def list_products(
             )
 
     response: list[dict] = []
+    price_time = datetime.now(timezone.utc)
     for product in products:
         product_data = product.model_dump(mode="json")
+        scheduled_price = lunch_menu_price(product.tenant_id, product.name, product.price_cents, price_time)
+        if scheduled_price:
+            product_data.update(scheduled_price.presentation())
         product_data["questions"] = questions_by_product.get(product.id, [])
         response.append(product_data)
     return response
@@ -6732,6 +6739,7 @@ def list_tenant_products(
     tenant_products = session.exec(query.order_by(models.TenantProduct.name)).all()
 
     result = []
+    price_time = datetime.now(timezone.utc)
     for tp in tenant_products:
         # Get catalog item info
         catalog_item = session.exec(
@@ -6761,11 +6769,13 @@ def list_tenant_products(
                         "provider_price_cents": provider_product.price_cents,
                     }
 
+        scheduled_price = lunch_menu_price(tp.tenant_id, tp.name, tp.price_cents, price_time)
         result.append(
             {
                 "id": tp.id,
                 "name": tp.name,
                 "price_cents": tp.price_cents,
+                **(scheduled_price.presentation() if scheduled_price else {}),
                 "image_filename": tp.image_filename,
                 "ingredients": tp.ingredients,
                 "is_active": tp.is_active,
@@ -12985,6 +12995,7 @@ def get_menu(
 
     # Combine products from both sources
     products_list = []
+    price_time = datetime.now(timezone.utc)
 
     # Add TenantProducts (from catalog)
     for tp in tenant_products:
@@ -13027,6 +13038,10 @@ def get_menu(
             "ingredients": tp.ingredients,
             "_source": "tenant_product",  # Indicate this is from TenantProduct table
         }
+        scheduled_price = lunch_menu_price(table.tenant_id, tp.name, tp.price_cents, price_time)
+        if scheduled_price:
+            product_data.update(scheduled_price.presentation())
+            product_data["price_cents"] = scheduled_price.effective_cents
 
         # Get the actual product record to check for customized description
         if tp.product_id:
@@ -13255,6 +13270,10 @@ def get_menu(
             "subcategory": lp.subcategory,
             "_source": "product",
         }
+        scheduled_price = lunch_menu_price(table.tenant_id, lp.name, lp.price_cents, price_time)
+        if scheduled_price:
+            product_data.update(scheduled_price.presentation())
+            product_data["price_cents"] = scheduled_price.effective_cents
 
         # Add translations for legacy product
         if lang != "en":
@@ -13382,7 +13401,7 @@ def get_menu(
             if display_address != tenant.address:
                 tenant_data["display_tenant_address"] = display_address
 
-    return JSONResponse(content=tenant_data)
+    return JSONResponse(content=tenant_data, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/menu/{table_token}/order")
@@ -13863,6 +13882,7 @@ def create_order(
     # Add order items. Keep only this request's lines for station receipt routing.
     order_date = order.created_at.date() if order.created_at else date.today()
     print_lines: list[dict] = []
+    price_time = datetime.now(timezone.utc)
     for item in order_data.items:
         # Use source indicator if provided, otherwise try TenantProduct first, then legacy Product
         product_name = None
@@ -13995,6 +14015,20 @@ def create_order(
             price_cents=price_cents,
             product_name=product_name,
         )
+        scheduled_price = lunch_menu_price(table.tenant_id, product_name, price_cents, price_time)
+        if scheduled_price:
+            price_cents = scheduled_price.effective_cents
+        if (
+            (scheduled_price or item.expected_base_price_cents is not None)
+            and item.expected_base_price_cents != price_cents
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "MENU_PRICE_CHANGED",
+                    "message": "A menu price needs updating. Review the updated total before sending the order. If it persists, refresh or update the app.",
+                },
+            )
 
         # Validate the selected options first, then price them exclusively from
         # server-owned question metadata. Clients only submit option names and
@@ -14021,8 +14055,8 @@ def create_order(
             else 0
         )
 
-        # Check if this product already exists in the order with same customization (only active, non-removed items)
-        # Match by effective_product_id and same customization_answers so we merge only when preferences match
+        # Merge only at the same price and with the same choices. A later round
+        # must never reprice an earlier line, including across lunch boundaries.
         raw_lm = getattr(item, "line_modifiers", None)
         norm_modifiers, lm_summary = validate_and_normalize_line_modifiers(raw_lm)
         existing_items = session.exec(
@@ -14036,15 +14070,16 @@ def create_order(
         existing_item = None
         for ei in existing_items:
             ei_answers = ei.customization_answers or {}
-            if customization_dicts_equal(ei_answers, item_answers or {}) and line_modifiers_equal(
-                getattr(ei, "line_modifiers", None), norm_modifiers
+            if (
+                ei.price_cents == price_cents
+                and customization_dicts_equal(ei_answers, item_answers or {})
+                and line_modifiers_equal(getattr(ei, "line_modifiers", None), norm_modifiers)
             ):
                 existing_item = ei
                 break
 
         if existing_item:
             existing_item.quantity += item.quantity
-            existing_item.price_cents = price_cents
             if item.notes:
                 existing_item.notes = (
                     f"{existing_item.notes or ''}, {item.notes}".strip(", ")

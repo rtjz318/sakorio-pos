@@ -1,4 +1,4 @@
-import { afterNextRender, Component, effect, inject, signal, computed, OnInit } from '@angular/core';
+import { afterNextRender, Component, DestroyRef, effect, inject, signal, computed, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { QRCodeComponent } from 'angularx-qrcode';
@@ -14,6 +14,7 @@ import { CommonModule } from '@angular/common';
 import { ApiErrorMessageService } from '../services/api-error-message.service';
 import { findNonOverlappingDefaultPosition } from './table-floor-layout.util';
 import { getCustomerPublicOrigin } from '../shared/host-portal.util';
+import { isMenuPriceChanged, MenuPriceBoundaryRefresh, withEffectiveMenuPrice } from '../shared/scheduled-menu-price.util';
 import {
   effectiveProductPriceCents,
   questionChoiceOptions,
@@ -2731,6 +2732,8 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
 })
 export class TablesComponent implements OnInit {
   private api = inject(ApiService);
+  private readonly priceBoundary = new MenuPriceBoundaryRefresh();
+  private readonly destroyRef = inject(DestroyRef);
   private permissions = inject(PermissionService);
   private router = inject(Router);
   private route = inject(ActivatedRoute);
@@ -2997,6 +3000,7 @@ export class TablesComponent implements OnInit {
   }
 
   ngOnInit() {
+    this.destroyRef.onDestroy(() => this.priceBoundary.destroy());
     this.tablesArea.setArea('list');
     const v = this.route.snapshot.queryParamMap.get('view');
     if (v === 'tiles' || v === 'table') {
@@ -3126,6 +3130,7 @@ export class TablesComponent implements OnInit {
 
   closeQuickTable(): void {
     if (this.quickOrderSubmitting()) return;
+    this.priceBoundary.cancel();
     this.quickOrderTable.set(null);
     this.quickOrderCart.set([]);
     this.quickMoveTargetTableId.set(null);
@@ -3151,17 +3156,9 @@ export class TablesComponent implements OnInit {
       if (productsDone && ordersDone) this.quickOrderLoading.set(false);
     };
 
-    this.api.getProducts().subscribe({
-      next: (products) => {
-        this.quickOrderProducts.set(products.filter((product) => product.id != null));
-        productsDone = true;
-        finish();
-      },
-      error: (err) => {
-        this.quickOrderError.set(this.apiErr.fromHttpError(err, 'Could not load the menu.'));
-        productsDone = true;
-        finish();
-      },
+    this.refreshQuickMenu(tableId, false, () => {
+      productsDone = true;
+      finish();
     });
     this.api.getOrders(true).subscribe({
       next: (orders) => {
@@ -3177,6 +3174,35 @@ export class TablesComponent implements OnInit {
         this.quickOrderError.set(this.apiErr.fromHttpError(err, 'Could not load table orders.'));
         ordersDone = true;
         finish();
+      },
+    });
+  }
+
+  private refreshQuickMenu(tableId: number, repriceCart = false, onDone?: () => void): void {
+    this.api.getProducts().subscribe({
+      next: (products) => {
+        if (this.quickOrderTable()?.id === tableId) {
+          const available = products.filter((p) => p.id != null).map(withEffectiveMenuPrice);
+          this.quickOrderProducts.set(available);
+          this.priceBoundary.schedule(available, () => this.refreshQuickMenu(tableId));
+          if (repriceCart) {
+            this.quickOrderCart.update(lines => lines.map(line => {
+              const product = available.find(p => p.id === line.product.id);
+              return product ? {
+                ...line,
+                product,
+                effectivePriceCents: effectiveProductPriceCents(product.price_cents, product.questions, line.customizationAnswers),
+              } : line;
+            }));
+          }
+        }
+        onDone?.();
+      },
+      error: (err) => {
+        if (this.quickOrderTable()?.id === tableId) {
+          this.quickOrderError.set(this.apiErr.fromHttpError(err, 'Could not load the menu.'));
+        }
+        onDone?.();
       },
     });
   }
@@ -3346,7 +3372,8 @@ export class TablesComponent implements OnInit {
     const items: OrderItemCreate[] = this.quickOrderCart().map((line) => ({
       product_id: line.product.id!,
       quantity: line.quantity,
-      source: line.product._source,
+      source: line.product._source ?? 'product',
+      expected_base_price_cents: line.product.effective_price_cents,
       customization_answers: line.customizationAnswers,
     }));
     this.quickOrderSubmitting.set(true);
@@ -3367,6 +3394,7 @@ export class TablesComponent implements OnInit {
       error: (err) => {
         this.quickOrderSubmitting.set(false);
         this.quickOrderError.set(this.apiErr.fromHttpError(err, 'Could not add items to this table.'));
+        if (isMenuPriceChanged(err)) this.refreshQuickMenu(table.id!, true);
       },
     });
 

@@ -556,7 +556,7 @@ export interface ProviderProduct {
 }
 
 /** Product row in GET /public/tenants/{id}/menu (marketing / public menu page). */
-export interface PublicTenantMenuProduct {
+export interface PublicTenantMenuProduct extends ScheduledMenuPrice {
   id: number;
   name: string;
   price_cents: number;
@@ -756,7 +756,13 @@ export interface GuestFeedback {
   client_user_agent?: string | null;
 }
 
-export interface Product {
+export interface ScheduledMenuPrice {
+  effective_price_cents?: number;
+  regular_price_cents?: number;
+  price_refresh_after_ms?: number;
+}
+
+export interface Product extends ScheduledMenuPrice {
   id?: number;
   name: string;
   price_cents: number;
@@ -1613,6 +1619,7 @@ export interface OrderItemCreate {
   quantity: number;
   notes?: string;
   source?: string; // "tenant_product" or "product" to distinguish between TenantProduct and legacy Product
+  expected_base_price_cents?: number;
   /** Answers: string | number | string[] (multi choice) per question id */
   customization_answers?: Record<string, string | number | string[]>;
   line_modifiers?: OrderLineModifiers;
@@ -1788,7 +1795,7 @@ export interface TenantProductUpdate {
   available_until?: string | null;
 }
 
-export interface TenantProduct {
+export interface TenantProduct extends ScheduledMenuPrice {
   id?: number;
   tenant_id?: number;
   catalog_id: number;

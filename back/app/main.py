@@ -9501,7 +9501,7 @@ def _awaiting_prep_release(order: models.Order) -> bool:
 
 
 def _guard_frozen_paid_first_order(order: models.Order) -> None:
-    if order.payment_before_prep and (order.hitpay_checkout_started_at or _order_is_settled(order)):
+    if order.payment_before_prep and (order.hitpay_checkout_started_at or order.staff_terminal_checkout or _order_is_settled(order)):
         raise HTTPException(status_code=409, detail="This order is locked for payment. Reconcile it before editing.")
 
 
@@ -9509,7 +9509,10 @@ def _release_paid_first_order(session: Session, tenant: models.Tenant, order: mo
     """Called under the order row lock, in the same transaction as settlement."""
     if not _awaiting_prep_release(order):
         return
-    if order.requires_hitpay and (order.payment_method != "hitpay" or not order.hitpay_charge_id):
+    if order.requires_hitpay and not (
+        (order.payment_method == "hitpay" and order.hitpay_charge_id)
+        or (order.payment_method == "terminal" and order.staff_terminal_checkout and order.paid_by_user_id)
+    ):
         raise HTTPException(409, "HitPay must confirm this QR order before kitchen release.")
     if (
         not order.paid_at or order.deleted_at or not table or not table.is_active
@@ -12242,6 +12245,7 @@ def close_table(
     table_id: int,
     current_user: Annotated[models.User, Depends(require_permission(Permission.TABLE_ACTIVATE))],
     session: Session = Depends(get_session),
+    options: models.TableCloseOptions | None = None,
 ) -> dict:
     """
     Close a table session.
@@ -12283,7 +12287,10 @@ def close_table(
             _order_item_is_active(it) and it.status != models.OrderItemStatus.delivered
             for it in all_items
         ) and _order_is_settled(order):
-            raise HTTPException(status_code=409, detail="Mark the paid round served before closing this table.")
+            if not (options and options.confirm_served):
+                raise HTTPException(status_code=409, detail="Mark the paid round served before closing this table.")
+            if not has_permission(current_user, Permission.ORDER_UPDATE_STATUS):
+                raise HTTPException(403, "You do not have permission to mark this order served.")
 
         # If there is an active order with no active items, delete it so we don't keep empty orders.
         if order.id == table.active_order_id and active_count == 0:
@@ -13582,6 +13589,7 @@ def get_current_order(
             "status": computed_status.value,
             "payment_before_prep": active_order.payment_before_prep,
             "online_checkout_started": active_order.hitpay_checkout_started_at is not None,
+            "staff_terminal_checkout": active_order.staff_terminal_checkout,
             "notes": active_order.notes,
             "session_id": active_order.session_id,
             "customer_name": active_order.customer_name,
@@ -14973,6 +14981,7 @@ def list_orders(
             "requires_hitpay": order.requires_hitpay,
             "prep_released_at": order.prep_released_at.isoformat() if order.prep_released_at else None,
             "online_checkout_started": bool(order.hitpay_checkout_started_at),
+            "staff_terminal_checkout": order.staff_terminal_checkout,
             "staff_urgent": bool(getattr(order, "staff_urgent", False)),
             "items": order_items_json,
             "subtotal_cents": subtotal_cents,
@@ -15087,6 +15096,50 @@ def update_order_status(
     return {"status": "updated", "order_id": order.id, "new_status": order.status.value}
 
 
+@app.post("/orders/{order_id}/prepare-terminal-payment")
+def prepare_terminal_payment(
+    order_id: int,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_MARK_PAID))],
+    session: Session = Depends(get_session),
+) -> dict:
+    """Switch an active online draft to terminal before staff collect payment."""
+    order = session.exec(select(models.Order).where(
+        models.Order.id == order_id, models.Order.tenant_id == current_user.tenant_id,
+    ).with_for_update()).first()
+    if not order:
+        raise HTTPException(404, "Order not found.")
+    table = session.get(models.Table, order.table_id) if order.table_id else None
+    if (not _awaiting_prep_release(order) or _order_is_settled(order) or not table
+            or table.tenant_id != order.tenant_id or not table.is_active or table.active_order_id != order.id
+            or order.deleted_at or order.status == models.OrderStatus.cancelled
+            or not (order.requires_hitpay or order.hitpay_checkout_started_at or order.staff_terminal_checkout)):
+        raise HTTPException(409, "This bill cannot be switched to terminal payment.")
+    tenant = session.get(models.Tenant, order.tenant_id)
+    if not tenant:
+        raise HTTPException(404, "Restaurant not found.")
+    if order.hitpay_checkout_started_at:
+        if order.hitpay_checkout_superseded:
+            if not _try_close_retired_hitpay_link(order, tenant):
+                raise HTTPException(409, "Do not charge the terminal yet. HitPay hasn’t confirmed the old link is closed.")
+            _reset_hitpay_checkout(order)
+        else:
+            try:
+                _close_hitpay_before_draft_change(session, order, table)
+            except HTTPException as exc:
+                if isinstance(exc.detail, dict) and exc.detail.get("code") == "HITPAY_LINK_NOT_CLOSED":
+                    raise HTTPException(409, "Do not charge the terminal yet. The old HitPay link may still be payable.") from exc
+                raise
+    total_cents = calculate_order_totals(order.items, tenant=tenant, order=order).total_cents
+    if total_cents <= 0:
+        raise HTTPException(409, "This order has no amount due.")
+    order.staff_terminal_checkout = True
+    session.add(order)
+    session.commit()
+    logger.info("Staff switched order to terminal: tenant=%s order=%s staff=%s", current_user.tenant_id, order_id, current_user.id)
+    publish_order_update(order.tenant_id, {"type": "payment_method_changed", "order_id": order_id}, table_id=order.table_id)
+    return {"order_id": order_id, "total_cents": total_cents, "status": "terminal_ready"}
+
+
 @app.put("/orders/{order_id}/mark-paid")
 def mark_order_paid(
     order_id: int,
@@ -15110,17 +15163,23 @@ def mark_order_paid(
         raise HTTPException(status_code=400, detail="Order is already paid.")
     if order.status == models.OrderStatus.cancelled:
         raise HTTPException(status_code=400, detail="Cannot mark a cancelled order as paid.")
-    if order.requires_hitpay:
+    method = _normalize_order_payment_method(payment_data.payment_method)
+    if order.requires_hitpay and not order.staff_terminal_checkout:
         raise HTTPException(409, "This QR order must be paid through HitPay.")
     if order.payment_before_prep:
         if order.hitpay_checkout_started_at:
             raise HTTPException(status_code=409, detail="An online checkout is already in progress. Check it before collecting another payment.")
-        if _normalize_order_payment_method(payment_data.payment_method) not in {"cash", "terminal"}:
+        if method not in {"cash", "terminal"}:
             raise HTTPException(status_code=400, detail="Only cash or confirmed terminal payments can be recorded manually.")
     
     tenant = session.get(models.Tenant, current_user.tenant_id)
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
+    if order.staff_terminal_checkout and (
+        method != "terminal" or payment_data.expected_total_cents is None or not tenant
+        or payment_data.expected_total_cents != calculate_order_totals(order.items, tenant=tenant, order=order).total_cents
+    ):
+        raise HTTPException(409, "Record the confirmed terminal payment for the current bill total.")
     tip_pct, tip_amt = _resolve_tip_for_mark_paid(
         session, tenant, order_id, payment_data
     )
@@ -15130,7 +15189,7 @@ def mark_order_paid(
     order.status = models.OrderStatus.paid
     order.paid_at = datetime.now(timezone.utc)
     order.paid_by_user_id = current_user.id
-    order.payment_method = _normalize_order_payment_method(payment_data.payment_method)
+    order.payment_method = method
     order.tip_percent_applied = tip_pct
     order.tip_amount_cents = tip_amt if tip_amt else None
     order.tip_attributed_user_id = _effective_waiter_for_tip(session, order)
@@ -17063,7 +17122,7 @@ def _require_customer_draft_access(table: models.Table, order: models.Order, qr_
         raise HTTPException(403, "Scan your table QR again to edit this order.")
     if (order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id
             or order.deleted_at or order.status == models.OrderStatus.cancelled
-            or not _awaiting_prep_release(order) or _order_is_settled(order)):
+            or order.staff_terminal_checkout or not _awaiting_prep_release(order) or _order_is_settled(order)):
         raise HTTPException(409, "This order is no longer editable.")
 
 
@@ -17082,7 +17141,7 @@ def _close_hitpay_before_draft_change(session: Session, order: models.Order, tab
     """With the order locked, close its old amount at HitPay before saving edits."""
     if not order.payment_before_prep:
         return
-    if (_order_is_settled(order) or not _awaiting_prep_release(order) or order.deleted_at
+    if (_order_is_settled(order) or not _awaiting_prep_release(order) or order.deleted_at or order.staff_terminal_checkout
             or order.status == models.OrderStatus.cancelled or not table or not table.is_active
             or table.active_order_id != order.id or table.tenant_id != order.tenant_id):
         raise HTTPException(409, "This order is no longer editable.")
@@ -17285,6 +17344,8 @@ def create_hitpay_payment_request(
             raise HTTPException(status_code=403, detail="Scan your table QR again to start checkout.")
         if order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id or order.deleted_at or order.status == models.OrderStatus.cancelled:
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
+        if order.staff_terminal_checkout:
+            raise HTTPException(409, "Staff switched this bill to terminal payment. Do not pay online.")
         if order.hitpay_checkout_superseded:
             # A retry must not hold the lock while HitPay is being contacted:
             # it must remain possible to remove another item or cancel.
@@ -17292,7 +17353,8 @@ def create_hitpay_payment_request(
             _close_cancelled_hitpay_link(order_id)
             order = session.get(models.Order, order_id, populate_existing=True, with_for_update=True)
             session.refresh(table)
-            if order.status == models.OrderStatus.cancelled or order.deleted_at or _order_is_settled(order) or not table.is_active or table.active_order_id != order.id:
+            if (order.status == models.OrderStatus.cancelled or order.deleted_at or _order_is_settled(order)
+                    or order.staff_terminal_checkout or not table.is_active or table.active_order_id != order.id):
                 raise HTTPException(409, "This round is no longer active for payment.")
             if order.hitpay_checkout_superseded:
                 raise _retired_hitpay_checkout_pending()

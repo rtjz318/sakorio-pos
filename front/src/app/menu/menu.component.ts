@@ -41,6 +41,7 @@ interface PlacedOrder {
   status: string;
   paymentBeforePrep?: boolean;
   onlineCheckoutStarted?: boolean;
+  staffTerminalCheckout?: boolean;
 }
 
 interface MenuCategoryGroup {
@@ -564,6 +565,9 @@ export class MenuComponent implements OnInit, OnDestroy {
           this.loadStoredOrders();
         } else if (data.type === 'customer_online_payment_changed') {
           this.customerOnlinePaymentEnabled.set(data.enabled === true);
+        } else if (data.type === 'payment_method_changed') {
+          this.showPaymentOptions.set(false);
+          this.loadStoredOrders();
         } else if (data.type === 'item_removed' || data.type === 'item_updated' || data.type === 'order_cancelled' || data.type === 'items_added' || data.type === 'new_order') {
           this.audio.playCustomerOrderChange();
           this.loadStoredOrders();
@@ -1360,6 +1364,7 @@ export class MenuComponent implements OnInit, OnDestroy {
             status: response.order.status,
             paymentBeforePrep: !!response.order.payment_before_prep,
             onlineCheckoutStarted: !!response.order.online_checkout_started,
+            staffTerminalCheckout: !!response.order.staff_terminal_checkout,
           };
           this.placedOrders.set([order]);
           if (order.paymentBeforePrep) this.paymentBeforePrep.set(true);
@@ -1396,7 +1401,7 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   canCancelOrder(order: PlacedOrder): boolean {
     // Can cancel if order is pending and has no items in preparing/ready/delivered status
-    if (order.status === 'paid' || order.status === 'completed' || order.status === 'cancelled') {
+    if (order.staffTerminalCheckout || order.status === 'paid' || order.status === 'completed' || order.status === 'cancelled') {
       return false;
     }
     // Check if any items are being prepared, ready, or delivered

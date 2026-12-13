@@ -981,6 +981,7 @@ class Order(TenantMixin, table=True):
     hitpay_checkout_url: str | None = None
     hitpay_checkout_reference: str | None = None
     hitpay_checkout_superseded: bool = False
+    staff_terminal_checkout: bool = False
     hitpay_expected_cents: int | None = None
     hitpay_expected_currency: str | None = None
     hitpay_charge_id: str | None = None
@@ -1475,11 +1476,16 @@ class OrderItemCancel(SQLModel):
 
 class OrderMarkPaid(SQLModel):
     payment_method: str = "cash"  # 'cash', 'terminal', 'hitpay', etc.
+    expected_total_cents: int | None = None
     tip_percent: int | None = None  # 0 or omitted = no tip; otherwise must be in tenant tip_preset_percents
     # When tenant tip_entry_mode is "overpayment": required explicit tip in cents (0 = no tip)
     tip_amount_cents: int | None = None
     # Optional: amount charged on card/terminal (cents); must be >= subtotal + tip when set
     amount_paid_cents: int | None = None
+
+
+class TableCloseOptions(SQLModel):
+    confirm_served: bool = False
 
 
 class OrderBillingCustomerSet(SQLModel):

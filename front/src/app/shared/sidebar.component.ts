@@ -18,7 +18,7 @@ import { StaffLayoutService } from '../services/staff-layout.service';
   template: `
     <div class="layout" [class.sidebar-open]="sidebarOpen()" [class.layout--nav-collapsed]="staffLayout.sidebarCollapsed()">
       <header class="mobile-header">
-        <button class="menu-toggle" (click)="toggleSidebar()">
+        <button type="button" class="menu-toggle" aria-label="Navigation menu" [attr.aria-expanded]="sidebarOpen()" (click)="toggleSidebar()">
           <span></span>
           <span></span>
           <span></span>

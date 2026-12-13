@@ -1429,6 +1429,7 @@ export interface Order {
   payment_before_prep?: boolean;
   prep_released_at?: string | null;
   online_checkout_started?: boolean;
+  staff_terminal_checkout?: boolean;
   requires_hitpay?: boolean;
   table_name: string;
   table_id?: number | null;
@@ -2526,8 +2527,8 @@ export class ApiService {
     return this.http.post<TableActivateResponse>(`${this.apiUrl}/tables/${tableId}/activate`, {});
   }
 
-  closeTable(tableId: number): Observable<TableCloseResponse> {
-    return this.http.post<TableCloseResponse>(`${this.apiUrl}/tables/${tableId}/close`, {});
+  closeTable(tableId: number, confirmServed = false): Observable<TableCloseResponse> {
+    return this.http.post<TableCloseResponse>(`${this.apiUrl}/tables/${tableId}/close`, { confirm_served: confirmServed });
   }
 
   releaseEmptyTable(tableId: number): Observable<TableCloseResponse> {
@@ -2626,6 +2627,12 @@ export class ApiService {
   }
 
   // Restaurant staff endpoints
+  prepareTerminalPayment(orderId: number): Observable<{ order_id: number; total_cents: number; status: 'terminal_ready' }> {
+    return this.http.post<{ order_id: number; total_cents: number; status: 'terminal_ready' }>(
+      `${this.apiUrl}/orders/${orderId}/prepare-terminal-payment`, {},
+    );
+  }
+
   markOrderPaid(
     orderId: number,
     paymentMethod: string,
@@ -2633,6 +2640,7 @@ export class ApiService {
       tipPercent?: number | null;
       tipAmountCents?: number | null;
       amountPaidCents?: number | null;
+      expectedTotalCents?: number;
       tipEntryMode?: 'preset' | 'overpayment';
     }
   ): Observable<any> {
@@ -2641,7 +2649,9 @@ export class ApiService {
       tip_percent?: number;
       tip_amount_cents?: number;
       amount_paid_cents?: number;
+      expected_total_cents?: number;
     } = { payment_method: paymentMethod };
+    if (opts?.expectedTotalCents != null) body.expected_total_cents = opts.expectedTotalCents;
     const mode = opts?.tipEntryMode ?? 'preset';
     if (mode === 'overpayment') {
       const t = opts?.tipAmountCents != null ? Math.max(0, Math.floor(opts.tipAmountCents)) : 0;

@@ -324,7 +324,7 @@ async function verifyStaffPaymentReturn(browser) {
     assert.equal(route.request().postDataJSON().check_only, undefined);
     retries++;
     return retries === 1
-      ? route.fulfill({ status: 409, json: { detail: 'Payment status unknown' } })
+      ? route.fulfill({ status: 409, json: { detail: 'HitPay payment not confirmed.' } })
       : route.fulfill({ json: { status: 'payable', checkout_url: hosted, order_id: 41 } });
   });
   await page.goto(new URL('/pos?tableId=9&orderId=41&paymentReturn=hitpay&status=pending', base).href);
@@ -333,7 +333,8 @@ async function verifyStaffPaymentReturn(browser) {
   await retry.waitFor();
   assert.equal(confirmationCalls, 0);
   assert.equal(await drawer.getByText(/HitPay needs attention|Do not close the table/).count(), 0);
-  assert.equal(await drawer.getByRole('button', { name: /Check HitPay status|Use terminal|Counter cash|Close table/ }).count(), 0);
+  assert.equal(await drawer.getByRole('button', { name: /Check HitPay status|Counter cash|Close table/ }).count(), 0);
+  await drawer.getByRole('button', { name: 'Use terminal instead' }).waitFor();
   await retry.click();
   await drawer.getByRole('alert').filter({ hasText: 'HitPay payment not confirmed' }).waitFor();
   await drawer.getByRole('button', { name: 'Back to tables' }).click();
@@ -382,6 +383,70 @@ async function verifyStaffPaymentReturn(browser) {
   await page.close();
 }
 
+async function verifyStaffTerminalAndNavigation(browser) {
+  const page = await pageFor(browser, { width: 390, height: 844 });
+  let bill = pendingBill;
+  let active = true;
+  let terminalAttempts = 0;
+  let terminalPayments = 0;
+  let closes = 0;
+  await page.route('**/api/tables/with-status', route => route.fulfill({ json: [{
+    ...table, is_active: active, active_order_id: active ? 41 : null,
+  }, otherTable] }));
+  await page.route('**/api/orders', route => route.fulfill({ json: [bill] }));
+  await page.route('**/api/orders/41/prepare-terminal-payment', route => {
+    if (++terminalAttempts === 1) return route.fulfill({ status: 409, json: { detail: 'Do not charge the terminal yet.' } });
+    bill = { ...bill, staff_terminal_checkout: true, online_checkout_started: false };
+    return route.fulfill({ json: { status: 'terminal_ready', total_cents: 719, order_id: 41 } });
+  });
+  await page.route('**/api/orders/41/mark-paid', route => {
+    terminalPayments++;
+    assert.deepEqual(route.request().postDataJSON(), { payment_method: 'card_terminal', expected_total_cents: 719 });
+    bill = { ...bill, status: 'paid', payment_method: 'terminal', paid_at: new Date().toISOString() };
+    return route.fulfill({ json: { status: 'paid' } });
+  });
+  await page.route('**/api/tables/9/close', route => {
+    closes++;
+    assert.deepEqual(route.request().postDataJSON(), { confirm_served: true });
+    active = false;
+    return route.fulfill({ json: { id: 9, is_active: false } });
+  });
+  const pos = new URL('/pos?tableId=9&orderId=41', base).href;
+  await page.goto(pos);
+  const drawer = page.locator('.pos-service-drawer');
+  const terminal = drawer.getByRole('button', { name: 'Use terminal instead' });
+  await drawer.getByRole('button', { name: /^Bill \/ Pay/ }).click();
+  await terminal.click();
+  await drawer.getByRole('alert').filter({ hasText: 'Do not charge the terminal yet' }).waitFor();
+  assert.equal(terminalPayments, 0);
+  const nav = page.getByRole('button', { name: 'Navigation menu' });
+  const sidebar = page.locator('aside.sidebar');
+  await nav.click();
+  const settingsLink = sidebar.getByRole('link', { name: 'Settings' });
+  await settingsLink.click();
+  await page.waitForURL('**/settings');
+  await page.goto(pos);
+  await drawer.getByRole('button', { name: /^Bill \/ Pay/ }).click();
+  await terminal.click();
+  const record = drawer.getByRole('button', { name: /Record terminal payment/ });
+  await record.waitFor();
+  assert.equal(await drawer.getByRole('button', { name: /Reopen HitPay link/ }).count(), 0);
+  assert.equal(terminalPayments, 0);
+  page.once('dialog', dialog => dialog.dismiss());
+  await record.click();
+  assert.equal(terminalPayments, 0);
+  page.once('dialog', dialog => dialog.accept());
+  await record.click();
+  await drawer.getByText(/Terminal settled/).waitFor();
+  assert.equal(terminalPayments, 1);
+  await drawer.locator('header').getByRole('button', { name: 'Close table' }).click();
+  await page.getByRole('button', { name: 'Mark served and close table' }).click();
+  await drawer.waitFor({ state: 'detached' });
+  assert.equal(closes, 1);
+  console.log('PASS UX-S08 staff: terminal fallback, Settings navigation, confirmed terminal payment, and close served table');
+  await page.close();
+}
+
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
@@ -395,5 +460,6 @@ async function verifyStaffPaymentReturn(browser) {
     await verifyCustomerCancellation(browser);
     await verifyUnavailableCustomerTable(browser);
     await verifyStaffPaymentReturn(browser);
+    await verifyStaffTerminalAndNavigation(browser);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

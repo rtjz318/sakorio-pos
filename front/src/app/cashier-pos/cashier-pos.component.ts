@@ -17,6 +17,7 @@ import {
   TenantSettings,
 } from '../services/api.service';
 import { getCustomerPublicOrigin } from '../shared/host-portal.util';
+import { StaffLayoutService } from '../services/staff-layout.service';
 import { SidebarComponent } from '../shared/sidebar.component';
 import { StaffPosToolbarComponent } from '../shared/staff-pos-toolbar.component';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
@@ -1190,11 +1191,10 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
         @if (tableWorkspaceOpen()) {
           @if (effectiveCheckoutTable(); as serviceTable) {
-            <div class="pos-service-overlay" (click)="closeTableWorkspace()">
+            <div class="pos-service-overlay" [class.pos-service-overlay--nav-collapsed]="staffLayout.sidebarCollapsed()" (click)="closeTableWorkspace()">
               <section
                 class="pos-service-drawer"
                 (click)="$event.stopPropagation()"
-                aria-modal="true"
                 role="dialog"
                 aria-label="POS table service">
                 <header class="pos-service-header">
@@ -1580,6 +1580,14 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         }
                       </div>
                       }
+                      @if (terminalFallbackAvailable()) {
+                        <button type="button" class="btn btn-secondary btn-sm" (click)="switchBillToTerminal()" [disabled]="processingCheckout()">
+                          Use terminal instead
+                        </button>
+                      }
+                      @if (payableLiveBillOrder()?.staff_terminal_checkout) {
+                        <p role="status">Charge {{ checkoutSummaryTotalCopy() }} on the terminal. Record payment only after the terminal approves it.</p>
+                      }
                       <div class="pos-service-paybar">
                         <div>
                           <span>{{ billUsesHitPayOnly() ? ('TABLES.PAYMENT_UNPAID' | translate) : 'Selected method' }}</span>
@@ -1687,6 +1695,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                 This resets the table for the next guest, ends the current QR ordering session,
                 and moves this table's current bill into History.
               </p>
+              @if (closeNeedsServedConfirmation(tableToClear)) {
+                <p>Confirm only after all paid items have been served. This will also mark them served.</p>
+              }
             } @else {
               <p>
                 This ends the empty table’s QR ordering session and returns it to Available.
@@ -1708,8 +1719,14 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
               <button type="button" class="btn btn-secondary" (click)="cancelClearTable()" [disabled]="pendingTableId() === tableToClear.id">
                 Keep table open
               </button>
-              <button type="button" class="btn btn-primary" (click)="confirmClearTable()" [disabled]="pendingTableId() === tableToClear.id">
-                {{ (pendingTableId() === tableToClear.id ? 'COMMON.LOADING' : 'TABLES.CLOSE_TABLE') | translate }}
+              <button type="button" class="btn btn-primary" (click)="confirmClearTable(closeNeedsServedConfirmation(tableToClear))" [disabled]="pendingTableId() === tableToClear.id">
+                @if (pendingTableId() === tableToClear.id) {
+                  {{ 'COMMON.LOADING' | translate }}
+                } @else if (closeNeedsServedConfirmation(tableToClear)) {
+                  Mark served and close table
+                } @else {
+                  {{ 'TABLES.CLOSE_TABLE' | translate }}
+                }
               </button>
             </div>
           </section>
@@ -2085,8 +2102,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
     .pos-service-overlay {
       position: fixed;
-      inset: 0;
-      z-index: 120;
+      inset: 0 0 0 240px;
+      z-index: 95;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -2095,9 +2112,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       backdrop-filter: blur(4px);
     }
 
+    .pos-service-overlay--nav-collapsed { inset: 56px 0 0; }
+
     .pos-service-drawer {
-      width: min(76rem, calc(100vw - 1rem));
-      height: min(54rem, calc(100dvh - 1rem));
+      width: min(76rem, 100%);
+      height: min(54rem, 100%);
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -5364,8 +5383,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       }
 
       .pos-service-drawer {
-        width: 100vw;
-        height: 100dvh;
+        width: 100%;
+        height: 100%;
         border-radius: 0;
         border-inline: 0;
       }
@@ -5410,6 +5429,15 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
         min-width: 0;
         text-align: left;
       }
+    }
+
+    @media (max-width: 599px) {
+      .pos-service-overlay { inset: 56px 0 0; }
+    }
+
+    @media (max-height: 500px) {
+      .pos-service-header, .pos-service-tabs { padding-block: 0.28rem; }
+      .pos-service-cart-title, .pos-service-cart-footer { padding-block: 0.3rem; }
     }
 
     @media (max-width: 680px) {
@@ -6086,6 +6114,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 })
 export class CashierPosComponent {
   private api = inject(ApiService);
+  staffLayout = inject(StaffLayoutService);
   private route = inject(ActivatedRoute);
   private router = inject(Router);
   private destroyRef = inject(DestroyRef);
@@ -6547,7 +6576,12 @@ export class CashierPosComponent {
   showQueuePanel = computed(() => false);
   qrOrderRequiresHitPay = computed(() => !!this.payableLiveBillOrder()?.requires_hitpay);
   billUsesHitPayOnly = computed(() => this.qrOrderRequiresHitPay() || !!this.payableLiveBillOrder()?.online_checkout_started);
+  terminalFallbackAvailable = computed(() => {
+    const bill = this.payableLiveBillOrder();
+    return !!bill?.payment_before_prep && !bill.staff_terminal_checkout && this.billUsesHitPayOnly() && !this.cartItemCount();
+  });
   primaryCheckoutMode = computed<PosSettlementMode>(() => {
+    if (this.payableLiveBillOrder()?.staff_terminal_checkout) return 'card_terminal';
     if (this.billUsesHitPayOnly()) return 'hitpay';
     const mode = this.selectedSettlementMode();
     if (mode === 'hitpay' && !this.hitPayConfigured()) {
@@ -6569,7 +6603,7 @@ export class CashierPosComponent {
   canSubmitCart = computed(() =>
     !!this.effectiveCheckoutTable() &&
     this.hasCheckoutWork() &&
-    (!this.billUsesHitPayOnly() || this.hitPayConfigured() || !!this.payableLiveBillOrder()?.online_checkout_started) &&
+    (!this.billUsesHitPayOnly() || this.hitPayConfigured() || !!this.payableLiveBillOrder()?.online_checkout_started || !!this.payableLiveBillOrder()?.staff_terminal_checkout) &&
     !(this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) &&
     (!this.payableLiveBillOrder()?.online_checkout_started ||
       (this.primaryCheckoutMode() === 'hitpay' && this.cartItemCount() === 0)) &&
@@ -6587,6 +6621,7 @@ export class CashierPosComponent {
 
   checkoutPrimaryActionText(): string {
     const amount = this.checkoutSummaryTotalCopy();
+    if (this.payableLiveBillOrder()?.staff_terminal_checkout) return `Record terminal payment - ${amount}`;
     if (this.payableLiveBillOrder()?.online_checkout_started) return `Reopen HitPay link - ${amount}`;
     if (this.paymentBeforePrep() || this.payableLiveBillOrder()?.payment_before_prep) {
       switch (this.primaryCheckoutMode()) {
@@ -8142,6 +8177,27 @@ export class CashierPosComponent {
     return false;
   }
 
+  async switchBillToTerminal(): Promise<void> {
+    const bill = this.payableLiveBillOrder();
+    const tableId = this.effectiveCheckoutTable()?.id;
+    if (!bill || tableId == null || !this.terminalFallbackAvailable() || this.processingCheckout()) return;
+    this.processingCheckout.set(true);
+    this.error.set(null);
+    try {
+      await firstValueFrom(this.api.prepareTerminalPayment(bill.id));
+      this.orders.update(orders => orders.map(order => order.id === bill.id
+        ? { ...order, staff_terminal_checkout: true, online_checkout_started: false } : order));
+      await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+    } catch (err) {
+      const message = this.getErrorMessage(err, 'Unable to switch to terminal. Do not charge the terminal yet.');
+      if (this.isViewingTable(tableId)) this.error.set(message);
+      else this.notice.set(message);
+      void this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+    } finally {
+      this.processingCheckout.set(false);
+    }
+  }
+
   async submitCart(mode: PosCheckoutMode, refreshHitPayLink = false): Promise<void> {
     if (this.processingCheckout()) return;
     const table = this.cartBoundTable() || this.effectiveCheckoutTable();
@@ -8153,7 +8209,8 @@ export class CashierPosComponent {
     const liveBill = this.payableLiveBillOrder();
     const hasCartLines = this.cartLines().length > 0;
     const checkoutAmountCents = this.checkoutAmountCents();
-    if (liveBill?.requires_hitpay && mode !== 'hitpay') {
+    const terminalFallback = mode === 'card_terminal' && !!liveBill?.staff_terminal_checkout;
+    if (liveBill?.requires_hitpay && mode !== 'hitpay' && !terminalFallback) {
       this.error.set('This QR order must be paid through HitPay.');
       return;
     }
@@ -8169,6 +8226,7 @@ export class CashierPosComponent {
       this.error.set('Add at least one item before payment.');
       return;
     }
+    if (terminalFallback && !window.confirm(`Has the terminal approved ${this.formatPrice(checkoutAmountCents)}?`)) return;
 
     let hitPayCheckoutWindow: Window | null = null;
     if (mode === 'hitpay' && typeof window !== 'undefined') {
@@ -8220,7 +8278,7 @@ export class CashierPosComponent {
       }
 
       if (mode === 'cash' || mode === 'card_terminal') {
-        await firstValueFrom(this.api.markOrderPaid(orderId, mode));
+        await firstValueFrom(this.api.markOrderPaid(orderId, mode, terminalFallback ? { expectedTotalCents: checkoutAmountCents } : undefined));
         this.applyPaidOrderLocally(orderId, tableId, mode);
         if (this.isViewingTable(tableId)) this.selectSavedOrder(tableId, orderId);
         this.lastCheckoutOutcome.set({
@@ -8274,15 +8332,15 @@ export class CashierPosComponent {
         hitPayCheckoutWindow.close();
       }
       if (isMenuPriceChanged(err)) await this.refreshDraftPrices();
-      if (this.paymentBeforePrep()) {
-        await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
-      }
       if (mode === 'hitpay') {
-        const message = `${table.name}: HitPay payment not confirmed.`;
+        const message = `${table.name}: ${this.getErrorMessage(err, 'HitPay payment not confirmed.')}`;
         if (this.isViewingTable(tableId)) this.error.set(message);
         else this.notice.set(message);
       } else {
         this.error.set(this.getRecoverableCashierErrorMessage(err, 'Unable to complete the cashier action.'));
+      }
+      if (this.paymentBeforePrep()) {
+        void this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
       }
     } finally {
       this.processingCheckout.set(false);
@@ -8618,6 +8676,12 @@ export class CashierPosComponent {
     return paymentState === 'paid' || current.some(order => this.isPaid(order));
   }
 
+  closeNeedsServedConfirmation(table: CanvasTable): boolean {
+    return this.ordersForCurrentVisit(table).some(order => order.payment_before_prep && this.isPaid(order)
+      && order.items.some(item => !item.removed_by_customer && item.removed_by_user_id == null
+        && item.status !== 'cancelled' && item.status !== 'delivered'));
+  }
+
   paidTableNeedsClose(table: CanvasTable | null | undefined): boolean {
     if (this.paymentBeforePrep() || (table && this.tableCurrentOrder(table)?.payment_before_prep)) {
       return false;
@@ -8676,7 +8740,7 @@ export class CashierPosComponent {
     this.pendingClearTable.set(null);
   }
 
-  async confirmClearTable(): Promise<void> {
+  async confirmClearTable(confirmServed = false): Promise<void> {
     const tableToClear = this.pendingClearTable();
     if (!tableToClear?.id || this.pendingTableId() != null || this.processingCheckout()) {
       return;
@@ -8701,7 +8765,7 @@ export class CashierPosComponent {
 
     try {
       await firstValueFrom(
-        releasingEmptyTable ? this.api.releaseEmptyTable(tableId) : this.api.closeTable(tableId),
+        releasingEmptyTable ? this.api.releaseEmptyTable(tableId) : this.api.closeTable(tableId, confirmServed),
       );
       const reservationFinishedCopy = table.seated_reservation
         ? ` Linked reservation #${table.seated_reservation.reservation_id} was finished.`
@@ -8712,6 +8776,7 @@ export class CashierPosComponent {
           : `${table.name} is clear and ready for the next cashier bill.${reservationFinishedCopy}`,
       );
       if (this.selectedTableId() === tableId) {
+        this.tableWorkspaceOpen.set(false);
         this.selectedTableId.set(null);
         this.selectedOrderId.set(null);
         this.syncSelectionToQuery(null, null);

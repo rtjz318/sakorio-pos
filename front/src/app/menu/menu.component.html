@@ -244,6 +244,8 @@
               </svg>
               <span>{{ 'PAYMENTS.PAID' | translate }}</span>
             </div>
+            } @else if (order.staffTerminalCheckout) {
+            <span role="status">Staff are handling payment for this order.</span>
             } @else {
             @if (canCancelOrder(order)) {
             <button class="btn-cancel-order" (click)="cancelOrder(order.id)" [disabled]="paymentRequestSending()">

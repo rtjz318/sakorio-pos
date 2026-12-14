@@ -9507,6 +9507,11 @@ def _awaiting_prep_release(order: models.Order) -> bool:
     return order.payment_before_prep and order.prep_released_at is None
 
 
+def _counter_payment_requested(order: models.Order) -> bool:
+    return bool(order.payment_before_prep and not order.requires_hitpay
+                and order.bill_requested_at and order.payment_method == "terminal")
+
+
 def _guard_frozen_paid_first_order(order: models.Order) -> None:
     if order.payment_before_prep and (order.hitpay_checkout_started_at or order.staff_terminal_checkout or _order_is_settled(order)):
         raise HTTPException(status_code=409, detail="This order is locked for payment. Reconcile it before editing.")
@@ -13595,6 +13600,7 @@ def get_current_order(
             "id": active_order.id,
             "status": computed_status.value,
             "payment_before_prep": active_order.payment_before_prep,
+            "counter_payment_requested": _counter_payment_requested(active_order),
             "online_checkout_started": bool(active_order.hitpay_checkout_started_at and not active_order.staff_terminal_checkout),
             "staff_terminal_checkout": active_order.staff_terminal_checkout,
             "notes": active_order.notes,
@@ -13854,9 +13860,8 @@ def _create_table_order(
         raise HTTPException(status_code=404, detail="Restaurant not found")
     paid_first = _paid_first_enabled(tenant)
     requires_hitpay = paid_first and not from_staff_pos
-    if requires_hitpay and (
-        not tenant.customer_online_payment_enabled or not _tenant_hitpay_api_key(tenant)
-        or not _tenant_hitpay_webhook_salt(tenant)
+    if requires_hitpay and tenant.customer_online_payment_enabled and (
+        not _tenant_hitpay_api_key(tenant) or not _tenant_hitpay_webhook_salt(tenant)
     ):
         raise HTTPException(status_code=403, detail="Online ordering is unavailable. No order was placed.")
 
@@ -14384,7 +14389,7 @@ def request_payment(
     Marks the bill as requested and notifies staff without asking a waiter to visit.
     """
     table = session.exec(
-        select(models.Table).where(models.Table.token == table_token)
+        select(models.Table).where(models.Table.token == table_token).with_for_update()
     ).first()
 
     if not table:
@@ -14412,18 +14417,14 @@ def request_payment(
     if not table.is_active:
         raise HTTPException(status_code=403, detail="Table is not active.")
 
-    order = session.get(models.Order, order_id)
-    if not order or order.table_id != table.id:
+    order = session.get(models.Order, order_id, with_for_update=True, populate_existing=True)
+    if not order or order.table_id != table.id or order.tenant_id != table.tenant_id or order.deleted_at:
         raise HTTPException(status_code=404, detail="Order not found for this table.")
 
-    if order.payment_before_prep or _paid_first_enabled(session.get(models.Tenant, table.tenant_id)):
-        raise HTTPException(status_code=409, detail="Pay at cashier is unavailable for QR orders. Use online checkout.")
-
-    if order.status == models.OrderStatus.paid:
+    if _order_is_settled(order):
         raise HTTPException(status_code=400, detail="Order is already paid.")
-
-    if order.bill_requested_at is None:
-        order.bill_requested_at = datetime.now(timezone.utc)
+    if not _is_order_in_current_table_session(order, table):
+        raise HTTPException(status_code=409, detail="This order is no longer active for payment.")
 
     normalized_payment_method = _normalize_order_payment_method(payment_request.payment_method)
     if normalized_payment_method != "terminal":
@@ -14431,11 +14432,32 @@ def request_payment(
             status_code=400,
             detail="Customer payment requests only support terminal. Use HitPay online checkout for online payment.",
         )
+    tenant = session.get(models.Tenant, table.tenant_id)
+    if order.payment_before_prep or _paid_first_enabled(tenant):
+        if not _awaiting_prep_release(order) or table.active_order_id != order.id or order.staff_terminal_checkout:
+            raise HTTPException(status_code=409, detail="This round is not active for counter payment.")
+        if _counter_payment_requested(order):
+            return {"status": "payment_requested", "order_id": order.id, "payment_method": "terminal"}
+        if not tenant or tenant.customer_online_payment_enabled:
+            raise HTTPException(status_code=409, detail="Use HitPay when online checkout is on.")
+        if (order.hitpay_checkout_started_at or order.hitpay_payment_request_id or session.exec(
+            select(models.RetiredHitPayCheckout.reference)
+            .where(models.RetiredHitPayCheckout.order_id == order.id).limit(1)
+        ).first()):
+            raise HTTPException(status_code=409, detail="This bill has a prior HitPay attempt. Ask staff to check it before paying at the counter.")
+        order.requires_hitpay = False
+
+    if order.bill_requested_at is None:
+        order.bill_requested_at = datetime.now(timezone.utc)
     order.payment_method = normalized_payment_method
 
     # Append customer message to notes if provided
     if payment_request.message:
         order.notes = f"{order.notes or ''}\n[CUSTOMER NOTE] {payment_request.message}".strip()
+
+    if order.payment_before_prep:
+        if enqueue_customer_receipt(session, tenant=tenant, table=table, order=order, unpaid_bill=True) is None:
+            raise HTTPException(status_code=409, detail="There are no items to bill.")
 
     session.commit()
     session.refresh(order)
@@ -14986,6 +15008,7 @@ def list_orders(
             "payment_method": order.payment_method,
             "payment_before_prep": order.payment_before_prep,
             "requires_hitpay": order.requires_hitpay,
+            "counter_payment_requested": _counter_payment_requested(order),
             "prep_released_at": order.prep_released_at.isoformat() if order.prep_released_at else None,
             "online_checkout_started": bool(order.hitpay_checkout_started_at and not order.staff_terminal_checkout),
             "staff_terminal_checkout": order.staff_terminal_checkout,
@@ -17433,6 +17456,10 @@ def create_hitpay_payment_request(
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
         if order.staff_terminal_checkout:
             raise HTTPException(409, "Staff switched this bill to terminal payment. Do not pay online.")
+        if _counter_payment_requested(order):
+            if check_only:
+                return {"status": "not_started", "order_id": order.id}
+            raise HTTPException(409, "This bill is awaiting payment at the counter.")
         if order.hitpay_checkout_started_at and not order.hitpay_checkout_superseded:
             stored_url = _hitpay_hosted_checkout_url(order.hitpay_checkout_url, _hitpay_mode(tenant))
             if not check_only and not (payment_request and payment_request.refresh_link) and order.hitpay_payment_request_id and stored_url:

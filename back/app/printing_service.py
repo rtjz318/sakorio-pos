@@ -174,12 +174,14 @@ def enqueue_customer_receipt(
     tenant: models.Tenant,
     table: models.Table | None,
     order: models.Order,
+    unpaid_bill: bool = False,
 ) -> models.PrintJob | None:
-    """Create one idempotent customer receipt when an order becomes paid."""
+    """Queue one unpaid bill and one paid receipt at most, on the customer printer route."""
     if order.id is None:
         return None
 
-    dedupe_key = f"order:{order.id}:customer-receipt"
+    kind = "customer-unpaid-bill" if unpaid_bill else "customer-receipt"
+    dedupe_key = f"order:{order.id}:{kind}"
     existing = session.exec(
         select(models.PrintJob).where(
             models.PrintJob.tenant_id == tenant.id,
@@ -203,7 +205,8 @@ def enqueue_customer_receipt(
         return None
 
     totals = calculate_order_totals(active_items, tenant=tenant, order=order)
-    paid_at = order.paid_at or datetime.now(timezone.utc)
+    currency = (tenant.currency_code or "SGD").upper()
+    submitted_at = (order.bill_requested_at if unpaid_bill else order.paid_at) or datetime.now(timezone.utc)
     job = models.PrintJob(
         tenant_id=tenant.id,
         order_id=order.id,
@@ -212,16 +215,19 @@ def enqueue_customer_receipt(
         dedupe_key=dedupe_key,
         payload=validate_receipt_payload(
             {
-                "receipt_type": "CUSTOMER RECEIPT",
+                "receipt_type": "UNPAID BILL" if unpaid_bill else "CUSTOMER RECEIPT",
                 "tenant_name": tenant.name,
-                "station_name": "Customer Copy",
+                # Older tablet builds print the heading and station line even when
+                # they do not know the unpaid bill format. Keep the amount visible.
+                "station_name": (f"AMOUNT DUE: {currency} {totals.total_cents // 100}.{totals.total_cents % 100:02d}"
+                                 if unpaid_bill else "Customer Copy"),
                 "order_id": order.id,
                 "table_name": table.name if table else "Counter",
                 "customer_name": order.customer_name,
                 "order_notes": order.notes,
-                "submitted_at": paid_at.isoformat(),
-                "payment_method": order.payment_method,
-                "currency_code": (tenant.currency_code or "SGD").upper(),
+                "submitted_at": submitted_at.isoformat(),
+                "payment_method": None if unpaid_bill else order.payment_method,
+                "currency_code": currency,
                 "subtotal_cents": totals.subtotal_cents,
                 "service_charge_percent": totals.service_charge_percent,
                 "service_charge_cents": totals.service_charge_cents,

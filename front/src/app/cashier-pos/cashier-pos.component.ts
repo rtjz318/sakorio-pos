@@ -4,7 +4,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { TranslatePipe } from '@ngx-translate/core';
-import { catchError, forkJoin, firstValueFrom, of, timeout } from 'rxjs';
+import { auditTime, catchError, filter, forkJoin, firstValueFrom, of, timeout } from 'rxjs';
 import {
   ApiService,
   CanvasTable,
@@ -126,7 +126,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   <span class="micro-label">Customer online payment</span>
                   <strong>{{ customerOnlinePaymentEnabled() ? 'On' : 'Off' }}</strong>
                   <small>
-                    {{ customerOnlinePaymentEnabled() ? 'Available to QR guests' : paymentBeforePrep() ? 'QR checkout paused' : 'Pay at cashier' }}
+                    {{ customerOnlinePaymentEnabled() ? 'Available to QR guests' : ('PAYMENTS.PAY_AT_CASHIER' | translate) }}
                   </small>
                 </div>
                 <button
@@ -970,7 +970,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       <strong>Use terminal</strong>
                       <small>Machine confirmed</small>
                   </button>
-                  @if (hitPayConfigured()) {
+                  @if (hitPayConfigured() && !payableLiveBillOrder()?.counter_payment_requested) {
                     <button
                       type="button"
                       class="mode-card"
@@ -984,11 +984,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   }
                 </div>
                 <p class="settlement-policy-note">
-                  @if (paymentBeforePrep()) {
-                    QR orders are HitPay only. Cash and terminal payments are for staff-entered orders.
-                  } @else {
-                    Customer QR checkout shows HitPay or card-at-table only. Cash is staff-only for counter settlement and manager reconciliation.
-                  }
+                  {{ (customerOnlinePaymentEnabled() ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.PAY_AT_CASHIER') | translate }}
                 </p>
                 <p class="settlement-policy-note settlement-policy-note--warning">
                   Launch guardrail: one table session settles as one bill. Split bills, partial payments, refunds and reopened paid bills must be handled by a manager outside this screen until the accounting module is enabled.
@@ -1566,7 +1562,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <strong>Use terminal</strong>
                           <small>Machine confirmed</small>
                         </button>
-                        @if (hitPayConfigured()) {
+                        @if (hitPayConfigured() && !payableLiveBillOrder()?.counter_payment_requested) {
                           <button
                             type="button"
                             class="mode-card"
@@ -6584,7 +6580,7 @@ export class CashierPosComponent {
     if (this.payableLiveBillOrder()?.staff_terminal_checkout) return 'card_terminal';
     if (this.billUsesHitPayOnly()) return 'hitpay';
     const mode = this.selectedSettlementMode();
-    if (mode === 'hitpay' && !this.hitPayConfigured()) {
+    if (mode === 'hitpay' && (!this.hitPayConfigured() || this.payableLiveBillOrder()?.counter_payment_requested)) {
       return 'card_terminal';
     }
     return mode;
@@ -6935,6 +6931,13 @@ export class CashierPosComponent {
     this.api.queueUpdates$
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(() => this.scheduleQueueBoardRefresh());
+    this.api.orderUpdates$.pipe(
+      filter(event => event.type === 'payment_requested'),
+      auditTime(200),
+      takeUntilDestroyed(this.destroyRef),
+    ).subscribe(() => void this.refreshPosData({
+      setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false,
+    }));
     this.api.connectWebSocket();
     this.destroyRef.onDestroy(() => {
       this.priceBoundary.destroy();
@@ -7028,9 +7031,7 @@ export class CashierPosComponent {
       this.notice.set(
         enabled
           ? 'Customer online payment is on. QR guests can pay online.'
-          : this.paymentBeforePrep()
-            ? 'Customer online payment is off. Staff must take new orders in POS.'
-            : 'Customer online payment is off. QR guests will pay at the cashier.',
+          : 'Customer online payment is off. QR guests will pay at the counter.',
       );
     } catch (err) {
       this.error.set(this.getErrorMessage(err, 'Unable to update customer online payment.'));

@@ -136,10 +136,12 @@ def receipt_text(payload: dict) -> str:
         rows.append(f"GUEST: {payload['customer_name']}")
     rows.extend([f"TIME: {payload.get('submitted_at') or ''}", "-" * width])
 
-    is_customer = str(payload.get("receipt_type") or "").upper() == "CUSTOMER RECEIPT"
+    receipt_type = str(payload.get("receipt_type") or "").upper()
+    is_unpaid = receipt_type == "UNPAID BILL"
+    has_totals = is_unpaid or receipt_type == "CUSTOMER RECEIPT"
     for item in payload.get("items") or []:
         item_label = f"{item.get('quantity', 1)} x {item.get('name')}"
-        if is_customer:
+        if has_totals:
             line_total_cents = item.get("line_total_cents")
             if line_total_cents is None and item.get("unit_price_cents") is not None:
                 try:
@@ -162,16 +164,25 @@ def receipt_text(payload: dict) -> str:
         rows.append("ORDER NOTE")
         rows.extend(wrap(payload["order_notes"], width))
         rows.append("")
-    if is_customer:
+    if has_totals:
         currency = payload.get("currency_code")
         rows.append("-" * width)
         rows.append(f"{'SUBTOTAL':<18}{money(payload.get('subtotal_cents'), currency):>24}")
+        if int(payload.get("service_charge_cents") or 0) > 0:
+            service = f"SERVICE {payload.get('service_charge_percent') or 0}%"
+            rows.append(f"{service:<18}{money(payload.get('service_charge_cents'), currency):>24}")
+        if int(payload.get("tax_cents") or 0) > 0:
+            rows.append(f"{'GST':<18}{money(payload.get('tax_cents'), currency):>24}")
         if int(payload.get("tip_cents") or 0) > 0:
             rows.append(f"{'TIP':<18}{money(payload.get('tip_cents'), currency):>24}")
-        rows.append(f"{'TOTAL':<18}{money(payload.get('total_cents'), currency):>24}")
-        payment_method = str(payload.get("payment_method") or "Paid").replace("_", " ").upper()
-        rows.append(f"PAID VIA: {payment_method}")
-        rows.extend(["", "THANK YOU".center(width)])
+        label = "AMOUNT DUE" if is_unpaid else "TOTAL"
+        rows.append(f"{label:<18}{money(payload.get('total_cents'), currency):>24}")
+        if is_unpaid:
+            rows.append("NOT A PAYMENT RECEIPT")
+        else:
+            payment_method = str(payload.get("payment_method") or "Paid").replace("_", " ").upper()
+            rows.append(f"PAID VIA: {payment_method}")
+            rows.extend(["", "THANK YOU".center(width)])
     rows.extend(["=" * width, ""])
     return "\n".join(rows)
 

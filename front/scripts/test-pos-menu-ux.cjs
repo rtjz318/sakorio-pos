@@ -28,7 +28,7 @@ const pendingBill = { id: 41, table_id: 9, status: 'pending', payment_before_pre
   created_at: new Date().toISOString(), items: [{ id: 1, product_id: chicken.id, product_name: chicken.name,
     price_cents: 600, quantity: 1, customization_summary: '2 pcs', status: 'pending' }] };
 
-async function pageFor(browser, viewport, pendingOrder = false) {
+async function pageFor(browser, viewport, pendingOrder = false, onlinePayment = true) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(8000);
   await page.route('**/api/**', async route => {
@@ -44,7 +44,7 @@ async function pageFor(browser, viewport, pendingOrder = false) {
     else if (path === '/menu/qa-table/order') json = { order: pendingOrder ? pendingBill : null };
     else if (path === '/menu/qa-table') json = { products, table_is_active: true,
       tenant_id: 3, tenant_name: settings.name, table_name: table.name, tenant_currency_code: 'SGD',
-      tenant_payment_before_prep: true, tenant_hitpay_configured: true, tenant_customer_online_payment_enabled: true,
+      tenant_payment_before_prep: true, tenant_hitpay_configured: true, tenant_customer_online_payment_enabled: onlinePayment,
       tenant_service_charge_percent: 10, tenant_prices_include_tax: false, tenant_default_tax_rate_percent: 9 };
     else json = [];
     await route.fulfill({ json });
@@ -259,6 +259,37 @@ async function verifyFreshCustomerCheckout(browser) {
   assert.equal(creates, 1);
   assert.equal(linkRequests, 1);
   console.log('PASS UX-C06 customer: fresh cart submits one draft and opens hosted checkout');
+  await page.close();
+}
+
+async function verifyCounterCheckout(browser) {
+  const page = await pageFor(browser, { width: 390, height: 844 }, false, false);
+  let draft = null;
+  let counterRequests = 0;
+  let hitPayRequests = 0;
+  await page.route('**/api/menu/qa-table/order?*', route => route.fulfill({ json: { order: draft } }));
+  await page.route('**/api/menu/qa-table/order', route => {
+    assert.equal(route.request().method(), 'POST');
+    draft = { ...pendingBill, online_checkout_started: false };
+    return route.fulfill({ json: { order_id: 41, payment_before_prep: true } });
+  });
+  await page.route('**/api/menu/qa-table/order/41/request-payment', route => {
+    counterRequests++;
+    assert.equal(route.request().postDataJSON().payment_method, 'card_terminal');
+    draft = { ...draft, counter_payment_requested: true };
+    return route.fulfill({ json: { status: 'payment_requested', order_id: 41 } });
+  });
+  await page.route('**/api/orders/41/create-hitpay-payment-request?*', route => {
+    hitPayRequests++;
+    return route.fulfill({ status: 409, json: {} });
+  });
+  await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
+  await page.getByRole('button', { name: `Add ${tea.name} to cart`, exact: true }).first().click();
+  await page.getByRole('button', { name: 'Review current cart' }).click();
+  await page.locator('.cart-expanded-content').getByRole('button', { name: 'Pay at counter' }).click();
+  await page.getByText(/Your bill was sent to staff. Please stay at your table./).waitFor();
+  assert.equal(counterRequests, 1);
+  assert.equal(hitPayRequests, 0);
   await page.close();
 }
 
@@ -515,6 +546,7 @@ async function verifyStaffTerminalAndNavigation(browser) {
     await verifyPendingCustomerOrder(browser);
     await verifyMobileCartPage(browser);
     await verifyFreshCustomerCheckout(browser);
+    await verifyCounterCheckout(browser);
     await verifyCustomerEditsUnpaidOrder(browser);
     await verifyCustomerCancellation(browser);
     await verifyUnavailableCustomerTable(browser);

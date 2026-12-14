@@ -70,6 +70,24 @@ function runCase(caseId, description, payload, checks) {
 }
 
 runCase(
+  'XP80T-R05',
+  'Unpaid counter bill prints amount due and never says paid',
+  {
+    receipt_type: 'UNPAID BILL', tenant_name: 'Morinaga Ramen Izakaya',
+    order_id: 8805, table_name: 'C2', currency_code: 'SGD',
+    items: [{ name: 'Ramen', line_total_cents: 1280 }],
+    subtotal_cents: 1280, service_charge_percent: 10, service_charge_cents: 128,
+    tax_cents: 127, total_cents: 1535,
+  },
+  (text) => {
+    for (const expected of ['Morinaga Ramen Izakaya', 'UNPAID BILL', 'TABLE: C2', 'SERVICE 10%', 'GST', 'AMOUNT DUE', 'SGD 15.35', 'NOT A PAYMENT RECEIPT']) {
+      assertIncludes(text, expected, 'XP80T-R05');
+    }
+    assertNotIncludes(text, 'PAID VIA', 'XP80T-R05');
+  },
+);
+
+runCase(
   'XP80T-R01',
   'Kitchen ticket for table QR first round with item notes',
   {

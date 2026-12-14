@@ -74,6 +74,16 @@ class TestPaidFirstOrders(PgClientTestCase):
     def _take_cash(self, order_id):
         return self.client.put(f"/orders/{order_id}/mark-paid", json={"payment_method": "cash"}, headers=self.headers)
 
+    def _set_online_payment(self, enabled):
+        result = self.client.put("/tenant/service-settings/customer-online-payment",
+                                 headers=self.headers, json={"enabled": enabled})
+        self.assertEqual(result.status_code, 200, result.text)
+
+    def _request_counter_payment(self, order_id, qr=True):
+        return self.client.post(f"/menu/{self.token}/order/{order_id}/request-payment", json={
+            "payment_method": "card_terminal", **({"qr_access": self.qr} if qr else {}),
+        })
+
     def _checkout(self, order_id, access=True, refresh=False):
         return self.client.post(f"/orders/{order_id}/create-hitpay-payment-request",
                                 params={"table_token": self.token},
@@ -124,6 +134,73 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(self._take_cash(second).status_code, 409)
         self.assertEqual(len(self._prep_jobs(first)), 2)
         self.assertEqual(self._all_print_jobs(second), [])
+
+    def test_toggle_off_allows_qr_counter_checkout_and_prints_once_after_staff_payment(self):
+        self._set_online_payment(False)
+        order_id = self._draft()
+        self.assertEqual(self._request_counter_payment(order_id, qr=False).status_code, 403)
+        self.assertEqual(self._checkout(order_id).status_code, 403)
+        self.assertEqual(self._take_cash(order_id).status_code, 409)
+        self.assertEqual(self._all_print_jobs(order_id), [])
+        with patch.object(main, "publish_order_update") as publish:
+            for _ in range(2):
+                counter = self._request_counter_payment(order_id)
+                self.assertEqual(counter.status_code, 200, counter.text)
+            publish.assert_called_once()
+            self.assertEqual(publish.call_args.args[1]["type"], "payment_requested")
+        current = self.client.get(f"/menu/{self.token}/order", params={"qr_access": self.qr}).json()["order"]
+        self.assertTrue(current["counter_payment_requested"])
+        orders = self.client.get("/orders", headers=self.headers).json()
+        bill = next(o for o in orders if o["id"] == order_id)
+        self.assertTrue(bill["counter_payment_requested"])
+        self.assertFalse(bill["requires_hitpay"])
+        self.assertNotIn(order_id, self._kitchen_ids())
+        self.assertEqual(self._prep_jobs(order_id), [])
+        jobs = self._all_print_jobs(order_id)
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0].job_type, "customer_receipt")
+        self.assertIsNone(jobs[0].kitchen_station_id)
+        self.assertEqual(jobs[0].payload["receipt_type"], "UNPAID BILL")
+        self.assertEqual(jobs[0].payload["station_name"], "AMOUNT DUE: SGD 25.60")
+        self.assertEqual(jobs[0].payload["total_cents"], bill["total_cents"])
+        self.assertIsNone(jobs[0].payload["payment_method"])
+        self.assertIsNone(self.session.get(models.Order, order_id, populate_existing=True).paid_at)
+        self._set_online_payment(True)
+        self.assertEqual(self._checkout(order_id).status_code, 409)
+        unauthorized = self.client.put(f"/orders/{order_id}/mark-paid", json={"payment_method": "terminal"})
+        self.assertGreaterEqual(unauthorized.status_code, 400)
+        paid = self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers,
+                               json={"payment_method": "terminal"})
+        self.assertEqual(paid.status_code, 200, paid.text)
+        self.assertGreaterEqual(self._take_cash(order_id).status_code, 400)
+        self.assertIn(order_id, self._kitchen_ids())
+        self.assertEqual(len(self._prep_jobs(order_id)), 2)
+        copies = [j.payload["receipt_type"] for j in self._all_print_jobs(order_id) if j.job_type == "customer_receipt"]
+        self.assertCountEqual(copies, ["UNPAID BILL", "CUSTOMER RECEIPT"])
+        second = self._draft(key="round-after-toggle-on")
+        self.assertEqual(self._request_counter_payment(second).status_code, 409)
+        self.assertEqual(self._take_cash(second).status_code, 409)
+
+    def test_toggle_off_converts_unstarted_qr_bill_to_counter_cash(self):
+        order_id = self._draft()
+        self._set_online_payment(False)
+        self.assertEqual(self._request_counter_payment(order_id).status_code, 200)
+        self.assertEqual([j.payload["receipt_type"] for j in self._all_print_jobs(order_id)], ["UNPAID BILL"])
+        paid = self._take_cash(order_id)
+        self.assertEqual(paid.status_code, 200, paid.text)
+        self.assertEqual(paid.json()["payment_method"], "cash")
+        self.assertEqual(len(self._all_print_jobs(order_id)), 4)
+
+    def test_toggle_off_does_not_switch_an_existing_hitpay_attempt_to_counter(self):
+        order_id = self._draft()
+        with patch.object(main, "_hitpay_create_payment_request", return_value={"id": "req-in-flight", "url": HOSTED_URL}) as create:
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            self._set_online_payment(False)
+            self.assertEqual(self._request_counter_payment(order_id).status_code, 409)
+            self.assertEqual(self._take_cash(order_id).status_code, 409)
+            self.assertEqual(self._checkout(order_id).json()["checkout_url"], HOSTED_URL)
+            create.assert_called_once()
+        self.assertEqual(self._all_print_jobs(order_id), [])
 
     def test_mor_d03_verified_capture_and_webhook_replay(self):
         order_id = self._draft()

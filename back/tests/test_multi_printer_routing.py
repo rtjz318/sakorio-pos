@@ -91,6 +91,11 @@ class TestMultiPrinterRouting(PgClientTestCase):
                 payload={"station_name": "Customer Copy", "items": [{"name": "Ramen"}]},
             )
         )
+        self.session.add(models.PrintJob(
+            tenant_id=tenant.id, order_id=order.id, job_type="customer_receipt",
+            dedupe_key=f"routing:{order.id}:unpaid",
+            payload={"receipt_type": "UNPAID BILL", "station_name": "AMOUNT DUE: SGD 12.80"},
+        ))
         self.session.commit()
 
     def test_printer_two_gets_other_station_and_customer_receipt_only(self) -> None:
@@ -101,7 +106,8 @@ class TestMultiPrinterRouting(PgClientTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         jobs = response.json()
         self.assertEqual({job["job_type"] for job in jobs}, {"kitchen_receipt", "customer_receipt"})
-        self.assertEqual(len(jobs), 2)
+        self.assertEqual(len(jobs), 3)
+        self.assertEqual(sum(job["payload"].get("receipt_type") == "UNPAID BILL" for job in jobs), 1)
         self.assertNotIn("Ramen — Printer 1", {job["payload"]["station_name"] for job in jobs})
 
         ramen_response = self.client.post(

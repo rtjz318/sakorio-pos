@@ -1595,6 +1595,8 @@
     "PAY_AT_CASHIER_DESC": "Indica el número de taula a caixa quan vulguis pagar.",
     "CASHIER_PAYMENT_REQUESTED": "Pagar a caixa",
     "CASHIER_PAYMENT_REQUESTED_DESC": "El compte està preparat. Ves a caixa i indica el número de taula.",
+    "COUNTER_BILL_DESC": "Envia el compte al personal per pagar. Pots quedar-te a la taula.",
+    "COUNTER_BILL_REQUESTED_DESC": "El compte s’ha enviat al personal. Queda’t a la taula. La comanda s’enviarà a cuina quan es confirmi el pagament.",
     "SUCCESS_TITLE": "Pagament realitzat",
     "SUCCESS_MESSAGE": "Gràcies. El teu pagament s'ha rebut.",
     "PAY_CARD_TERMINAL": "Pagar amb Targeta a la Taula",

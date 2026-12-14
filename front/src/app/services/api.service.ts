@@ -1431,6 +1431,7 @@ export interface Order {
   online_checkout_started?: boolean;
   staff_terminal_checkout?: boolean;
   requires_hitpay?: boolean;
+  counter_payment_requested?: boolean;
   table_name: string;
   table_id?: number | null;
   table_token?: string | null;

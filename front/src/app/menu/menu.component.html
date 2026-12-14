@@ -254,7 +254,7 @@
             </button>
             }
             <button class="btn-pay-now" (click)="startCheckout(order)" [disabled]="paymentRequestSending()">
-              {{ (paymentRequestSending() ? 'PAYMENTS.PROCESSING' : paymentBeforePrep() ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.PAY_NOW') | translate }}
+              {{ (paymentRequestSending() ? 'PAYMENTS.PROCESSING' : order.counterPaymentRequested || (paymentBeforePrep() && !customerOnlinePaymentEnabled() && !order.onlineCheckoutStarted) ? 'PAYMENTS.PAY_AT_CASHIER' : paymentBeforePrep() ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.PAY_NOW') | translate }}
             </button>
             }
           </div>
@@ -576,7 +576,7 @@
         </div>
       </div>
 
-      @if (paymentBeforePrep() && (!customerOnlinePaymentEnabled() || !tenantHitPayConfigured())) {
+      @if (paymentBeforePrep() && customerOnlinePaymentEnabled() && !tenantHitPayConfigured()) {
         <p role="status">{{ 'PAYMENTS.PAID_FIRST_UNAVAILABLE' | translate }}</p>
       } @else if (paymentBeforePrep() && placedOrders().some(unpaidRoundExists)) {
         <p role="status">{{ 'PAYMENTS.FINISH_CURRENT_PAYMENT' | translate }}</p>
@@ -588,7 +588,7 @@
           {{ 'COMMON.LOADING' | translate }}
         </span>
         } @else {
-        {{ (paymentBeforePrep() ? 'PAYMENTS.PAY_WITH_HITPAY' : placedOrders().length > 0 ? 'MENU.ADD_TO_ORDER' : 'MENU.PLACE_ORDER') | translate }}
+        {{ (paymentBeforePrep() ? (customerOnlinePaymentEnabled() ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.PAY_AT_CASHIER') : placedOrders().length > 0 ? 'MENU.ADD_TO_ORDER' : 'MENU.PLACE_ORDER') | translate }}
         }
       </button>
       }
@@ -868,7 +868,7 @@
 
         @if (paymentOptionsStep() === 'choose') {
         <div class="modal-header-row">
-          <h3 class="modal-title">{{ (paymentBeforePrep() ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.HOW_TO_PAY') | translate }}</h3>
+          <h3 class="modal-title">{{ (paymentBeforePrep() && (customerOnlinePaymentEnabled() || hasExistingHitPayCheckout()) ? 'PAYMENTS.PAY_WITH_HITPAY' : 'PAYMENTS.HOW_TO_PAY') | translate }}</h3>
           <button class="close-btn" (click)="closePaymentOptions()" [attr.aria-label]="'COMMON.CLOSE' | translate">
             <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M18 6L6 18M6 6l12 12" />
@@ -916,14 +916,14 @@
           @if (hasExistingHitPayCheckout() && !paymentRequestSending()) {
             <button type="button" class="btn-secondary" (click)="selectPayHitPay(true)">Refresh expired link</button>
           }
-          } @else {
+          } @else if (!paymentBeforePrep() || customerOnlinePaymentEnabled()) {
           <div class="payment-option-notice" role="status">
             <strong>{{ 'PAYMENTS.ONLINE_PAYMENT_UNAVAILABLE' | translate }}</strong>
             <span>{{ (paymentBeforePrep() ? 'PAYMENTS.PAID_FIRST_UNAVAILABLE' : 'PAYMENTS.ONLINE_PAYMENT_UNAVAILABLE_DESC') | translate }}</span>
           </div>
           }
 
-          @if (!paymentBeforePrep()) {
+          @if (!paymentBeforePrep() || (!customerOnlinePaymentEnabled() && !hasExistingHitPayCheckout())) {
           <button class="payment-option-btn" (click)="payAtCashier()" [disabled]="paymentRequestSending()">
             <div class="payment-option-icon">
               @if (paymentRequestSending()) {
@@ -938,7 +938,7 @@
             </div>
             <div class="payment-option-text">
               <span class="payment-option-title">{{ 'PAYMENTS.PAY_AT_CASHIER' | translate }}</span>
-              <span class="payment-option-desc">{{ 'PAYMENTS.PAY_AT_CASHIER_DESC' | translate }}</span>
+              <span class="payment-option-desc">{{ (paymentBeforePrep() ? 'PAYMENTS.COUNTER_BILL_DESC' : 'PAYMENTS.PAY_AT_CASHIER_DESC') | translate }}</span>
             </div>
             @if (!paymentRequestSending()) {
             <svg class="payment-option-arrow" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -963,7 +963,7 @@
             {{ 'PAYMENTS.CASHIER_PAYMENT_REQUESTED' | translate }}
           </h3>
           <p class="modal-subtitle">
-            {{ 'PAYMENTS.CASHIER_PAYMENT_REQUESTED_DESC' | translate }}
+            {{ (paymentBeforePrep() ? 'PAYMENTS.COUNTER_BILL_REQUESTED_DESC' : 'PAYMENTS.CASHIER_PAYMENT_REQUESTED_DESC') | translate }}
           </p>
           <div class="modal-actions">
             <button class="btn-primary full-width" (click)="closePaymentOptions()">{{ 'MENU.DONE' | translate }}</button>

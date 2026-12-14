@@ -1,5 +1,6 @@
 export interface EscposReceiptPayload {
   receipt_type?: string;
+  tenant_name?: string;
   station_name?: string;
   order_id?: number | string;
   table_name?: string;
@@ -41,9 +42,11 @@ export function renderEscposReceipt(payload: EscposReceiptPayload): Uint8Array {
 }
 
 export function receiptText(payload: EscposReceiptPayload): string {
+  const isUnpaid = String(payload.receipt_type || '').toUpperCase() === 'UNPAID BILL';
   const rows = [
+    ...(isUnpaid && payload.tenant_name ? [center(payload.tenant_name, RECEIPT_WIDTH)] : []),
     center(payload.receipt_type || 'KITCHEN', RECEIPT_WIDTH),
-    center(payload.station_name || 'Kitchen', RECEIPT_WIDTH),
+    center(isUnpaid ? 'Confirm amount in POS' : payload.station_name || 'Kitchen', RECEIPT_WIDTH),
     '='.repeat(RECEIPT_WIDTH),
     `ORDER #${payload.order_id ?? ''}`,
     `TABLE: ${payload.table_name || 'Counter'}`,
@@ -51,10 +54,10 @@ export function receiptText(payload: EscposReceiptPayload): string {
   if (payload.customer_name) rows.push(`GUEST: ${payload.customer_name}`);
   rows.push(`TIME: ${payload.submitted_at || ''}`, '-'.repeat(RECEIPT_WIDTH));
 
-  const isCustomer = String(payload.receipt_type || '').toUpperCase() === 'CUSTOMER RECEIPT';
+  const hasTotals = isUnpaid || String(payload.receipt_type || '').toUpperCase() === 'CUSTOMER RECEIPT';
   for (const item of payload.items || []) {
     const itemLabel = `${item.quantity || 1} x ${item.name || ''}`;
-    if (isCustomer) {
+    if (hasTotals) {
       const lineTotal = money(item.line_total_cents, payload.currency_code);
       const labelWidth = Math.max(8, RECEIPT_WIDTH - lineTotal.length - 1);
       rows.push(`${clipped(itemLabel, labelWidth).padEnd(labelWidth)} ${lineTotal}`);
@@ -71,7 +74,7 @@ export function receiptText(payload: EscposReceiptPayload): string {
     rows.push('ORDER NOTE', ...wrap(payload.order_notes, RECEIPT_WIDTH), '');
   }
 
-  if (isCustomer) {
+  if (hasTotals) {
     const currency = payload.currency_code;
     rows.push('-'.repeat(RECEIPT_WIDTH));
     rows.push(`${'SUBTOTAL'.padEnd(18)}${money(payload.subtotal_cents, currency).padStart(24)}`);
@@ -86,9 +89,13 @@ export function receiptText(payload: EscposReceiptPayload): string {
     if ((payload.tip_cents || 0) > 0) {
       rows.push(`${'TIP'.padEnd(18)}${money(payload.tip_cents, currency).padStart(24)}`);
     }
-    rows.push(`${'TOTAL'.padEnd(18)}${money(payload.total_cents, currency).padStart(24)}`);
-    rows.push(`PAID VIA: ${(payload.payment_method || 'Paid').replace(/_/g, ' ').toUpperCase()}`);
-    rows.push('', center('THANK YOU', RECEIPT_WIDTH));
+    rows.push(`${(isUnpaid ? 'AMOUNT DUE' : 'TOTAL').padEnd(18)}${money(payload.total_cents, currency).padStart(24)}`);
+    if (isUnpaid) {
+      rows.push('NOT A PAYMENT RECEIPT');
+    } else {
+      rows.push(`PAID VIA: ${(payload.payment_method || 'Paid').replace(/_/g, ' ').toUpperCase()}`);
+      rows.push('', center('THANK YOU', RECEIPT_WIDTH));
+    }
   }
 
   rows.push('='.repeat(RECEIPT_WIDTH), '');

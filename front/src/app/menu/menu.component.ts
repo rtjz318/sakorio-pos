@@ -40,6 +40,7 @@ interface PlacedOrder {
   tax?: number;
   status: string;
   paymentBeforePrep?: boolean;
+  counterPaymentRequested?: boolean;
   onlineCheckoutStarted?: boolean;
   staffTerminalCheckout?: boolean;
 }
@@ -1198,7 +1199,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       return;
     }
     if (this.paymentBeforePrep() &&
-        (!this.customerOnlinePaymentEnabled() || !this.tenantHitPayConfigured() ||
+        ((this.customerOnlinePaymentEnabled() && !this.tenantHitPayConfigured()) ||
          this.placedOrders().some(this.unpaidRoundExists))) return;
 
     // Check if table is active
@@ -1389,6 +1390,7 @@ export class MenuComponent implements OnInit, OnDestroy {
             tax: response.order.tax_cents,
             status: response.order.status,
             paymentBeforePrep: !!response.order.payment_before_prep,
+            counterPaymentRequested: !!response.order.counter_payment_requested,
             onlineCheckoutStarted: !!response.order.online_checkout_started,
             staffTerminalCheckout: !!response.order.staff_terminal_checkout,
           };
@@ -1492,12 +1494,16 @@ export class MenuComponent implements OnInit, OnDestroy {
   startCheckout(order: PlacedOrder) {
     this.currentOrderId = order.id;
     this.paymentAmount.set(order.total);
-    this.paymentOptionsStep.set('choose');
+    this.paymentOptionsStep.set(order.counterPaymentRequested ? 'success' : 'choose');
     this.paymentRequestSuccess.set(false);
     this.hitPayCheckoutError.set(null);
     this.showPaymentOptions.set(true);
-    if (order.paymentBeforePrep && (order.onlineCheckoutStarted || this.customerOnlinePaymentEnabled())) {
-      this.selectPayHitPay();
+    if (order.paymentBeforePrep && !order.counterPaymentRequested) {
+      if (order.onlineCheckoutStarted || this.customerOnlinePaymentEnabled()) {
+        this.selectPayHitPay();
+      } else {
+        this.payAtCashier();
+      }
     }
   }
 
@@ -1553,9 +1559,10 @@ export class MenuComponent implements OnInit, OnDestroy {
   }
 
   payAtCashier() {
-    if (this.paymentBeforePrep() || this.placedOrders().some(order => order.paymentBeforePrep)) return;
+    if (this.paymentBeforePrep() && (this.customerOnlinePaymentEnabled() || this.hasExistingHitPayCheckout())) return;
     if (!this.currentOrderId || !this.tableToken || this.paymentRequestSending()) return;
     this.paymentRequestSending.set(true);
+    this.hitPayCheckoutError.set(null);
 
     this.api.requestPayment(
       this.tableToken,
@@ -1569,10 +1576,13 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.paymentRequestSending.set(false);
         this.paymentOptionsStep.set('success');
         this.paymentRequestSuccess.set(true);
+        this.loadStoredOrders();
       },
       error: (err) => {
         this.paymentRequestSending.set(false);
-        alert(err.error?.detail || 'Failed to request payment.');
+        const detail = err.error?.detail;
+        this.hitPayCheckoutError.set(typeof detail === 'string' ? detail : detail?.message || 'Failed to request payment.');
+        this.loadMenu();
       }
     });
   }

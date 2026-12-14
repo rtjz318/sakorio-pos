@@ -8,8 +8,16 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import lru_cache
+from hashlib import sha256
+from math import ceil
+from time import time
 
-from fastapi import Request
+from fastapi import HTTPException, Request
+from limits import RateLimitItemPerMinute
+from limits.errors import StorageError
+from limits.storage import MemoryStorage, storage_from_string
+from limits.strategies import FixedWindowRateLimiter
 
 from .settings import settings
 
@@ -49,6 +57,47 @@ def rate_limit_key_user(request: Request) -> str:
 
     user_key = security.get_rate_limit_user_key(request)
     return user_key if user_key else rate_limit_key(request)
+
+
+@lru_cache(maxsize=1)
+def _password_login_store() -> FixedWindowRateLimiter:
+    return FixedWindowRateLimiter(storage_from_string(
+        rate_limit_redis_url(), wrap_exceptions=True,
+        socket_connect_timeout=1.0, socket_timeout=1.0,
+    ))
+
+
+_password_login_fallback = FixedWindowRateLimiter(MemoryStorage())
+
+
+def throttle_password_login(request: Request, username: str, *, failed: bool = False) -> None:
+    """Throttle wrong passwords for this login identity and IP, not everyone on its Wi-Fi."""
+    limit = settings.rate_limit_login_per_15min
+    if not settings.rate_limit_enabled or limit <= 0:
+        return
+    window = RateLimitItemPerMinute(limit, 15, namespace="sakorio-password-failures")
+    # Keep usernames out of rate-limit storage. Share the counter across portal/tenant selectors.
+    identity = sha256(username.strip().casefold().encode()).hexdigest()
+    key = (rate_limit_key(request), identity)
+
+    def check(store: FixedWindowRateLimiter) -> int | None:
+        if failed:
+            store.hit(window, *key)
+        elif not store.test(window, *key):
+            return max(1, ceil(store.get_window_stats(window, *key).reset_time - time()))
+        return None
+
+    try:
+        retry_after = check(_password_login_store())
+    except StorageError:
+        retry_after = check(_password_login_fallback)
+    if retry_after is not None:
+        logger.warning("Password login failure limit exceeded for client=%s", key[0])
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def rate_limit_key_payment_order(request: Request) -> str:

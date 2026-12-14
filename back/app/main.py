@@ -124,6 +124,7 @@ from .rate_limits import (
     public_menu_ip_limit,
     rate_limit_redis_url,
     register_rate_limit_exception_handler,
+    throttle_password_login,
 )
 
 # Minimum advance booking for public (unauthenticated) reservations
@@ -1702,7 +1703,7 @@ def _token_data_for_user(user: models.User) -> dict:
 
 
 @app.post("/token")
-@limiter.limit(f"{getattr(settings, 'rate_limit_login_per_15min', 5)}/15 minutes")
+@limiter.limit(f"{settings.rate_limit_global_per_minute}/minute")
 def login_for_access_token(
     request: Request,
     form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
@@ -1720,6 +1721,7 @@ def login_for_access_token(
     if scope == "management" and tenant_id is None:
         raise HTTPException(status_code=400, detail="Management login requires tenant_id")
 
+    throttle_password_login(request, form_data.username)
     statement = select(models.User).where(models.User.email == form_data.username)
     if scope == "provider":
         statement = statement.where(
@@ -1743,6 +1745,7 @@ def login_for_access_token(
     if not user or not security.verify_password(
         form_data.password, user.hashed_password
     ):
+        throttle_password_login(request, form_data.username, failed=True)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail=api_error_payload("incorrect_username_or_password", lang),

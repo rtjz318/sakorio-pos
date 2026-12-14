@@ -5,7 +5,7 @@ Rate limiting is implemented per the [ROADMAP](../../ROADMAP.md) (tanjunnan0101/
 ## What is implemented
 
 - **Global:** 100 requests/minute per client IP (configurable).
-- **Login** `POST /token`: 5 requests per 15 minutes per IP.
+- **Password login** `POST /token`: 5 failed attempts per 15 minutes per normalized sign-in email and client IP. Successful logins do not count toward that limit, and different staff on the same Wi-Fi do not share it. The general per-IP burst ceiling still applies to this endpoint. **OTP verification** `POST /token/otp` retains its existing separate per-IP limit.
 - **Register** `POST /register`, `POST /register/provider`: 3 per hour per IP.
 - **Payment** `create-payment-intent`, `confirm-payment`: 10/minute per IP; plus **3 per order per hour** per IP (per-order limit).
 - **Public menu & discovery** (unauthenticated): `GET/POST /menu/{table_token}`, `GET /menu/{table_token}/order`, `GET /menu/{table_token}/order-history`, and related public menu endpoints (call-waiter, request-payment, order item update/remove, cancel order); **`GET /public/tenants`**, **`GET /public/legal-urls`**, **`GET /public/tenants/{tenant_id}`**, **`GET /public/tenants/{tenant_id}/reservation-book-zones`**, **`GET /public/table-lookup`**, **`GET /internal/validate-table/{table_token}`** (ws-bridge): **30 requests/minute per IP** (same bucket as `RATE_LIMIT_PUBLIC_MENU_PER_MINUTE`).
@@ -17,7 +17,7 @@ Rate limiting is implemented per the [ROADMAP](../../ROADMAP.md) (tanjunnan0101/
 - **Client IP:** Taken from `X-Forwarded-For` (first IP) when present, else `request.client.host`. Ensure your reverse proxy (HAProxy, nginx) sets `X-Forwarded-For` so limits are per end-user, not per proxy.
 - **Per-user key:** For upload and admin limits, the key is derived from the JWT (tenant_id or provider_id + sub) when present; no database lookup.
 - **Logging:** Each 429 is logged (path, method, client key) for security monitoring.
-- **Response:** HTTP 429 with `Retry-After` and rate-limit headers (`X-RateLimit-*`).
+- **Response:** HTTP 429 with `Retry-After`. SlowAPI limits also return `X-RateLimit-*` headers.
 
 ## Production checklist
 
@@ -38,7 +38,7 @@ Rate limiting is implemented per the [ROADMAP](../../ROADMAP.md) (tanjunnan0101/
 
 ## Tests
 
-- **API test:** `npm run test:rate-limit --prefix front` (or `node front/scripts/test-rate-limit.mjs`). Requires running app and Redis. Asserts login 6th → 429, register 4th → 429. Run **before** other login/register tests or from a different IP; otherwise the script exhausts the quota and you may see "already rate limited" warnings.
+- **API test:** `npm run test:rate-limit --prefix front` (or `node front/scripts/test-rate-limit.mjs`). Requires a running test app and Redis. Asserts the sixth wrong password for the same identity and IP is throttled; the register quota is still shared per IP. Run the register checks only on disposable test data.
 - **Smoke:** Normal Puppeteer flows (landing, register page, demo-data with login) should still pass; rate limits allow normal single-request usage.
 
 ## Not implemented (future)

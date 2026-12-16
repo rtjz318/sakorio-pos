@@ -506,7 +506,7 @@ async function verifyStaffPaymentReturn(browser) {
   await page.close();
 }
 
-async function verifyStaffTerminalAndNavigation(browser, loseReply = false) {
+async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offline = false) {
   const page = await pageFor(browser, { width: 390, height: 844 });
   let bill = pendingBill;
   let active = true;
@@ -516,7 +516,8 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false) {
   await page.route('**/api/tables/with-status', route => route.fulfill({ json: [{
     ...table, is_active: active, active_order_id: active ? 41 : null,
   }, otherTable] }));
-  await page.route('**/api/orders', route => route.fulfill({ json: [bill] }));
+  await page.route('**/api/orders', route =>
+    offline && terminalPayments ? route.abort('failed') : route.fulfill({ json: [bill] }));
   await page.route('**/api/orders/41/prepare-terminal-payment', route => {
     terminalAttempts++;
     bill = { ...bill, staff_terminal_checkout: true };
@@ -562,6 +563,15 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false) {
   assert.equal(terminalPayments, 0);
   page.once('dialog', dialog => dialog.accept());
   await record.click();
+  if (offline) {
+    await drawer.getByText(/Do not collect again/).first().waitFor();
+    await drawer.getByRole('button', { name: /^Orders 0$/ }).waitFor();
+    assert.match(await drawer.innerText(), /Do not collect again/);
+    assert.equal(terminalPayments, 1);
+    console.log('PASS sustained outage preserves the cashier warning without repeating settlement');
+    await page.close();
+    return;
+  }
   await drawer.getByText(/Terminal settled/).waitFor();
   assert.equal(terminalPayments, 1);
   assert.doesNotMatch(await drawer.innerText(), /retry sending the ticket/i);
@@ -592,5 +602,6 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false) {
     await verifyStaffPaymentReturn(browser);
     await verifyStaffTerminalAndNavigation(browser);
     await verifyStaffTerminalAndNavigation(browser, true);
+    await verifyStaffTerminalAndNavigation(browser, true, true);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -7242,7 +7242,8 @@ export class CashierPosComponent {
       if (setLoading) {
         this.loading.set(false);
       }
-      if (loadWarnings.length) {
+      // A background refresh must not hide a payment warning when the connection is still down.
+      if (loadWarnings.length && !this.error()) {
         this.error.set(`POS loaded partially. Refresh if ${loadWarnings.join(', ')} data is needed.`);
       }
       if (this.focusNextClearTableAfterReload) {

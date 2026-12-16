@@ -176,6 +176,55 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(len(self._prep_jobs(first)), 2)
         self.assertEqual(self._all_print_jobs(second), [])
 
+    def test_terminal_noodles_reach_paired_ramen_agent_before_both_copies(self):
+        ramen = self.session.get(models.Product, self.product_id)
+        tenant = self.session.get(models.Tenant, ramen.tenant_id)
+        tenant.name = "Morinaga Ramen Izakaya"
+        self.enterContext(patch("app.printing_service.MORINAGA_TENANT_ID", tenant.id))
+        kitchen, station = [models.KitchenStation(tenant_id=tenant.id, name=name)
+                            for name in ("Kitchen", "Ramen — Printer 1")]
+        self.session.add_all([kitchen, station])
+        self.session.flush()
+        tenant.default_kitchen_station_id = kitchen.id
+        ramen.category = "Ramen"
+        dry = models.Product(tenant_id=tenant.id, category="Dry Noodle Menu",
+                             name="T4 Spicy Mapo Style Tsukemen", price_cents=1480)
+        token = uuid4().hex
+        agent = models.PrinterAgent(
+            tenant_id=tenant.id, name="Ramen printer test", kitchen_station_id=station.id,
+            receives_customer_receipts=True, token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        )
+        self.session.add_all([dry, agent])
+        self.session.commit()
+        # A staged agent that has never connected must not divert kitchen traffic.
+        old = self._draft(key="before-pairing", staff=True)
+        self.assertEqual(self._take_cash(old).status_code, 200)
+        self.assertEqual([j.kitchen_station_id for j in self._prep_jobs(old)], [kitchen.id] * 2)
+        agent.last_seen_at = datetime.now(timezone.utc)
+        self.session.commit()
+        result = self.client.post("/orders/staff", headers=self.headers, json={
+            "table_id": self.table_id, "items": [
+                {"product_id": ramen.id, "quantity": 1}, {"product_id": dry.id, "quantity": 1},
+            ],
+        })
+        self.assertEqual(result.status_code, 200, result.text)
+        order_id = result.json()["order_id"]
+        result = self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers, json={
+            "payment_method": "card_terminal", "expected_total_cents": 2760,
+        })
+        self.assertEqual(result.status_code, 200, result.text)
+        headers = {"X-Printer-Agent-Token": token}
+        for expected in ([station.name, station.name], ["Restaurant Copy", "Customer Copy"], []):
+            result = self.client.post("/printer-agent/jobs/lease?limit=5", headers=headers)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual([j["payload"]["station_name"] for j in result.json()], expected)
+            for job in result.json():
+                self.assertEqual(job["order_id"], order_id)
+                done = self.client.post(f"/printer-agent/jobs/{job['id']}/complete",
+                                        headers=headers, json={"lease_token": job["lease_token"]})
+                self.assertEqual(done.status_code, 200, done.text)
+        self.assertEqual([j.attempts for j in self._prep_jobs(old)], [0, 0])
+
     def test_five_units_two_printers_then_restaurant_and_customer_copies(self):
         tenant = self.session.get(models.Tenant, self.session.get(models.Table, self.table_id).tenant_id)
         tenant.name = "Morinaga Ramen Izakaya"

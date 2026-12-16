@@ -62,6 +62,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
         <ul>
           <li [class.done]="activeAgents().length > 0">Pair at least one active print agent</li>
           <li [class.done]="onlineAgents() > 0">Keep one agent online in the last 90 seconds</li>
+          <li [class.done]="!uncoveredStations().length">Match pending kitchen and bar tickets to online printers</li>
           <li [class.done]="failedJobs() === 0">Resolve failed jobs before opening</li>
           <li [class.done]="completedJobs() > 0">Run one dry-run or real receipt test</li>
         </ul>
@@ -103,7 +104,8 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
           <label>
             <span>Receipt route</span>
             <select [(ngModel)]="stationId">
-              <option [ngValue]="null">All kitchen and bar stations</option>
+              <option [ngValue]="null">All stations and bill copies</option>
+              <option [ngValue]="'bills'">Bill copies only</option>
               @for (station of stations(); track station.id) {
                 <option [ngValue]="station.id">{{ station.name }} · {{ station.display_route }}</option>
               }
@@ -125,10 +127,12 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
               <option value="ios_bluetooth">Native Android tablet Bluetooth</option>
             </select>
           </label>
-          <label class="checkbox-label">
-            <input type="checkbox" [(ngModel)]="receivesCustomerReceipts" />
-            <span>Print customer/cashier receipts on this printer</span>
-          </label>
+          @if (stationId !== null && stationId !== 'bills') {
+            <label class="checkbox-label">
+              <input type="checkbox" [(ngModel)]="receivesCustomerReceipts" />
+              <span>Also print customer/cashier receipts on this printer</span>
+            </label>
+          }
           <button type="button" class="button primary wide" [disabled]="creating() || agentName.trim().length < 2" (click)="createAgent()">
             {{ creating() ? 'Creating...' : 'Create pairing token' }}
           </button>
@@ -165,8 +169,9 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
                   <span class="status-dot" [class.online]="isOnline(agent)" aria-hidden="true"></span>
                   <div class="agent-main">
                     <strong>{{ agent.name }}</strong>
-                    <span>{{ stationName(agent.kitchen_station_id) }}</span>
-                    @if (agent.receives_customer_receipts) {
+                    <span>{{ agent.kitchen_station_id === null && agent.receives_customer_receipts
+                      ? 'Bill copies only' : stationName(agent.kitchen_station_id) }}</span>
+                    @if (agent.kitchen_station_id === null || agent.receives_customer_receipts) {
                       <span class="receipt-route">Customer receipts enabled</span>
                     }
                     <span>{{ agentDeviceLabel(agent) }}</span>
@@ -215,7 +220,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
                   <tr>
                     <td>{{ receiptLabel(job.job_type) }}</td>
                     <td>#{{ job.order_id }}</td>
-                    <td>{{ stationName(job.kitchen_station_id) }}</td>
+                    <td>{{ jobStationName(job) }}</td>
                     <td>
                       <span class="job-status" [attr.data-status]="job.status">{{ job.status }}</span>
                       @if (job.last_error) { <small class="job-error" [title]="job.last_error">{{ job.last_error }}</small> }
@@ -376,7 +381,7 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
   pairingToken = signal('');
   pairedAgentName = signal('');
   agentName = '';
-  stationId: number | null = null;
+  stationId: number | 'bills' | null = null;
   deviceType: PrinterAgent['device_type'] = 'local_agent';
   transport: PrinterAgent['transport'] = 'network';
   receivesCustomerReceipts = false;
@@ -386,9 +391,22 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
   pendingJobs = computed(() => this.jobs().filter((job) => job.status === 'pending' || job.status === 'leased').length);
   failedJobs = computed(() => this.jobs().filter((job) => job.status === 'failed').length);
   completedJobs = computed(() => this.jobs().filter((job) => job.status === 'completed').length);
+  uncoveredStations = computed(() => {
+    const online = this.activeAgents().filter((agent) => this.isOnline(agent));
+    // The lease API treats an unscoped, receipts-enabled agent as bills only.
+    if (online.some((agent) => agent.kitchen_station_id === null && !agent.receives_customer_receipts)) {
+      return [];
+    }
+    const covered = new Set(online.map((agent) => agent.kitchen_station_id).filter((id) => id !== null));
+    return [...new Set(this.jobs()
+      .filter((job) => job.status === 'pending' && job.job_type !== 'customer_receipt'
+        && (job.kitchen_station_id === null || !covered.has(job.kitchen_station_id)))
+      .map((job) => this.jobStationName(job)))];
+  });
   printingLaunchReady = computed(() =>
     this.activeAgents().length > 0 &&
     this.onlineAgents() > 0 &&
+    !this.uncoveredStations().length &&
     this.failedJobs() === 0 &&
     this.completedJobs() > 0
   );
@@ -431,11 +449,12 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
     this.error.set('');
     this.api.createPrinterAgent({
       name,
-      kitchen_station_id: this.stationId,
+      kitchen_station_id: typeof this.stationId === 'number' ? this.stationId : null,
       device_type: this.deviceType,
       transport: this.transport,
       app_version: null,
-      receives_customer_receipts: this.receivesCustomerReceipts,
+      receives_customer_receipts: this.stationId === 'bills' ||
+        (typeof this.stationId === 'number' && this.receivesCustomerReceipts),
     }).subscribe({
       next: (agent) => {
         this.pairingToken.set(agent.token);
@@ -496,6 +515,13 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
     return this.stations().find((station) => station.id === stationId)?.name ?? `Station ${stationId}`;
   }
 
+  jobStationName(job: PrintJob): string {
+    if (job.kitchen_station_id === null && job.job_type !== 'customer_receipt') {
+      return job.job_type === 'bar_receipt' ? 'Unassigned bar' : 'Unassigned kitchen';
+    }
+    return this.stationName(job.kitchen_station_id);
+  }
+
   agentDeviceLabel(agent: PrinterAgent): string {
     const device =
       agent.device_type === 'ipad_app'
@@ -518,6 +544,10 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
   }
 
   printingReadinessCopy(): string {
+    if (this.uncoveredStations().length) {
+      return 'No online printer for pending tickets: ' + this.uncoveredStations().join(', ') +
+        '. Check item routes. Older tickets may print when a matching printer connects. Do not charge again.';
+    }
     if (this.printingLaunchReady()) {
       return 'At least one agent is online, recent receipts have printed, and there are no failed jobs in the current window.';
     }

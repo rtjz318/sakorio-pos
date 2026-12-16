@@ -21,8 +21,8 @@ class _Rows:
 
 
 class _Session:
-    def __init__(self, stations, products):
-        self._responses = iter((stations, products))
+    def __init__(self, stations, products, paired_agents=()):
+        self._responses = iter((stations, products, paired_agents))
         self.added = []
 
     def exec(self, _statement):
@@ -30,6 +30,31 @@ class _Session:
 
     def add(self, value):
         self.added.append(value)
+
+
+def test_morinaga_noodle_lane_preserves_other_products_custom_stations_and_tenants():
+    for tenant_id, demo, expected in [(3, False, 20), (3, True, 10), (4, False, 10)]:
+        tenant = models.Tenant(id=tenant_id, name="Morinaga Ramen Izakaya", is_demo=demo,
+                               default_kitchen_station_id=10)
+        stations = [models.KitchenStation(id=i, tenant_id=tenant_id, name=name) for i, name in
+                    [(10, "Kitchen"), (20, "Ramen — Printer 1"), (30, "Specials")]]
+        products = [
+            models.Product(id=i, name=name, tenant_id=tenant_id, price_cents=1000,
+                           category=category, kitchen_station_id=station)
+            for i, name, category, station in [
+                (1, "R9", "Ramen", 10), (2, "T4", "Dry Noodle Menu", 30),
+                (3, "C1", "Deep Fried Menu", None),
+            ]
+        ]
+        session = _Session(stations, products, [99])
+        jobs = enqueue_kitchen_receipts(
+            session, tenant=tenant, table=models.Table(id=7, tenant_id=tenant_id, name="T1"),
+            order=models.Order(id=55, tenant_id=tenant_id, table_id=7),
+            lines=[{"product_id": p.id, "name": p.name, "quantity": 1} for p in products],
+        )
+        assert {j.payload["items"][0]["name"]: j.kitchen_station_id for j in jobs} == {
+            "R9": expected, "T4": 30, "C1": 10,
+        }
 
 
 def test_new_round_creates_one_preparation_receipt_per_ordered_unit():

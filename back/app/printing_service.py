@@ -19,9 +19,39 @@ MAX_RECEIPT_ITEMS = 100
 MORINAGA_TENANT_ID = 3
 
 
+def _is_morinaga(tenant: models.Tenant) -> bool:
+    return (tenant.id == MORINAGA_TENANT_ID and not tenant.is_demo
+            and tenant.name.strip().casefold() == "morinaga ramen izakaya")
+
+
+def _paired_ramen_station(
+    session: Session, tenant: models.Tenant, stations: list[models.KitchenStation],
+) -> models.KitchenStation | None:
+    """Use the staged noodle lane only after a printer has connected to it.
+
+    A temporary disconnect must not move new tickets to a different kitchen.
+    This affects new print jobs only, not KDS assignments or the existing queue.
+    """
+    if not _is_morinaga(tenant):
+        return None
+    matches = [
+        st for st in stations if st.display_route == "kitchen"
+        and st.name.strip().casefold().replace("—", "-").replace("–", "-") == "ramen - printer 1"
+    ]
+    if len(matches) != 1:
+        return None
+    paired = session.exec(select(models.PrinterAgent.id).where(
+        models.PrinterAgent.tenant_id == tenant.id,
+        models.PrinterAgent.kitchen_station_id == matches[0].id,
+        models.PrinterAgent.active.is_(True),
+        models.PrinterAgent.last_seen_at.is_not(None),
+    ).limit(1)).first()
+    return matches[0] if paired is not None else None
+
+
 def _apply_print_profile(payload: dict, tenant: models.Tenant, order: models.Order) -> None:
     """Only send Morinaga's stationery to its own devices. Legacy agents ignore the extra fields."""
-    if tenant.id != MORINAGA_TENANT_ID or tenant.is_demo or tenant.name.strip().casefold() != "morinaga ramen izakaya":
+    if not _is_morinaga(tenant):
         return
     payload["print_profile"] = "morinaga-v1"
     payload["order_number"] = f"#{tenant.id}-{order.id}"
@@ -141,11 +171,19 @@ def enqueue_kitchen_receipts(
         else []
     )
     product_by_id = {product.id: product for product in products if product.id is not None}
+    noodles = {
+        product.id for product in products
+        if (product.category or "").strip().casefold() in {"ramen", "dry noodle menu"}
+    }
+    ramen = _paired_ramen_station(session, tenant, stations) if noodles else None
 
     grouped: dict[tuple[int | None, str, str], list[dict]] = defaultdict(list)
     for line in lines:
         product = product_by_id.get(line.get("product_id"))
         station_id, station_name, route = resolve_order_item_kds(product, tenant, station_by_id)
+        if (ramen and product and product.id in noodles and route == "kitchen"
+                and (station_id is None or (station_name or "").strip().casefold() == "kitchen")):
+            station_id, station_name = ramen.id, ramen.name
         label = station_name or ("Bar" if route == "bar" else "Kitchen")
         grouped[(station_id, label, route)].append(line)
 

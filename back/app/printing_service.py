@@ -17,9 +17,11 @@ MAX_RECEIPT_TEXT_LENGTH = 500
 MAX_RECEIPT_ITEM_NAME_LENGTH = 120
 MAX_RECEIPT_ITEMS = 100
 MORINAGA_TENANT_ID = 3
+EPSON_STATION = "P1 Epson - Other Food & Drinks"
+XPRINTER_STATION = "P2 Xprinter - Ramen & Dry Ramen"
 
 
-def _is_morinaga(tenant: models.Tenant) -> bool:
+def is_morinaga(tenant: models.Tenant) -> bool:
     return (tenant.id == MORINAGA_TENANT_ID and not tenant.is_demo
             and tenant.name.strip().casefold() == "morinaga ramen izakaya")
 
@@ -32,7 +34,7 @@ def _paired_ramen_station(
     A temporary disconnect must not move new tickets to a different kitchen.
     This affects new print jobs only, not KDS assignments or the existing queue.
     """
-    if not _is_morinaga(tenant):
+    if not is_morinaga(tenant):
         return None
     matches = [
         st for st in stations if st.display_route == "kitchen"
@@ -51,7 +53,7 @@ def _paired_ramen_station(
 
 def _apply_print_profile(payload: dict, tenant: models.Tenant, order: models.Order) -> None:
     """Only send Morinaga's stationery to its own devices. Legacy agents ignore the extra fields."""
-    if not _is_morinaga(tenant):
+    if not is_morinaga(tenant):
         return
     payload["print_profile"] = "morinaga-v1"
     payload["order_number"] = f"#{tenant.id}-{order.id}"
@@ -173,15 +175,22 @@ def enqueue_kitchen_receipts(
     product_by_id = {product.id: product for product in products if product.id is not None}
     noodles = {
         product.id for product in products
-        if (product.category or "").strip().casefold() in {"ramen", "dry noodle menu"}
+        if (product.category or "").strip().casefold() in {"ramen", "dry noodle menu", "dry ramen"}
     }
-    ramen = _paired_ramen_station(session, tenant, stations) if noodles else None
+    # Once commissioned, the two physical destinations do not depend on which
+    # tablet is online. Cover new products as well as the migrated catalogue.
+    lanes = {s.name: s for s in stations} if is_morinaga(tenant) else {}
+    split = EPSON_STATION in lanes and XPRINTER_STATION in lanes
+    ramen = _paired_ramen_station(session, tenant, stations) if noodles and not split else None
 
     grouped: dict[tuple[int | None, str, str], list[dict]] = defaultdict(list)
     for line in lines:
         product = product_by_id.get(line.get("product_id"))
         station_id, station_name, route = resolve_order_item_kds(product, tenant, station_by_id)
-        if (ramen and product and product.id in noodles and route == "kitchen"
+        if split:
+            target = lanes[XPRINTER_STATION if product and product.id in noodles else EPSON_STATION]
+            station_id, station_name, route = target.id, target.name, "kitchen"
+        elif (ramen and product and product.id in noodles and route == "kitchen"
                 and (station_id is None or (station_name or "").strip().casefold() == "kitchen")):
             station_id, station_name = ramen.id, ramen.name
         label = station_name or ("Bar" if route == "bar" else "Kitchen")

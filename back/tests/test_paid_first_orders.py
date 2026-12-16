@@ -2,15 +2,18 @@
 import hashlib
 import hmac
 import json
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 from uuid import uuid4
 
 import requests
+from sqlalchemy import text
 from pg_client_mixin import PgClientTestCase
 from sqlmodel import select
 
 from app import main, models, security
+from app.migrate import MigrationRunner
 
 HOSTED_URL = "https://checkout.sandbox.hit-pay.com/payment-request/qa/checkout"
 
@@ -175,6 +178,97 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(self._take_cash(second).status_code, 409)
         self.assertEqual(len(self._prep_jobs(first)), 2)
         self.assertEqual(self._all_print_jobs(second), [])
+
+    def test_morinaga_cutover_and_tablet_pairing(self):
+        ramen = self.session.get(models.Product, self.product_id)
+        tenant = self.session.get(models.Tenant, ramen.tenant_id)
+        tenant.name = "Morinaga Ramen Izakaya"
+        self.enterContext(patch("app.printing_service.MORINAGA_TENANT_ID", tenant.id))
+        ramen.category = "Ramen"
+        dry, food, drink = [
+            models.Product(tenant_id=tenant.id, name=name, category=category, price_cents=1000)
+            for name, category in [("T4", "Dry Noodle Menu"), ("C1", "Deep Fried Menu"), ("Tea", "Drinks")]
+        ]
+        old_xp, old_epson = [models.KitchenStation(tenant_id=tenant.id, name=name)
+                            for name in ("Ramen — Printer 1", "Other Food & Drinks — Printer 2")]
+        self.session.add_all([old_xp, old_epson, dry, food, drink])
+        self.session.commit()
+        pair = "/printing/morinaga/pair"
+        assert self.client.post(pair, headers=self.headers).status_code == 409
+        legacy = self.client.post("/printing/agents", headers=self.headers, json={
+            "name": "Ramen printer test", "kitchen_station_id": old_xp.id, "receives_customer_receipts": True,
+        }).json()
+        old = self._draft(key="before-move", staff=True)
+        assert self._take_cash(old).status_code == 200
+        for job in self._all_print_jobs(old):
+            job.created_at = datetime(2026, 12, 16, 18, 40, tzinfo=timezone.utc)
+            if job.job_type == "customer_receipt":
+                job.status = models.PrintJobStatus.completed
+        self.session.commit()
+        # Exercise the actual SQL against the isolated test tenant, never live ID 3.
+        path = Path(__file__).resolve().parents[1] / "migrations"
+        sql = (path / "20261217033000_morinaga_printer_cutover.sql").read_text(encoding="utf-8")
+        sql = sql.replace("id = 3", f"id = {tenant.id}")
+        def migrate():
+            for statement in MigrationRunner(path)._split_sql_statements(sql):
+                self.session.execute(text(statement))
+            self.session.commit()
+
+        kitchen = self._prep_jobs(old)[0]
+        kitchen.status = models.PrintJobStatus.leased
+        kitchen.lease_expires_at = datetime.now(timezone.utc) + timedelta(minutes=2)
+        self.session.commit()
+        migrate()
+        assert not kitchen.held_for_review and old_xp.name == "Ramen — Printer 1"
+        assert self.session.get(models.PrinterAgent, legacy["id"]).active
+        kitchen.status = models.PrintJobStatus.pending
+        kitchen.lease_expires_at = None
+        tenant.is_demo = True
+        self.session.commit()
+        migrate()
+        assert not kitchen.held_for_review and old_xp.name == "Ramen — Printer 1"
+        tenant.is_demo = False
+        self.session.commit()
+        migrate()
+        assert [p.kitchen_station_id for p in (ramen, dry, food, drink)] == [
+            old_xp.id, old_xp.id, old_epson.id, old_epson.id,
+        ]
+        assert all(j.held_for_review == (j.job_type == "kitchen_receipt") for j in self._all_print_jobs(old))
+        lease = "/printer-agent/jobs/lease?limit=10"
+        assert self.client.post(lease, headers={"X-Printer-Agent-Token": legacy["token"]}).status_code == 401
+        response = self.client.post(pair, headers=self.headers)
+        assert response.status_code == 201, response.text
+        agents = response.json()
+        assert [(a["kitchen_station_id"], a["receives_customer_receipts"]) for a in agents] == [
+            (old_epson.id, True), (old_xp.id, False),
+        ]
+        assert self.client.post(pair, headers=self.headers).status_code == 409
+        assert self.client.post("/printing/agents", headers=self.headers, json={"name":"All"}).status_code == 409
+        migrate()
+        auth = [{"X-Printer-Agent-Token": a["token"]} for a in agents]
+        for headers in auth:
+            assert self.client.post(lease, headers=headers).json() == []
+        # Simulate a newly added unmapped drink and a dry noodle with a stale mapping.
+        drink.kitchen_station_id = None
+        dry.kitchen_station_id = old_epson.id
+        self.session.commit()
+        result = self.client.post("/orders/staff", headers=self.headers, json={
+            "table_id": self.table_id, "items": [{"product_id": p.id, "quantity": qty}
+                for p, qty in [(ramen, 1), (dry, 1), (food, 1), (drink, 2)]],
+        })
+        order_id = result.json()["order_id"]
+        assert self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers, json={
+            "payment_method": "card_terminal", "expected_total_cents": 5280,
+        }).status_code == 200
+        for index, expected in [(0, ["C1", "Tea", "Tea"]), (1, ["QA ramen", "T4"]),
+                                (0, ["Restaurant Copy", "Customer Copy"]), (1, []), (0, [])]:
+            jobs = self.client.post(lease, headers=auth[index]).json()
+            assert sorted(j["payload"]["station_name"] if j["job_type"] == "customer_receipt"
+                          else j["payload"]["items"][0]["name"] for j in jobs) == sorted(expected)
+            for job in jobs:
+                assert job["order_id"] == order_id
+                assert self.client.post(f"/printer-agent/jobs/{job['id']}/complete", headers=auth[index],
+                                        json={"lease_token": job["lease_token"]}).status_code == 200
 
     def test_terminal_noodles_reach_paired_ramen_agent_before_both_copies(self):
         ramen = self.session.get(models.Product, self.product_id)

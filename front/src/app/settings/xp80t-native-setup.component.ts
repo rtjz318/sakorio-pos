@@ -1,5 +1,7 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, computed, inject, signal } from '@angular/core';
+import { Component, OnInit, computed, inject, input, output, signal } from '@angular/core';
+import { firstValueFrom } from 'rxjs';
+import { ApiService, PrinterAgent } from '../services/api.service';
 import { FormsModule } from '@angular/forms';
 import {
   IpadPrinterWorkerService,
@@ -109,6 +111,40 @@ import {
         }
       </section>
 
+      @if (morinaga()) {
+        @if (nativeReady() && !activeAgents().length) {
+          <section class="add-profile">
+            <h4>Pair Morinaga printers</h4>
+            <div class="form-grid">
+              <label>1 · Epson — food, drinks and both bills
+                <select [(ngModel)]="epsonId" [disabled]="busy()" data-testid="epson-select">
+                  <option value="">Select Epson</option>
+                  @for (device of devices(); track device.id) {
+                    <option [value]="device.id" [disabled]="device.vendor === 'xprinter' || device.id === xprinterId">
+                      {{ device.name }} · {{ device.id }}
+                    </option>
+                  }
+                </select>
+              </label>
+              <label>2 · Xprinter — ramen and dry ramen only
+                <select [(ngModel)]="xprinterId" [disabled]="busy()" data-testid="xprinter-select">
+                  <option value="">Select Xprinter</option>
+                  @for (device of devices(); track device.id) {
+                    <option [value]="device.id" [disabled]="device.vendor === 'epson' || device.id === epsonId">
+                      {{ device.name }} · {{ device.id }}
+                    </option>
+                  }
+                </select>
+              </label>
+            </div>
+            <p class="muted">Replaces old printer profiles on this tablet. Both printers must be powered on.</p>
+            <button type="button" class="button primary" [disabled]="busy() || !epsonId || !xprinterId || epsonId === xprinterId"
+              (click)="pairBoth()">Pair both printers</button>
+          </section>
+        } @else if (nativeReady() && activeAgents().length && !profiles().length) {
+          <p class="notice">Agents already exist. Check which tablet is using them before disabling obsolete agents below.</p>
+        }
+      } @else {
       <section class="add-profile">
         <div class="section-heading">
           <div>
@@ -121,7 +157,7 @@ import {
         <div class="form-grid">
           <label>
             <span>Profile name</span>
-            <input [(ngModel)]="profileName" placeholder="Printer 1 — Ramen" maxlength="80" />
+            <input [(ngModel)]="profileName" placeholder="Printer name" maxlength="80" />
           </label>
           <label>
             <span>Paired Bluetooth printer</span>
@@ -153,10 +189,10 @@ import {
       </section>
 
       <p class="footnote">
-        Create one Sakorio print agent per physical printer. Assign Printer 1 to the Ramen station.
-        Assign Printer 2 to the Other Food &amp; Drinks station and enable customer receipts for Printer 2.
+        Create one Sakorio print agent per physical printer. Enable bill copies on one printer only.
         Tokens and Bluetooth addresses are encrypted by Android Keystore on this tablet.
       </p>
+      }
     </article>
   `,
   styles: [`
@@ -254,6 +290,12 @@ import {
   `],
 })
 export class Xp80tNativeSetupComponent implements OnInit {
+  readonly morinaga = input(false);
+  readonly activeAgents = input<PrinterAgent[]>([]);
+  readonly paired = output<void>();
+  private readonly api = inject(ApiService);
+  epsonId = '';
+  xprinterId = '';
   private readonly printer = inject(Xp80tPrinterService);
   private readonly worker = inject(IpadPrinterWorkerService);
   private readonly secureStorage = inject(NativeSecureStorageService);
@@ -319,6 +361,42 @@ export class Xp80tNativeSetupComponent implements OnInit {
     }
   }
 
+  async pairBoth(): Promise<void> {
+    if (!this.morinaga() || this.busy() || this.activeAgents().length) return;
+    const epson = this.devices().find(d => d.id === this.epsonId);
+    const xp = this.devices().find(d => d.id === this.xprinterId);
+    if (!epson || !xp || epson.id.toUpperCase() === xp.id.toUpperCase()
+        || epson.vendor === 'xprinter' || xp.vendor === 'epson') {
+      this.setMessage('Select two different paired printers and check their brands.', 'error');
+      return;
+    }
+    this.busy.set(true);
+    try {
+      for (const device of [epson, xp]) {
+        const status = await this.printer.connect(device.id);
+        if (!status.connected) throw new Error('Could not connect to ' + device.name);
+      }
+      const agents = await firstValueFrom(this.api.pairMorinagaPrinters());
+      const next = [epson, xp].map((device, i) => ({
+        id: createProfileId(), name: agents[i].name, token: agents[i].token,
+        deviceId: device.id.toUpperCase(), deviceName: device.name,
+      }));
+      if (!(await this.saveProfiles(next))) {
+        await Promise.allSettled(agents.map(a => firstValueFrom(this.api.disablePrinterAgent(a.id))));
+        this.setMessage('Could not save printer profiles. Check agent status before retrying.', 'error');
+        return;
+      }
+      this.worker.configureProfiles(next);
+      this.worker.startAll();
+      this.setMessage('Both profiles saved. Print a test slip on each printer.');
+    } catch (error: any) {
+      this.setMessage(error?.error?.detail || errorMessage(error), 'error');
+    } finally {
+      this.busy.set(false);
+      this.paired.emit();
+    }
+  }
+
   canAddProfile(): boolean {
     return (
       this.profileName.trim().length >= 2 &&
@@ -359,7 +437,7 @@ export class Xp80tNativeSetupComponent implements OnInit {
     this.worker.stopProfile(profile.id);
     await this.printer.disconnect(profile.deviceId);
     const next = this.profiles().filter((item) => item.id !== profile.id);
-    await this.saveProfiles(next);
+    if (!(await this.saveProfiles(next))) return;
     this.worker.configureProfiles(next);
     this.setMessage(`${profile.name} removed from this tablet.`);
   }

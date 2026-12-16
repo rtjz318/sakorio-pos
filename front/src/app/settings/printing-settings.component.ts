@@ -60,15 +60,23 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
           <p class="muted">{{ printingReadinessCopy() }}</p>
         </div>
         <ul>
-          <li [class.done]="activeAgents().length > 0">Pair at least one active print agent</li>
-          <li [class.done]="onlineAgents() > 0">Keep one agent online in the last 90 seconds</li>
+          @if (morinaga()) {
+            <li [class.done]="activeAgents().length === 2">Pair one Epson and one Xprinter</li>
+            <li [class.done]="splitReady()">Both online · bill copies on Epson only</li>
+          } @else {
+            <li [class.done]="activeAgents().length > 0">Pair at least one active print agent</li>
+            <li [class.done]="onlineAgents() > 0">Keep one agent online in the last 90 seconds</li>
+          }
           <li [class.done]="!uncoveredStations().length">Match pending kitchen and bar tickets to online printers</li>
           <li [class.done]="failedJobs() === 0">Resolve failed jobs before opening</li>
           <li [class.done]="completedJobs() > 0">Run one dry-run or real receipt test</li>
         </ul>
       </article>
 
-      <app-xp80t-native-setup />
+      @if (!loading()) {
+        <app-xp80t-native-setup [morinaga]="morinaga()" [activeAgents]="activeAgents()"
+          (paired)="reload(true)" />
+      }
 
       @if (pairingToken()) {
         <div class="token-panel" role="status">
@@ -88,6 +96,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
       }
 
       <div class="workspace">
+        @if (!morinaga()) {
         <article class="panel setup-panel">
           <div class="panel-heading">
             <div>
@@ -149,7 +158,8 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
           </div>
         </article>
 
-        <article class="panel agents-panel">
+        }
+        <article class="panel agents-panel" [style.grid-column]="morinaga() ? '1 / -1' : null">
           <div class="panel-heading">
             <div>
               <p class="eyebrow">Local devices</p>
@@ -157,14 +167,19 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
             </div>
             <span class="step">2</span>
           </div>
-          @if (!loading() && agents().length === 0) {
+          @if (agents().length > activeAgents().length) {
+            <button type="button" class="text-button" (click)="showDisabled.set(!showDisabled())">
+              {{ showDisabled() ? 'Hide disabled agents' : 'Show disabled agents (' + (agents().length - activeAgents().length) + ')' }}
+            </button>
+          }
+          @if (!loading() && !visibleAgents().length) {
             <div class="empty">
               <strong>No printer device paired</strong>
-              <span>Create the first token to connect the kitchen printer.</span>
+              <span>{{ morinaga() ? 'Pair both printers on the restaurant tablet.' : 'Create the first token to connect the kitchen printer.' }}</span>
             </div>
           } @else {
             <div class="agent-list">
-              @for (agent of agents(); track agent.id) {
+              @for (agent of visibleAgents(); track agent.id) {
                 <div class="agent" [class.disabled]="!agent.active">
                   <span class="status-dot" [class.online]="isOnline(agent)" aria-hidden="true"></span>
                   <div class="agent-main">
@@ -172,7 +187,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
                     <span>{{ agent.kitchen_station_id === null && agent.receives_customer_receipts
                       ? 'Bill copies only' : stationName(agent.kitchen_station_id) }}</span>
                     @if (agent.kitchen_station_id === null || agent.receives_customer_receipts) {
-                      <span class="receipt-route">Customer receipts enabled</span>
+                      <span class="receipt-route">{{ morinaga() ? 'Restaurant + customer copies' : 'Customer receipts enabled' }}</span>
                     }
                     <span>{{ agentDeviceLabel(agent) }}</span>
                     <small>{{ agentStatus(agent) }}</small>
@@ -222,7 +237,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
                     <td>#{{ job.order_id }}</td>
                     <td>{{ jobStationName(job) }}</td>
                     <td>
-                      <span class="job-status" [attr.data-status]="job.status">{{ job.status }}</span>
+                      <span class="job-status" [attr.data-status]="job.status">{{ job.held_for_review ? 'Held for review' : job.status }}</span>
                       @if (job.last_error) { <small class="job-error" [title]="job.last_error">{{ job.last_error }}</small> }
                     </td>
                     <td>{{ job.attempts }}</td>
@@ -387,9 +402,20 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
   receivesCustomerReceipts = false;
 
   activeAgents = computed(() => this.agents().filter((agent) => agent.active));
+  showDisabled = signal(false);
+  visibleAgents = computed(() => this.showDisabled() ? this.agents() : this.activeAgents());
+  morinaga = computed(() => this.stations().some(s => s.tenant_id === 3 && s.name === 'P1 Epson - Other Food & Drinks')
+    && this.stations().some(s => s.tenant_id === 3 && s.name === 'P2 Xprinter - Ramen & Dry Ramen'));
+  splitReady = computed(() => {
+    if (!this.morinaga()) return true;
+    const agents = this.activeAgents();
+    return agents.length === 2 && this.onlineAgents() === 2 &&
+      agents.some(a => a.receives_customer_receipts && this.stationName(a.kitchen_station_id) === 'P1 Epson - Other Food & Drinks') &&
+      agents.some(a => !a.receives_customer_receipts && this.stationName(a.kitchen_station_id) === 'P2 Xprinter - Ramen & Dry Ramen');
+  });
   onlineAgents = computed(() => this.activeAgents().filter((agent) => this.isOnline(agent)).length);
-  pendingJobs = computed(() => this.jobs().filter((job) => job.status === 'pending' || job.status === 'leased').length);
-  failedJobs = computed(() => this.jobs().filter((job) => job.status === 'failed').length);
+  pendingJobs = computed(() => this.jobs().filter(job => !job.held_for_review && (job.status === 'pending' || job.status === 'leased')).length);
+  failedJobs = computed(() => this.jobs().filter(job => !job.held_for_review && job.status === 'failed').length);
   completedJobs = computed(() => this.jobs().filter((job) => job.status === 'completed').length);
   uncoveredStations = computed(() => {
     const online = this.activeAgents().filter((agent) => this.isOnline(agent));
@@ -399,11 +425,13 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
     }
     const covered = new Set(online.map((agent) => agent.kitchen_station_id).filter((id) => id !== null));
     return [...new Set(this.jobs()
-      .filter((job) => job.status === 'pending' && job.job_type !== 'customer_receipt'
+      .filter((job) => !job.held_for_review && job.status === 'pending' && job.job_type !== 'customer_receipt'
         && (job.kitchen_station_id === null || !covered.has(job.kitchen_station_id)))
       .map((job) => this.jobStationName(job)))];
   });
   printingLaunchReady = computed(() =>
+    !this.error() &&
+    this.splitReady() &&
     this.activeAgents().length > 0 &&
     this.onlineAgents() > 0 &&
     !this.uncoveredStations().length &&
@@ -544,11 +572,15 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
   }
 
   printingReadinessCopy(): string {
+    if (!this.splitReady()) {
+      return 'Both printers must be online. Printer 1: Epson for other food, drinks and both bills. Printer 2: Xprinter for ramen and dry ramen only.';
+    }
     if (this.uncoveredStations().length) {
       return 'No online printer for pending tickets: ' + this.uncoveredStations().join(', ') +
         '. Check item routes. Older tickets may print when a matching printer connects. Do not charge again.';
     }
     if (this.printingLaunchReady()) {
+      if (this.morinaga()) return 'Both print agents are online. Confirm paper output on each printer before opening.';
       return 'At least one agent is online, recent receipts have printed, and there are no failed jobs in the current window.';
     }
     if (this.activeAgents().length === 0) {

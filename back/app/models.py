@@ -386,6 +386,7 @@ class PrintJob(SQLModel, table=True):
         default=None, foreign_key="kitchen_station.id", index=True
     )
     job_type: str = Field(default="kitchen_receipt", max_length=32, index=True)
+    held_for_review: bool = Field(default=False)
     dedupe_key: str = Field(max_length=160, unique=True, index=True)
     payload: dict = Field(default_factory=dict, sa_column=_json_column(nullable=False))
     status: PrintJobStatus = Field(

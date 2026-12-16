@@ -16,6 +16,7 @@ from sqlmodel import Session, select
 from . import models
 from .db import get_session
 from .permissions import Permission, require_permission
+from .printing_service import EPSON_STATION, XPRINTER_STATION, is_morinaga
 
 
 router = APIRouter()
@@ -93,6 +94,8 @@ def create_printer_agent(
     current_user: Annotated[models.User, Depends(require_permission(Permission.SETTINGS_UPDATE))],
     session: Session = Depends(get_session),
 ) -> dict:
+    if _morinaga_lanes(session, current_user.tenant_id):
+        raise HTTPException(status_code=409, detail="Use the two-printer setup on the Morinaga tablet.")
     if body.kitchen_station_id is not None:
         station = session.get(models.KitchenStation, body.kitchen_station_id)
         if not station or station.tenant_id != current_user.tenant_id:
@@ -113,6 +116,48 @@ def create_printer_agent(
     session.commit()
     session.refresh(agent)
     return {**_agent_dict(agent), "token": raw_token}
+
+
+def _morinaga_lanes(session: Session, tenant_id: int) -> dict[str, int]:
+    tenant = session.get(models.Tenant, tenant_id)
+    if not tenant or not is_morinaga(tenant):
+        return {}
+    rows = session.exec(select(models.KitchenStation).where(
+        models.KitchenStation.tenant_id == tenant_id,
+        models.KitchenStation.name.in_((EPSON_STATION, XPRINTER_STATION)),
+    )).all()
+    lanes = {row.name: row.id for row in rows}
+    return lanes if len(rows) == len(lanes) == 2 else {}
+
+
+@router.post("/printing/morinaga/pair", status_code=201)
+def pair_morinaga_printers(
+    current_user: Annotated[models.User, Depends(require_permission(Permission.SETTINGS_UPDATE))],
+    session: Session = Depends(get_session),
+) -> list[dict]:
+    """Issue a single pair, serialized against concurrent tablet setup attempts."""
+    tid = current_user.tenant_id
+    session.exec(select(models.Tenant.id).where(models.Tenant.id == tid).with_for_update()).one()
+    lanes = _morinaga_lanes(session, tid)
+    if not lanes:
+        raise HTTPException(status_code=409, detail="Morinaga printer stations are not ready.")
+    if session.exec(select(models.PrinterAgent.id).where(
+        models.PrinterAgent.tenant_id == tid, models.PrinterAgent.active.is_(True),
+    )).first():
+        raise HTTPException(status_code=409, detail="Check existing print agents before pairing. Disable only obsolete agents.")
+    pair = []
+    for name in (EPSON_STATION, XPRINTER_STATION):
+        token = secrets.token_urlsafe(32)
+        agent = models.PrinterAgent(
+            tenant_id=tid, name=name, kitchen_station_id=lanes[name],
+            device_type="ipad_app", transport="ios_bluetooth",
+            receives_customer_receipts=name == EPSON_STATION, token_hash=_hash_agent_token(token),
+        )
+        session.add(agent)
+        session.flush()
+        pair.append({**_agent_dict(agent), "token": token})
+    session.commit()
+    return pair
 
 
 @router.delete("/printing/agents/{agent_id}")
@@ -149,6 +194,7 @@ def list_print_jobs(
             "kitchen_station_id": job.kitchen_station_id,
             "job_type": job.job_type,
             "status": job.status.value,
+            "held_for_review": job.held_for_review,
             "attempts": job.attempts,
             "last_error": job.last_error,
             "created_at": job.created_at.isoformat(),
@@ -179,6 +225,7 @@ def lease_print_jobs(
     stale = session.exec(
         select(models.PrintJob).where(
             models.PrintJob.tenant_id == agent.tenant_id,
+            models.PrintJob.held_for_review.is_(False),
             models.PrintJob.status == models.PrintJobStatus.leased,
             models.PrintJob.lease_expires_at <= now,
         )
@@ -192,6 +239,7 @@ def lease_print_jobs(
 
     statement = select(models.PrintJob).where(
         models.PrintJob.tenant_id == agent.tenant_id,
+        models.PrintJob.held_for_review.is_(False),
         models.PrintJob.status.in_([models.PrintJobStatus.pending, models.PrintJobStatus.failed]),
         models.PrintJob.available_at <= now,
         models.PrintJob.attempts < 10,
@@ -218,6 +266,7 @@ def lease_print_jobs(
         outstanding = select(prep.id).where(
             prep.tenant_id == models.PrintJob.tenant_id,
             prep.order_id == models.PrintJob.order_id,
+            prep.held_for_review.is_(False),
             prep.job_type.in_(("kitchen_receipt", "bar_receipt")),
             prep.status != models.PrintJobStatus.completed,
         ).exists()

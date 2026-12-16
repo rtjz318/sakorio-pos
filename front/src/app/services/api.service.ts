@@ -840,6 +840,7 @@ export interface PrinterAgentCreated extends PrinterAgent {
 }
 
 export interface PrintJob {
+  held_for_review?: boolean;
   id: number;
   order_id: number;
   kitchen_station_id: number | null;
@@ -3160,6 +3161,10 @@ export class ApiService {
 
   getPrinterAgents(): Observable<PrinterAgent[]> {
     return this.http.get<PrinterAgent[]>(`${this.apiUrl}/printing/agents`);
+  }
+
+  pairMorinagaPrinters(): Observable<PrinterAgentCreated[]> {
+    return this.http.post<PrinterAgentCreated[]>(`${this.apiUrl}/printing/morinaga/pair`, {});
   }
 
   createPrinterAgent(body: {

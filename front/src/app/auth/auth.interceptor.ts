@@ -48,6 +48,12 @@ function getCurrentPath(routerUrl: string): string {
 }
 
 export const authInterceptor: HttpInterceptorFn = (req, next) => {
+  // Printer agents authenticate independently, including before staff login.
+  // Never send staff cookies or refresh/log out staff for a rejected device token.
+  if (req.headers.has('X-Printer-Agent-Token')) {
+    return next(req.clone({ withCredentials: false, credentials: 'omit' }));
+  }
+
   // Do not inject ApiService here: HttpClient creation runs interceptors while ApiService is still
   // constructing (NG0200). Resolve ApiService lazily inside error handling via Injector.
   const injector = inject(Injector);

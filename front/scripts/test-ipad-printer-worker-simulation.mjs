@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import ts from 'typescript';
+import * as rxjs from 'rxjs';
 
 const root = process.cwd();
 
@@ -170,10 +171,45 @@ async function runFailureCase() {
   assert(events[1][2] === 'lease-token-3', 'failure case should fail with lease token');
 }
 
+async function runPrinterAuthCase() {
+  let staffActions = 0;
+  const api = {
+    refreshToken: () => { staffActions++; return rxjs.of({}); },
+    logout: () => { staffActions++; return rxjs.of({}); },
+  };
+  const { authInterceptor } = loadModule('src/app/auth/auth.interceptor.ts', {
+    '@angular/core': { inject: () => ({ get: () => api, url: '/dashboard' }) },
+    '@angular/router': {}, '@angular/common/http': {}, rxjs,
+    '../services/api.service': {}, '../shared/host-portal.util': { isCustomerPublicHost: () => false },
+  });
+  for (const path of ['lease?limit=5', '12/complete', '12/fail']) {
+    let calls = 0;
+    const denied = { status: 401 };
+    const request = {
+      url: '/api/printer-agent/jobs/' + path,
+      headers: { has: name => name.toLowerCase() === 'x-printer-agent-token' },
+      clone: options => ({ ...request, ...options }),
+    };
+    const result = await rxjs.firstValueFrom(authInterceptor(request, req => {
+      calls++;
+      assert(req.credentials === 'omit' && !req.withCredentials, 'printer request must omit staff credentials');
+      return rxjs.throwError(() => denied);
+    })).catch(error => error);
+    assert(result === denied && calls === 1 && staffActions === 0, 'a printer 401 must not retry or sign staff out');
+  }
+  const staff = { url: '/api/orders', headers: { has: () => false }, clone: options => ({ ...staff, ...options }) };
+  let tries = 0;
+  await rxjs.firstValueFrom(authInterceptor(staff, req => {
+    assert(req.withCredentials, 'staff requests must still send credentials');
+    return ++tries === 1 ? rxjs.throwError(() => ({ status: 401 })) : rxjs.of([]);
+  }));
+  assert(tries === 2 && staffActions === 1, 'a real staff 401 must still refresh and retry');
+}
+
 async function runWorkerCase() {
   const writes = [], completed = [], failed = [];
   let releasePoll, offline = false, loseAck = true, reconnected = 0;
-  let polls = 0;
+  let polls = 0, revoked = false, revokedPolls = 0;
   const queue = { RAMEN: [], OTHER: [] };
   const firstPoll = new Promise(resolve => { releasePoll = resolve; });
   const printer = {
@@ -197,6 +233,10 @@ async function runWorkerCase() {
       const device = headers['X-Printer-Agent-Token'];
       if (url.endsWith('/lease?limit=5')) {
         polls++;
+        if (revoked && device === 'RAMEN') {
+          revokedPolls++;
+          throw { status: 401 };
+        }
         if (polls === 1) return firstPoll;
         return queue[device].splice(0, 5);
       }
@@ -254,6 +294,13 @@ async function runWorkerCase() {
     worker.wake();
     await flush();
     assert(reconnected > 0 && completed.join() === '1,2,3,4', 'the reconnect must deliver the unsent item');
+    revoked = true;
+    worker.wake();
+    await flush();
+    worker.wake();
+    await flush();
+    assert(revokedPolls === 1 && !worker.profileStatuses().RAMEN.running &&
+      worker.profileStatuses().OTHER.running, 'only the revoked profile should stop polling');
     const beforeStop = polls;
     worker.wake();
     worker.wake();
@@ -267,6 +314,8 @@ async function runWorkerCase() {
   }
 }
 
+await runPrinterAuthCase();
+console.log('[ipad-printer-sim] Printer 401 isolation and staff session refresh checked');
 await runWorkerCase();
 console.log('[ipad-printer-sim] Immediate pickup, two stations, lost ACK, reconnect and stop checked');
 

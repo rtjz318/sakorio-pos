@@ -174,6 +174,17 @@ export class IpadPrinterWorkerService {
       else if (jobs.length === 5 && this.timers.has(profileId)) this.pendingWake.add(profileId);
       return jobs.length;
     } catch (error) {
+      if (typeof error === 'object' && error !== null && 'status' in error && error.status === 401) {
+        // A revoked token will never recover on a timer. Leave other printers running.
+        if (this.profiles.get(profileId) === profile) {
+          this.stopProfile(profileId);
+          this.patchProfileStatus(profileId, {
+            lastHeartbeatAt: null,
+            lastError: 'Printer access was rejected. Pair this printer again in Settings → Printing.',
+          });
+        }
+        return 0;
+      }
       this.patchProfileStatus(profileId, {
         connected: false,
         lastError: errorMessage(error, 'Tablet printer worker failed.'),

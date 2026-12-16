@@ -1559,6 +1559,8 @@ export interface Tax {
   created_at?: string;
 }
 
+export type LunchMode = 'auto' | 'force_lunch' | 'force_dinner';
+
 export interface TenantSettings {
   id?: number;
   payment_before_prep?: boolean;
@@ -1596,6 +1598,8 @@ export interface TenantSettings {
   /** Operational switch controlled from the cashier POS. */
   customer_online_payment_enabled?: boolean;
   lunch_specials_enabled?: boolean | null;
+  lunch_mode?: LunchMode | null;
+  lunch_active?: boolean;
   /** Safe configured/not-configured indicator; never contains the API key. */
   tenant_hitpay_configured?: boolean;
   logo_size_bytes?: number | null;
@@ -3075,9 +3079,9 @@ export class ApiService {
     );
   }
 
-  updateLunchSpecials(enabled: boolean): Observable<{ lunch_specials_enabled: boolean }> {
-    return this.http.put<{ lunch_specials_enabled: boolean }>(
-      `${this.apiUrl}/tenant/service-settings/lunch-specials`, { enabled },
+  updateLunchMode(mode: LunchMode) {
+    return this.http.put<Pick<TenantSettings, 'lunch_specials_enabled' | 'lunch_mode' | 'lunch_active'>>(
+      `${this.apiUrl}/tenant/service-settings/lunch-specials`, { mode },
     );
   }
 

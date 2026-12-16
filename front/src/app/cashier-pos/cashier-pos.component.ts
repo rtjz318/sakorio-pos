@@ -9,6 +9,7 @@ import {
   ApiService,
   CanvasTable,
   GuestQueueEntry,
+  LunchMode,
   Order,
   Product,
   ProductQuestion,
@@ -127,20 +128,20 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
               <h1>Service counter</h1>
             </div>
             <div class="pos-header-actions">
-              @if (settings()?.lunch_specials_enabled != null) {
-                <div class="customer-payment-control">
-                  <div>
-                    <span class="micro-label">Lunch Menu</span>
-                    <strong>{{ settings()?.lunch_specials_enabled ? (lunchActive() ? 'Active' : 'Scheduled') : 'Off' }}</strong>
-                    <small>Daily · 10:30 am – 4 pm</small>
+              @if (settings()?.lunch_mode; as mode) {
+                <div class="meal-panel">
+                  <div class="meal-status" aria-live="polite">
+                    <strong>{{ lunchToggleSaving() ? 'Updating…' : settings()?.lunch_active ? 'Lunch live' : 'Dinner live' }}</strong>
+                    <small>{{ mode === 'auto' ? 'Lunch 10:30 am – 4 pm' : 'Manual · stays until changed' }}</small>
                   </div>
-                  <button type="button" class="payment-toggle" role="switch" aria-label="Lunch Menu"
-                    title="Lunch dishes, drink specials and free ramen upsize"
-                    [class.payment-toggle--on]="settings()?.lunch_specials_enabled"
-                    [attr.aria-checked]="settings()?.lunch_specials_enabled"
-                    [disabled]="lunchToggleSaving()" (click)="toggleLunchSpecials()">
-                    <span></span>
-                  </button>
+                  <div class="meal-options" role="group" aria-label="Lunch Menu">
+                    @for (option of mealOptions; track option.mode) {
+                      <button type="button" [attr.aria-pressed]="mode === option.mode"
+                        [disabled]="lunchToggleSaving()" (click)="setLunchMode(option.mode)">
+                        {{ option.label }}
+                      </button>
+                    }
+                  </div>
                 </div>
               }
               <div class="customer-payment-control">
@@ -1965,6 +1966,45 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       line-height: 1.25;
     }
 
+    .meal-panel {
+      grid-column: 1 / -1;
+      display: grid;
+      gap: .3rem;
+      padding: .45rem .55rem;
+      border: 1px solid var(--color-border);
+      border-radius: var(--radius-lg);
+      background: var(--color-surface);
+    }
+    .meal-status, .meal-options {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: .3rem;
+    }
+    .meal-status { flex-wrap: wrap; font-size: .8rem; padding-inline: .2rem; }
+    .meal-status small { font-size: .73rem; color: var(--color-text-muted); }
+    .meal-options button {
+      flex: 1 0 auto;
+      min-height: 44px;
+      padding: .35rem .5rem;
+      font: inherit;
+      font-weight: 600;
+      font-size: .8rem;
+      color: inherit;
+      background: transparent;
+      border: 1px solid var(--color-border);
+      border-radius: .55rem;
+      cursor: pointer;
+    }
+    .meal-options button[aria-pressed="true"] {
+      background: var(--color-primary-strong, #a9381e);
+      border-color: var(--color-primary-strong, #a9381e);
+      color: #fff;
+    }
+    @media (max-width: 380px) {
+      .meal-options button { flex: 1 1 0; padding-inline: .15rem; }
+    }
+    .meal-options button:disabled { opacity: .65; cursor: wait; }
     .payment-toggle {
       position: relative;
       width: 3rem;
@@ -3613,6 +3653,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
       .header-copy {
         display: grid;
+        width: 100%;
         grid-template-columns: minmax(0, 1fr);
         align-items: end;
         gap: 0.5rem;
@@ -3622,6 +3663,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
         width: 100%;
         display: grid;
         grid-template-columns: minmax(0, 1fr) auto;
+      }
+
+      .meal-panel { min-width: 0; }
+
+      @media (max-width: 380px) {
+        .pos-header-actions { grid-template-columns: minmax(0, 1fr); }
       }
 
       .customer-payment-control {
@@ -6196,10 +6243,11 @@ export class CashierPosComponent {
   queueSeatTargetId = signal<number | null>(null);
   onlinePaymentToggleSaving = signal(false);
   lunchToggleSaving = signal(false);
-  lunchActive = computed(() => this.sellableProducts().some(
-    p => (p.regularPriceCents != null && p.regularPriceCents > p.priceCents)
-      || p.questions?.some(q => q.scheduled_size && resolveQuestionChoiceOptions(q).includes('Free Upsize')),
-  ));
+  readonly mealOptions = [
+    { mode: 'auto', label: 'Auto' },
+    { mode: 'force_lunch', label: 'Force Lunch' },
+    { mode: 'force_dinner', label: 'Force Dinner' },
+  ] as const;
 
   /**
    * The POS now uses the table-service drawer as the single ordering/payment workflow.
@@ -7065,17 +7113,17 @@ export class CashierPosComponent {
     void this.refreshPosData({ setLoading: true, clearError: true });
   }
 
-  async toggleLunchSpecials(): Promise<void> {
-    const enabled = this.settings()?.lunch_specials_enabled;
-    if (enabled == null || this.lunchToggleSaving()) return;
+  async setLunchMode(mode: LunchMode): Promise<void> {
+    const currentMode = this.settings()?.lunch_mode;
+    if (!currentMode || currentMode === mode || this.lunchToggleSaving()) return;
     this.lunchToggleSaving.set(true);
     this.error.set(null);
     try {
-      const saved = await firstValueFrom(this.api.updateLunchSpecials(!enabled));
+      const saved = await firstValueFrom(this.api.updateLunchMode(mode));
       this.settings.update(current => current ? { ...current, ...saved } : current);
       await this.refreshDraftPrices();
     } catch (err) {
-      this.error.set(this.getErrorMessage(err, 'Unable to update lunch specials.'));
+      this.error.set(this.getErrorMessage(err, 'Unable to update the menu. Refresh the board to check the current mode.'));
     } finally {
       this.lunchToggleSaving.set(false);
     }

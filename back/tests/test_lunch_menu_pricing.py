@@ -72,6 +72,24 @@ def test_lunch_menu_scope_and_selection():
     assert selected == {"D1", "D2", "D3", "D4", "D6", "D7", "C1", "C3"}
 
 
+@pytest.mark.parametrize("clock", ["00:01", "10:29", "10:30", "15:59", "16:00", "22:00"])
+@pytest.mark.parametrize("mode", ["auto", "force_lunch", "force_dinner"])
+def test_service_mode_controls_menu_drinks_and_sizes_together(clock, mode):
+    tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False,
+                           lunch_specials_enabled=mode != "force_dinner", force_lunch=mode == "force_lunch")
+    now = datetime.fromisoformat(f"2026-12-16T{clock}:00+08:00").astimezone(timezone.utc)
+    active = mode == "force_lunch" or (mode == "auto" and "10:30" <= clock < "16:00")
+    assert lunch.lunch_mode(tenant) == mode
+    assert lunch.lunch_menu_active(tenant, now) is active
+    ramen = lunch.lunch_menu_price(tenant, models.Product(category="Ramen"), 1280, now)
+    assert ramen.noodle_lunch is active and ramen.refresh_after_ms > 0
+    assert lunch.lunch_menu_price(tenant, models.Product(category="Dry Noodle Menu"), 1480, now) is None
+    for group, normal, deal in [("Beer", 900, 780), ("Soft Drinks", 380, 200)]:
+        drink = models.Product(category="Drinks", subcategory=group)
+        price = lunch.lunch_menu_price(tenant, drink, normal, now)
+        assert (price.effective_cents if price else normal) == (deal if active else normal)
+
+
 class TestLunchOrders(PgClientTestCase):
     def setUp(self):
         super().setUp()
@@ -199,6 +217,40 @@ class TestLunchOrders(PgClientTestCase):
         tenant.lunch_specials_enabled = None
         self.session.commit()
         assert self.client.put(url, headers=self.headers, json={"enabled": True}).status_code == 403
+
+    def test_manual_mode_change_and_legacy_recovery(self):
+        url = "/tenant/service-settings/lunch-specials"
+        self.now = self.now.replace(hour=19)
+        assert self.client.put(url, json={"mode": "force_lunch"}).status_code in (401, 403)
+        for body in ({"mode": "lunch"}, {"mode": "auto", "enabled": True}, {}):
+            assert self.client.put(url, headers=self.headers, json=body).status_code == 422
+        with patch.object(main, "publish_service_setting") as publish:
+            saved = self.client.put(url, headers=self.headers, json={"mode": "force_lunch"})
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["lunch_active"] is True
+            assert publish.call_args.args[0] == self.tenant_id
+            assert publish.call_args.args[2] == "lunch_specials_changed"
+        self.session.expire_all()
+        assert self.client.get("/tenant/service-settings", headers=self.headers).json()["lunch_mode"] == "force_lunch"
+        assert self._submit(280).status_code == 409
+        self.session.rollback()
+        assert self._submit(200).status_code == 200
+        assert self.client.put(url, headers=self.headers, json={"mode": "auto"}).json()["lunch_mode"] == "auto"
+        assert self._submit(280, staff=True).status_code == 200
+        self.now = self.now.replace(hour=12)
+        saved = self.client.put(url, headers=self.headers, json={"mode": "force_dinner"})
+        assert saved.json()["lunch_active"] is False
+        assert self._submit(200).status_code == 409
+        self.session.rollback()
+        assert self._submit(280).status_code == 200
+        assert self.client.put(url, headers=self.headers, json={"mode": "force_lunch"}).status_code == 200
+        assert self.client.put(url, headers=self.headers, json={"enabled": True}).status_code == 200
+        assert self.client.get("/tenant/service-settings", headers=self.headers).json()["lunch_mode"] == "auto"
+        assert not self.session.get(models.Tenant, self.tenant_id).force_lunch
+        tenant = self.session.get(models.Tenant, self.tenant_id)
+        tenant.lunch_specials_enabled = None
+        self.session.commit()
+        assert self.client.put(url, headers=self.headers, json={"mode": "force_lunch"}).status_code == 403
 
     def test_glass_discount_does_not_discount_bottle(self):
         product = self.session.get(models.Product, self.product_id)

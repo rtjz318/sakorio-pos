@@ -56,7 +56,9 @@ from .delivery_integration_routes import (
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
 from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts
-from .lunch_menu_pricing import lunch_category, lunch_menu_active, lunch_menu_price, lunch_setting
+from .lunch_menu_pricing import (
+    LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting,
+)
 from .order_pricing import (
     calculate_order_totals,
     percentage_cents,
@@ -3626,7 +3628,7 @@ def get_tenant_service_settings(
             int(default_tax.rate_percent) if default_tax else 0
         ),
         "customer_online_payment_enabled": bool(tenant.customer_online_payment_enabled),
-        "lunch_specials_enabled": lunch_setting(tenant),
+        **_lunch_service_settings(tenant),
         "tenant_hitpay_configured": bool(_tenant_hitpay_api_key(tenant)),
         "payment_before_prep": _paid_first_enabled(tenant),
         "ui_modules": resolve_tenant_ui_modules(tenant.ui_modules),
@@ -3639,6 +3641,23 @@ class ServiceToggle(_BaseModel):
     enabled: bool
 
 
+def _lunch_service_settings(tenant: models.Tenant) -> dict:
+    mode = lunch_mode(tenant)
+    return {
+        "lunch_specials_enabled": lunch_setting(tenant),
+        "lunch_mode": mode,
+        "lunch_active": lunch_active(mode, datetime.now(timezone.utc)),
+    }
+
+
+class LunchModeUpdate(_BaseModel, extra="forbid"):
+    mode: LunchMode
+
+
+class LegacyLunchToggle(ServiceToggle, extra="forbid"):
+    """Older tablets send only enabled: true for auto, false for dinner."""
+
+
 @app.put("/tenant/service-settings/lunch-specials")
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_admin_per_minute', 30)}/minute",
@@ -3647,17 +3666,23 @@ class ServiceToggle(_BaseModel):
 def update_lunch_specials(
     request: Request,
     response: Response,
-    setting: ServiceToggle,
+    setting: LunchModeUpdate | LegacyLunchToggle,
     current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_MARK_PAID))],
     session: Session = Depends(get_session),
 ) -> dict:
     tenant = session.get(models.Tenant, current_user.tenant_id)
     if lunch_setting(tenant) is None:
         raise HTTPException(status_code=403, detail="Lunch specials are not available")
-    tenant.lunch_specials_enabled = setting.enabled
+    mode = setting.mode if isinstance(setting, LunchModeUpdate) else (
+        "auto" if setting.enabled else "force_dinner"
+    )
+    tenant.lunch_specials_enabled = mode != "force_dinner"
+    tenant.force_lunch = mode == "force_lunch"
     session.commit()
-    publish_service_setting(tenant.id, session, "lunch_specials_changed", setting.enabled)
-    return {"lunch_specials_enabled": setting.enabled}
+    publish_service_setting(tenant.id, session, "lunch_specials_changed", tenant.lunch_specials_enabled)
+    if isinstance(setting, LegacyLunchToggle):
+        return {"lunch_specials_enabled": setting.enabled}
+    return _lunch_service_settings(tenant)
 
 
 @app.put("/tenant/service-settings/customer-online-payment")

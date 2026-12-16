@@ -7,8 +7,8 @@ android {
         applicationId "com.sakorio.pos"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 9
-        versionName "2.1.13"
+        versionCode 10
+        versionName "2.1.14"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -23,6 +23,20 @@ android {
         }
     }
 }
+
+// Validate the copied Capacitor shell, not dist/: a later sync can replace the
+// branded index with a shared web build that cannot sign in on Android.
+def nativeIndex = layout.projectDirectory.file('src/main/assets/public/index.html')
+def verifyRestaurantConfig = tasks.register('verifyRestaurantConfig') {
+    inputs.file(nativeIndex).optional()
+    doLast {
+        def shell = nativeIndex.asFile
+        if (!shell.isFile() || !(shell.getText('UTF-8') =~ /window\.__TENANT_ID__\s*=\s*[1-9][0-9]*\s*;/)) {
+            throw new GradleException('Missing Android restaurant ID. Run npm run native:configure-runtime with SAKORIO_TENANT_ID, SAKORIO_API_URL and SAKORIO_PUBLIC_ORDER_ORIGIN before syncing Capacitor.')
+        }
+    }
+}
+tasks.named('preBuild') { dependsOn(verifyRestaurantConfig) }
 
 repositories {
     flatDir{

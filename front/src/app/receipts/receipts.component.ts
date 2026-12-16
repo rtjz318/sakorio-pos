@@ -49,9 +49,9 @@ type AdjustmentMode = 'refund' | 'refund_all' | 'resolve_refund' | 'void' | 'rem
 
         <section class="summary-grid" aria-label="Receipt totals">
           <article><span>Receipts</span><strong>{{ filteredReceipts().length }}</strong></article>
-          <article><span>Gross value</span><strong>{{ money(summary().gross) }}</strong></article>
+          <article><span>Gross collected</span><strong>{{ money(summary().gross) }}</strong></article>
           <article><span>Refunded / voided</span><strong class="negative">−{{ money(summary().refunded) }}</strong></article>
-          <article><span>Net value</span><strong>{{ money(summary().net) }}</strong></article>
+          <article><span>Net collected</span><strong>{{ money(summary().net) }}</strong></article>
         </section>
 
         <section class="filters" aria-label="Receipt filters">
@@ -61,7 +61,7 @@ type AdjustmentMode = 'refund' | 'refund_all' | 'resolve_refund' | 'void' | 'rem
               type="search"
               [ngModel]="search()"
               (ngModelChange)="search.set($event)"
-              placeholder="Search receipt, table, item or payment method"
+              placeholder="Receipt, table, date (YYYY-MM-DD), item or payment"
               data-testid="receipt-search" />
           </label>
           <div class="filter-tabs" role="group" aria-label="Receipt status">
@@ -452,7 +452,11 @@ export class ReceiptsComponent implements OnInit {
   private translate = inject(TranslateService);
 
   readonly receipts = signal<Order[]>([]);
-  readonly selected = signal<Order | null>(null);
+  private readonly selectedId = signal<number | null>(null);
+  readonly selected = computed<Order | null>(() => {
+    const rows = this.filteredReceipts();
+    return rows.find(row => row.id === this.selectedId()) ?? rows[0] ?? null;
+  });
   readonly loading = signal(true);
   readonly busy = signal(false);
   readonly error = signal('');
@@ -483,6 +487,9 @@ export class ReceiptsComponent implements OnInit {
   readonly filteredReceipts = computed(() => {
     const query = this.search().trim().toLowerCase();
     const filter = this.filter();
+    const dateFormat = /^\d{4}-\d{2}-\d{2}$/.test(query)
+      ? new Intl.DateTimeFormat('sv-SE', { timeZone: this.tenant()?.timezone || undefined })
+      : null;
     return this.receipts().filter((receipt) => {
       const status = receipt.receipt_status || 'open';
       const matchesFilter =
@@ -493,8 +500,14 @@ export class ReceiptsComponent implements OnInit {
         (filter === 'voided' && ['voided', 'cancelled'].includes(status));
       if (!matchesFilter) return false;
       if (!query) return true;
+      if (dateFormat) {
+        const stamp = receipt.created_at;
+        const created = new Date(/(?:Z|[+-]\d\d:\d\d)$/i.test(stamp) ? stamp : stamp + 'Z');
+        return !isNaN(created.getTime()) && dateFormat.format(created) === query;
+      }
       const haystack = [
         this.receiptNumber(receipt),
+        '#' + receipt.id,
         receipt.table_name,
         receipt.table_group_label,
         receipt.payment_method,
@@ -508,7 +521,7 @@ export class ReceiptsComponent implements OnInit {
   });
 
   readonly summary = computed(() =>
-    this.filteredReceipts().reduce(
+    this.filteredReceipts().filter(receipt => receipt.paid_at || receipt.status === 'paid').reduce(
       (totals, receipt) => ({
         gross: totals.gross + receipt.total_cents,
         refunded: totals.refunded + (receipt.refunded_cents || 0),
@@ -531,15 +544,13 @@ export class ReceiptsComponent implements OnInit {
         next: ({ receipts, tenant }) => {
           this.receipts.set(receipts);
           this.tenant.set(tenant);
-          const currentId = this.selected()?.id;
-          this.selected.set(receipts.find((row) => row.id === currentId) || receipts[0] || null);
         },
         error: (err) => this.error.set(this.errorText(err)),
       });
   }
 
   selectReceipt(receipt: Order): void {
-    this.selected.set(receipt);
+    this.selectedId.set(receipt.id);
   }
 
   canAdjust(): boolean {

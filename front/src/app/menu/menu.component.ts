@@ -21,6 +21,7 @@ import {
 } from '../shared/product-customization-price.util';
 
 interface CartItem {
+  cartLineId?: number;
   unavailable?: boolean;
   product: Product;
   quantity: number;
@@ -110,6 +111,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   tenantHeaderBackgroundFilename = signal<string | null>(null);
 
   // Cart & Orders
+  private nextCartLineId = 0;
   cart = signal<CartItem[]>([]);
   expiredSize = expiredSize;
   needsReview = computed(() => this.cart().some(i =>
@@ -186,6 +188,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   private tenantId = 0;
   private ws: WebSocket | null = null;
   private sessionId = '';
+  private visitStartedAt?: string;
   /** Captured before this component creates any new local session state. */
   private hadStoredCustomerStateOnInit = false;
   /** When set (from staff link), PIN is not required; sent with getMenu and submitOrder. */
@@ -352,18 +355,19 @@ export class MenuComponent implements OnInit, OnDestroy {
     const storedOrderId = localStorage.getItem(activeOrderKey);
     const currentOrderId = data.active_order_id ? String(data.active_order_id) : null;
 
-    let shouldReset = false;
+    let shouldReset = !!this.visitStartedAt && this.visitStartedAt !== currentMarker;
+    this.visitStartedAt = currentMarker ?? undefined;
     if (currentMarker && storedMarker) {
-      shouldReset = currentMarker !== storedMarker;
+      shouldReset ||= currentMarker !== storedMarker;
     } else if (currentMarker && !storedMarker && this.hadStoredCustomerStateOnInit) {
       const provenCurrentParty = Boolean(
         currentOrderId
         && (storedOrderId === currentOrderId || this.cachedOrderMatches(currentOrderId))
       );
-      shouldReset = !provenCurrentParty;
+      shouldReset ||= !provenCurrentParty;
     } else if (!currentMarker && currentOrderId && storedOrderId) {
       // Backward-compatible protection for old rows without activated_at.
-      shouldReset = storedOrderId !== currentOrderId;
+      shouldReset ||= storedOrderId !== currentOrderId;
     }
 
     if (shouldReset) {
@@ -991,7 +995,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       if (existing) {
         return items.map(i => i === existing ? { ...i, quantity: i.quantity + 1 } : i);
       }
-      return [...items, { product, quantity: 1, notes: '', customization_answers: customizationAnswers }];
+      return [...items, { cartLineId: ++this.nextCartLineId, product, quantity: 1, notes: '', customization_answers: customizationAnswers }];
     });
     this.flashProductAdded(product, productKey);
   }
@@ -1250,6 +1254,8 @@ export class MenuComponent implements OnInit, OnDestroy {
   }
 
   private async doSubmitOrder() {
+    // Capture the visit with the cart, before waiting for location permission.
+    const visit = this.visitStartedAt;
     const items: OrderItemCreate[] = this.cart().map(item => ({
       product_id: item.product.id!,
       quantity: item.quantity,
@@ -1283,6 +1289,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       items,
       notes: this.orderNotes || undefined,
       session_id: this.sessionId,
+      table_session_started_at: visit,
       idempotency_key: this.activeSubmissionKey || undefined,
       staff_access: this.staffAccess ?? undefined,
       qr_access: this.qrAccess ?? undefined,
@@ -1316,7 +1323,10 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.submitting.set(false);
         this.activeSubmissionKey = null;
         const detail = err.error?.detail;
-        if (isMenuPriceChanged(err)) this.loadMenu(true);
+        if (detail?.code === 'TABLE_VISIT_CHANGED') {
+          this.clearCustomerSession(true);
+          this.loadMenu(true);
+        } else if (isMenuPriceChanged(err)) this.loadMenu(true);
         const errorMsg = typeof detail === 'string'
           ? detail
           : detail?.message || 'Failed to place order.';

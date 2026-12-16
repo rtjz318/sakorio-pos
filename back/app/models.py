@@ -140,7 +140,8 @@ class Tenant(SQLModel, table=True):
         default="sandbox", max_length=16
     )  # "sandbox" or "live"
     lunch_specials_enabled: bool | None = None  # NULL: not enrolled
-    force_lunch: bool = False  # When enabled, bypass the daily time window.
+    force_lunch: bool = False
+    lunch_override_until: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     customer_online_payment_enabled: bool = Field(
         default=True
     )  # Staff-controlled switch for customer QR self-payment
@@ -1447,6 +1448,7 @@ class OrderItemCreate(SQLModel):
 
 
 class OrderCreate(SQLModel):
+    table_session_started_at: datetime | None = None
     items: list[OrderItemCreate]
     notes: str | None = None
     session_id: str | None = None  # Session identifier for order isolation

@@ -42,7 +42,7 @@ async function pageFor(browser, viewport, pendingOrder = false, onlinePayment = 
     else if (path === '/products') json = products;
     else if (path === '/ws-token') json = {};
     else if (path === '/menu/qa-table/order') json = { order: pendingOrder ? pendingBill : null };
-    else if (path === '/menu/qa-table') json = { products, table_is_active: true,
+    else if (path === '/menu/qa-table') json = { products, table_is_active: true, table_session_started_at: table.activated_at,
       tenant_id: 3, tenant_name: settings.name, table_name: table.name, tenant_currency_code: 'SGD',
       tenant_payment_before_prep: true, tenant_hitpay_configured: true, tenant_customer_online_payment_enabled: onlinePayment,
       tenant_service_charge_percent: 10, tenant_prices_include_tax: false, tenant_default_tax_rate_percent: 9 };
@@ -174,9 +174,36 @@ async function verifyPendingCustomerOrder(browser) {
   await page.close();
 }
 
+async function verifyReceiptFilters(browser) {
+  const page = await pageFor(browser, { width: 1024, height: 768 });
+  const paid = { ...pendingBill, table_name: 'T09', status: 'paid', receipt_status: 'paid',
+    paid_at: '2026-12-15T16:05:00Z', created_at: '2026-12-15T16:01:00Z', payment_method: 'cash' };
+  const rows = [paid, { ...paid, id: 42, total_cents: 600, payment_method: 'hitpay' },
+    { ...pendingBill, id: 43, table_name: 'T10', created_at: '2026-12-15T15:59:59Z', receipt_status: 'open' }];
+  await page.route('**/api/orders?*', route => route.fulfill({ json: rows }));
+  await page.route('**/api/tenant/service-settings', route => route.fulfill({ json: { ...settings, timezone: 'Asia/Singapore' } }));
+  await page.goto(new URL('/staff/receipts', base).href);
+  const search = page.getByTestId('receipt-search');
+  const check = async (query, count, total, id) => {
+    await search.fill(query);
+    await page.waitForFunction(([n, amount, code]) =>
+      document.querySelectorAll('.receipt-row').length === n &&
+      document.querySelector('.summary-grid article:last-child strong')?.innerText.includes(amount) &&
+      document.querySelector('.receipt-detail')?.innerText.includes(code),
+      [count, total, id]);
+  };
+  await check('', 3, '13.19', '000041');
+  await check('T09', 2, '13.19', '000041');
+  await check('2026-12-16', 2, '13.19', '000041');
+  await check('#42', 1, '6.00', '000042');
+  await check('T10', 1, '0.00', '000043');
+  console.log('PASS receipt search, matching detail, Singapore dates and paid-only collection');
+  await page.close();
+}
+
 async function verifyMobileCartPage(browser) {
   const page = await pageFor(browser, { width: 360, height: 740 });
-  const drinks = Array.from({ length: 9 }, (_, index) => ({
+  const drinks = Array.from({ length: 12 }, (_, index) => ({
     ...products[2], id: 100 + index, name: `Tea ${index + 1} — house blend with roasted barley`,
   }));
   await page.route('**/api/menu/qa-table?*', route => route.fulfill({ json: {
@@ -241,6 +268,7 @@ async function verifyFreshCustomerCheckout(browser) {
     const payload = route.request().postDataJSON();
     assert.equal(payload.items[0].product_id, tea.id);
     assert.equal(payload.items[0].quantity, 1);
+    assert.equal(payload.table_session_started_at, table.activated_at);
     assert.ok(payload.idempotency_key);
     draft = { ...pendingBill, online_checkout_started: false };
     return route.fulfill({ json: { order_id: 41, payment_before_prep: true } });
@@ -545,6 +573,7 @@ async function verifyStaffTerminalAndNavigation(browser) {
     }
     await verifyPendingCustomerOrder(browser);
     await verifyMobileCartPage(browser);
+    await verifyReceiptFilters(browser);
     await verifyFreshCustomerCheckout(browser);
     await verifyCounterCheckout(browser);
     await verifyCustomerEditsUnpaidOrder(browser);

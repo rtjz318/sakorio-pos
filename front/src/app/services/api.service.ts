@@ -1675,6 +1675,7 @@ export interface OrderItemCreate {
 }
 
 export interface OrderCreate {
+  table_session_started_at?: string;
   items: OrderItemCreate[];
   notes?: string;
   session_id?: string;  // Session identifier for order isolation

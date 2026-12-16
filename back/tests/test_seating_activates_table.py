@@ -238,6 +238,18 @@ class TestSeatingActivatesTable(PgClientTestCase):
         self.assertEqual(response.json()["table_id"], self.table_id)
         self._assert_clean_active_session()
 
+        # No order yet: the first party still owns this table.
+        second = self.client.post("/queue", headers=self.headers, json={
+            "customer_name": "Another party", "customer_phone": "+6590000019", "party_size": 2,
+        })
+        self.assertEqual(second.status_code, 200, second.text)
+        conflict = self.client.put(
+            f"/queue/{second.json()['id']}/seat", headers=self.headers,
+            json={"table_id": self.table_id},
+        )
+        self.assertEqual(conflict.status_code, 400, conflict.text)
+        self.assertIn("occupied", conflict.json()["detail"])
+
         table_status_response = self.client.get("/tables/with-status", headers=self.headers)
         self.assertEqual(table_status_response.status_code, 200, table_status_response.text)
         table_status = next(

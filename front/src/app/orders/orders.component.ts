@@ -4608,6 +4608,7 @@ export class OrdersComponent implements OnInit, OnDestroy {
       this.processingPayment.set(true);
       const opts = {
         tipEntryMode: 'overpayment' as const,
+        expectedTotalCents: sub,
         tipAmountCents: tip,
         amountPaidCents: paid > 0 ? paid : undefined,
       };
@@ -4631,7 +4632,7 @@ export class OrdersComponent implements OnInit, OnDestroy {
       this.paymentTipPercent > 0 && this.tipPresetsForPayment().includes(this.paymentTipPercent)
         ? this.paymentTipPercent
         : null;
-    const presetOpts = { tipEntryMode: 'preset' as const, tipPercent: tip };
+    const presetOpts = { tipEntryMode: 'preset' as const, tipPercent: tip, expectedTotalCents: this.orderPaymentAmountBeforeTip(order) };
     const req = this.api.markOrderPaid(order.id, this.paymentMethod, presetOpts);
     req.subscribe({
       next: () => {

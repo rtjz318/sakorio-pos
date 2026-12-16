@@ -41,6 +41,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.session.commit()
         self.table_id, self.token, self.product_id = table.id, table.token, product.id
         self.qr = main._sign_public_table_qr_access(table.token)
+        self.visit = main._ensure_aware_utc(table.activated_at).isoformat()
         access = security.create_access_token(
             {"sub": user.email, "tenant_id": tenant.id, "token_version": user.token_version},
             expires_delta=timedelta(minutes=30),
@@ -53,7 +54,9 @@ class TestPaidFirstOrders(PgClientTestCase):
         if staff:
             response = self.client.post("/orders/staff", json={**payload, "table_id": self.table_id}, headers=self.headers)
         else:
-            response = self.client.post(f"/menu/{self.token}/order", json={**payload, "qr_access": self.qr})
+            response = self.client.post(f"/menu/{self.token}/order", json={
+                **payload, "qr_access": self.qr, "table_session_started_at": self.visit,
+            })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(response.json()["payment_before_prep"])
         return response.json()["order_id"]
@@ -81,8 +84,36 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         return {order["id"] for order in response.json()}
 
-    def _take_cash(self, order_id):
-        return self.client.put(f"/orders/{order_id}/mark-paid", json={"payment_method": "cash"}, headers=self.headers)
+    def _take_cash(self, order_id, total=2560):
+        return self.client.put(f"/orders/{order_id}/mark-paid", json={
+            "payment_method": "cash", "expected_total_cents": total,
+        }, headers=self.headers)
+
+    def test_old_visit_and_missing_visit_cannot_place_orders(self):
+        self.assertEqual(self.client.post(f"/tables/{self.table_id}/close", headers=self.headers).status_code, 200)
+        self.assertEqual(self.client.post(f"/tables/{self.table_id}/activate", headers=self.headers).status_code, 200)
+        for marker in (None, self.visit):
+            r = self.client.post(f"/menu/{self.token}/order", json={
+                "qr_access": self.qr, "table_session_started_at": marker,
+                "items": [{"product_id": self.product_id, "quantity": 1}],
+            })
+            self.assertEqual(r.status_code, 409)
+            self.assertEqual(r.json()["detail"]["code"], "TABLE_VISIT_CHANGED")
+        self.visit = self.client.get(f"/menu/{self.token}", params={"qr_access": self.qr}).json()["table_session_started_at"]
+        self.assertTrue(self._draft())
+
+    def test_stale_or_missing_total_never_releases_counter_bill(self):
+        self._set_online_payment(False)
+        oid = self._draft()
+        self.assertEqual(self._request_counter_payment(oid).status_code, 200)
+        for method in ("cash", "card_terminal"):
+            for opts in ({}, {"expected_total_cents": 500}):
+                result = self.client.put(f"/orders/{oid}/mark-paid", headers=self.headers,
+                                         json={"payment_method": method, **opts})
+                self.assertEqual(result.status_code, 409)
+                self.assertEqual(len(self._all_print_jobs(oid)), 1)
+                self.assertIsNone(self.session.get(models.Order, oid, populate_existing=True).paid_at)
+        self.assertEqual(self._take_cash(oid).status_code, 200)
 
     def _set_online_payment(self, enabled):
         result = self.client.put("/tenant/service-settings/customer-online-payment",
@@ -175,7 +206,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         order_id = response.json()["order_id"]
         self.assertEqual(self._all_print_jobs(order_id), [])
-        self.assertEqual(self._take_cash(order_id).status_code, 200)
+        self.assertEqual(self._take_cash(order_id, 4360).status_code, 200)
         self.assertEqual(len(self._all_print_jobs(order_id)), 7)
 
         def lease(index):
@@ -247,7 +278,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         unauthorized = self.client.put(f"/orders/{order_id}/mark-paid", json={"payment_method": "terminal"})
         self.assertGreaterEqual(unauthorized.status_code, 400)
         paid = self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers,
-                               json={"payment_method": "terminal"})
+                               json={"payment_method": "terminal", "expected_total_cents": 2560})
         self.assertEqual(paid.status_code, 200, paid.text)
         self.assertGreaterEqual(self._take_cash(order_id).status_code, 400)
         self.assertIn(order_id, self._kitchen_ids())
@@ -537,7 +568,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.session.commit()
         response = self.client.post(f"/menu/{self.token}/order", json={
             "items": [{"product_id": self.product_id, "quantity": 1}, {"product_id": drink.id, "quantity": 1}],
-            "idempotency_key": "two-lines", "qr_access": self.qr,
+            "idempotency_key": "two-lines", "qr_access": self.qr, "table_session_started_at": self.visit,
         })
         self.assertEqual(response.status_code, 200, response.text)
         order_id = response.json()["order_id"]
@@ -876,7 +907,7 @@ class TestPaidFirstOrders(PgClientTestCase):
     def test_mor_d02_confirmed_terminal_payment_and_served_then_close(self):
         order_id = self._draft(staff=True)
         response = self.client.put(f"/orders/{order_id}/mark-paid",
-                                   json={"payment_method": "card_terminal"}, headers=self.headers)
+                                   json={"payment_method": "card_terminal", "expected_total_cents": 2560}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         close = self.client.post(f"/tables/{self.table_id}/close", headers=self.headers)
         self.assertEqual(close.status_code, 409, close.text)

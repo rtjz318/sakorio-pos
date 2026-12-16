@@ -134,7 +134,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                 <div class="meal-panel">
                   <div class="meal-status" aria-live="polite">
                     <strong>{{ lunchToggleSaving() ? 'Updating…' : settings()?.lunch_active ? 'Lunch live' : 'Dinner live' }}</strong>
-                    <small>{{ mode === 'auto' ? 'Lunch 10:30 am – 4 pm' : 'Manual · stays until changed' }}</small>
+                    <small>{{ mode === 'auto' ? 'Lunch 10:30 am – 4 pm' : 'Auto resumes within 15 min' }}</small>
                   </div>
                   <div class="meal-options" role="group" aria-label="Lunch Menu">
                     @for (option of mealOptions; track option.mode) {
@@ -8405,7 +8405,7 @@ export class CashierPosComponent {
       }
 
       if (mode === 'cash' || mode === 'card_terminal') {
-        await firstValueFrom(this.api.markOrderPaid(orderId, mode, terminalFallback ? { expectedTotalCents: checkoutAmountCents } : undefined));
+        await firstValueFrom(this.api.markOrderPaid(orderId, mode, { expectedTotalCents: checkoutAmountCents }));
         this.applyPaidOrderLocally(orderId, tableId, mode);
         if (this.isViewingTable(tableId)) this.selectSavedOrder(tableId, orderId);
         this.lastCheckoutOutcome.set({

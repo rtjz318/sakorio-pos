@@ -167,6 +167,24 @@ class TestReceiptAdjustments(PgClientTestCase):
         delete = self.client.delete(f"/orders/{order_id}", headers=_headers(self.owner))
         self.assertEqual(delete.status_code, 409, delete.text)
 
+    def test_later_void_removes_prior_day_sale_without_creating_a_new_sale(self):
+        order_id, _ = self._paid_order()
+        old = datetime.now(timezone.utc) - timedelta(days=2)
+        order = self.session.get(models.Order, order_id)
+        order.created_at = order.paid_at = old
+        self.session.add(order)
+        self.session.commit()
+        day = old.date().isoformat()
+        url = f"/reports/sales?from_date={day}&to_date={day}"
+        before = self.client.get(url, headers=_headers(self.owner)).json()["summary"]
+        self.assertEqual(before["total_collected_cents"], 2000)
+        voided = self.client.post(f"/receipts/{order_id}/void",
+                                  json={"reason": "Prior-day duplicate"}, headers=_headers(self.owner))
+        self.assertEqual(voided.status_code, 200, voided.text)
+        after = self.client.get(url, headers=_headers(self.owner)).json()["summary"]
+        self.assertEqual(after["total_collected_cents"], 0)
+        self.assertEqual(after["total_orders"], 0)
+
     def test_report_counts_valid_sale_but_excludes_voided_sale(self) -> None:
         kept_order_id, _ = self._paid_order()
         second_table = models.Table(

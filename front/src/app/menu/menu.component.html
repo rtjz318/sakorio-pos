@@ -522,7 +522,7 @@
     </header>
     <div class="cart-expanded-content">
       <div class="cart-items-list">
-        @for (item of cart(); track $index) {
+        @for (item of cart(); track item.cartLineId) {
         <div class="cart-item-card" [class.just-added]="isCartLineJustAdded(item)">
           <div class="cart-item-info">
             <span class="cart-item-name">{{ item.product.name }}</span>

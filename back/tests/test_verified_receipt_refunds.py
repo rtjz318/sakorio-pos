@@ -66,7 +66,8 @@ class TestVerifiedRefunds(PgClientTestCase):
         order_id = response.json()["order_id"]
         item = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).one()
         if paid:
-            payment = self.client.put(f"/orders/{order_id}/mark-paid", headers=self.owner, json={"payment_method": "cash"})
+            payment = self.client.put(f"/orders/{order_id}/mark-paid", headers=self.owner,
+                                      json={"payment_method": "cash", "expected_total_cents": 4964})
             self.assertEqual(payment.status_code, 200, payment.text)
         charge_id = str(uuid4())
         if hitpay:

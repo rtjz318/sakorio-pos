@@ -57,7 +57,7 @@ from .social_routes import router as social_router
 from .printing_routes import router as printing_router
 from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts
 from .lunch_menu_pricing import (
-    LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting,
+    LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting, override_deadline,
 )
 from .order_pricing import (
     calculate_order_totals,
@@ -3642,11 +3642,12 @@ class ServiceToggle(_BaseModel):
 
 
 def _lunch_service_settings(tenant: models.Tenant) -> dict:
-    mode = lunch_mode(tenant)
+    now = datetime.now(timezone.utc)
+    mode = lunch_mode(tenant, now)
     return {
-        "lunch_specials_enabled": lunch_setting(tenant),
+        "lunch_specials_enabled": None if mode is None else mode != "force_dinner",
         "lunch_mode": mode,
-        "lunch_active": lunch_active(mode, datetime.now(timezone.utc)),
+        "lunch_active": lunch_active(mode, now),
     }
 
 
@@ -3678,6 +3679,7 @@ def update_lunch_specials(
     )
     tenant.lunch_specials_enabled = mode != "force_dinner"
     tenant.force_lunch = mode == "force_lunch"
+    tenant.lunch_override_until = override_deadline(datetime.now(timezone.utc)) if mode != "auto" else None
     session.commit()
     publish_service_setting(tenant.id, session, "lunch_specials_changed", tenant.lunch_specials_enabled)
     if isinstance(setting, LegacyLunchToggle):
@@ -9796,6 +9798,51 @@ def _table_blocks_reservation_slot(
     return start <= slot_utc < end
 
 
+def _lock_booking_pool(session: Session, tenant_id: int) -> models.Tenant:
+    # Serialize allocation across overlapping slots and table groups, not across tenants.
+    tenant = session.exec(select(models.Tenant).where(models.Tenant.id == tenant_id)
+                          .with_for_update(key_share=True).execution_options(populate_existing=True)).first()
+    if not tenant:
+        raise HTTPException(404, "Tenant not found")
+    return tenant
+
+
+def _assign_available_unit(session: Session, tenant: models.Tenant, booking: models.Reservation,
+                           pool: list[tuple[int, int]]) -> None:
+    # The capacity calculation already excluded busy groups and the walk-in reserve.
+    for seats, table_id in sorted(pool, key=lambda unit: unit[1] != booking.table_id):
+        if seats < booking.party_size:
+            continue
+        table = session.get(models.Table, table_id)
+        if not table or table.tenant_id != tenant.id:
+            continue
+        if table.floor_id is not None:
+            floor = session.get(models.Floor, table.floor_id)
+            if not floor or not floor.is_active or not _floor_matches_seating_preference(floor, booking.seating_preference):
+                continue
+        members = _group_member_table_ids(session, tenant.id, table)
+        if not _conflicting_assigned_reservation(session, booking, members, tenant):
+            booking.table_id = table_id
+            return
+    raise HTTPException(409, "No matching table remains available. Choose another time.")
+
+
+def _lock_seating_group(session: Session, tenant_id: int, table: models.Table) -> list[int]:
+    members = _group_member_table_ids(session, tenant_id, table)
+    rows = session.exec(select(models.Table).where(
+        models.Table.tenant_id == tenant_id, models.Table.id.in_(members)
+    ).order_by(models.Table.id).with_for_update().execution_options(populate_existing=True)).all()
+    if len(rows) != len(members) or any(row.is_active for row in rows) or session.exec(
+        select(models.Reservation.id).where(models.Reservation.tenant_id == tenant_id,
+            models.Reservation.table_id.in_(members), models.Reservation.status == models.ReservationStatus.seated)
+    ).first() or session.exec(
+        select(models.GuestQueueEntry.id).where(models.GuestQueueEntry.tenant_id == tenant_id,
+            models.GuestQueueEntry.seated_table_id.in_(members), models.GuestQueueEntry.status == models.GuestQueueStatus.seated)
+    ).first():
+        raise HTTPException(400, "Table is already occupied")
+    return members
+
+
 def _reservable_capacity_for_tenant(
     session: Session,
     tenant_id: int,
@@ -9806,6 +9853,7 @@ def _reservable_capacity_for_tenant(
     _now_utc: datetime | None = None,
     floor_id: int | None = None,
     availability_context: dict[str, Any] | None = None,
+    available_units: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int]:
     """Seats and table count in the reservation pool for one slot.
 
@@ -9918,6 +9966,8 @@ def _reservable_capacity_for_tenant(
     if walk >= len(units):
         return (0, 0)
     pool = units[walk:]
+    if available_units is not None:
+        available_units.extend(pool)
     total_seats = sum(u[0] for u in pool)
     n_tables = len(pool)
     cap = tenant.reservation_max_guests_per_slot
@@ -10599,8 +10649,10 @@ def create_reservation(
             )
         else:
             eff_floor = None
+    tenant = _lock_booking_pool(session, tenant_id)
+    units = []
     total_seats, total_tables = _reservable_capacity_for_tenant(
-        session, tenant_id, res_date, tenant, res_time, floor_id=eff_floor
+        session, tenant_id, res_date, tenant, res_time, floor_id=eff_floor, available_units=units
     )
     max_party_unit = _largest_reservable_party_unit_for_tenant(
         session, tenant_id, res_date, tenant, res_time, floor_id=eff_floor
@@ -10664,6 +10716,7 @@ def create_reservation(
         preferred_floor_id=eff_floor,
         locale=lang,
     )
+    _assign_available_unit(session, tenant, reservation, units)
     session.add(reservation)
     session.commit()
     session.refresh(reservation)
@@ -11283,6 +11336,7 @@ def update_reservation(
     lang: str = Depends(_get_requested_language),
 ) -> dict:
     """Update reservation. Only when status is booked. Staff only."""
+    _lock_booking_pool(session, current_user.tenant_id)
     reservation = session.exec(
         select(models.Reservation).where(
             models.Reservation.id == reservation_id,
@@ -11379,13 +11433,14 @@ def update_reservation(
         reservation.service_type,
     )
     cap_floor = reservation.preferred_floor_id
+    units = []
     total_seats, total_tables = _reservable_capacity_for_tenant(
         session,
         current_user.tenant_id,
         reservation.reservation_date,
         tenant,
         reservation.reservation_time,
-        floor_id=cap_floor,
+        floor_id=cap_floor, available_units=units,
     )
     reserved_guests, reserved_parties = _demand_for_slot(
         session,
@@ -11400,6 +11455,7 @@ def update_reservation(
             status_code=400,
             detail=f"Slot is over capacity: {reserved_guests + reservation.party_size} guests / {reserved_parties + 1} parties for this time (max {total_seats} seats, {total_tables} tables).",
         )
+    _assign_available_unit(session, tenant, reservation, units)
     reservation.updated_at = datetime.now(timezone.utc)
     session.add(reservation)
     session.commit()
@@ -11417,6 +11473,9 @@ def update_reservation_status(
     session: Session = Depends(get_session),
 ) -> dict:
     """Update reservation status (e.g. cancel, seat, finish). Staff only."""
+    _lock_booking_pool(session, current_user.tenant_id)
+    if body.status in (models.ReservationStatus.booked, models.ReservationStatus.seated):
+        raise HTTPException(409, "Use the reservation assignment or seating workflow.")
     reservation = session.exec(
         select(models.Reservation).where(
             models.Reservation.id == reservation_id,
@@ -11455,6 +11514,7 @@ def assign_reservation_table(
     lang: str = Depends(_get_requested_language),
 ) -> dict:
     """Reserve a table for a future booking without starting a live table session."""
+    _lock_booking_pool(session, current_user.tenant_id)
     reservation = session.exec(
         select(models.Reservation).where(
             models.Reservation.id == reservation_id,
@@ -11521,6 +11581,7 @@ def seat_reservation(
     lang: str = Depends(_get_requested_language),
 ) -> dict:
     """Assign table to reservation (seat the party). Staff only."""
+    _lock_booking_pool(session, current_user.tenant_id)
     reservation = session.exec(
         select(models.Reservation).where(
             models.Reservation.id == reservation_id,
@@ -11549,12 +11610,7 @@ def seat_reservation(
         fl = session.get(models.Floor, table.floor_id)
         if fl and fl.tenant_id == current_user.tenant_id:
             _validate_floor_seating_pair_or_raise(fl, getattr(reservation, "seating_preference", None), lang)
-    member_ids = _group_member_table_ids(session, current_user.tenant_id, table)
-    if any((mt := session.get(models.Table, mid)) and mt.is_active for mid in member_ids):
-        raise HTTPException(
-            status_code=400,
-            detail="Table has an active ordering session; close the table or finish orders before seating a reservation here.",
-        )
+    member_ids = _lock_seating_group(session, current_user.tenant_id, table)
     # Check no member table is currently occupied.
     for mid in member_ids:
         active_order = session.exec(
@@ -11816,7 +11872,7 @@ def _seat_queue_entry_on_table(
     group_total = _group_total_seats(session, tenant_id, table)
     if group_total < queue_entry.party_size:
         raise HTTPException(status_code=400, detail="Table capacity is less than party size")
-    member_ids = _group_member_table_ids(session, tenant_id, table)
+    member_ids = _lock_seating_group(session, tenant_id, table)
     for mid in member_ids:
         active_order = session.exec(
             select(models.Order).where(
@@ -12127,6 +12183,8 @@ def update_guest_queue_status(
     ).first()
     if not queue_entry:
         raise HTTPException(status_code=404, detail="Queue entry not found")
+    if body.status in (models.GuestQueueStatus.seated, models.GuestQueueStatus.converted_to_reservation):
+        raise HTTPException(409, "Use the seating or reservation workflow to assign a table.")
     now_utc = datetime.now(timezone.utc)
     queue_entry.status = body.status
     if body.status == models.GuestQueueStatus.notified:
@@ -12162,6 +12220,7 @@ def seat_guest_queue_entry(
     current_user: models.User = Depends(require_permission(Permission.RESERVATION_WRITE)),
     session: Session = Depends(get_session),
 ) -> dict:
+    tenant = _lock_booking_pool(session, current_user.tenant_id)
     queue_entry = session.exec(
         select(models.GuestQueueEntry).where(
             models.GuestQueueEntry.id == queue_entry_id,
@@ -12192,6 +12251,7 @@ def convert_guest_queue_to_reservation(
     current_user: models.User = Depends(require_permission(Permission.RESERVATION_WRITE)),
     session: Session = Depends(get_session),
 ) -> dict:
+    tenant = _lock_booking_pool(session, current_user.tenant_id)
     queue_entry = session.exec(
         select(models.GuestQueueEntry).where(
             models.GuestQueueEntry.id == queue_entry_id,
@@ -12226,6 +12286,19 @@ def convert_guest_queue_to_reservation(
         seating_preference=body.seating_preference,
         preferred_floor_id=queue_entry.preferred_floor_id,
     )
+    units = []
+    _raise_if_reservation_time_invalid_for_opening_hours(
+        session, tenant, reservation_date, reservation_time, reservation.service_type
+    )
+    seats, tables = _reservable_capacity_for_tenant(
+        session, tenant.id, reservation_date, tenant, reservation_time,
+        floor_id=reservation.preferred_floor_id, available_units=units,
+    )
+    guests, parties = _demand_for_slot(session, tenant.id, reservation_date, reservation_time,
+                                        floor_id=reservation.preferred_floor_id)
+    if parties >= tables or guests + reservation.party_size > seats:
+        raise HTTPException(409, "This time slot is full.")
+    _assign_available_unit(session, tenant, reservation, units)
     session.add(reservation)
     session.flush()
     queue_entry.linked_reservation_id = reservation.id
@@ -13937,6 +14010,16 @@ def _create_table_order(
             detail="Table is not accepting orders. Please ask staff to activate the table."
         )
 
+    if not from_staff_pos and table.activated_at is not None and (
+        paid_first or order_data.table_session_started_at is not None
+    ):
+        marker = order_data.table_session_started_at
+        if marker is None or _ensure_aware_utc(marker) != _ensure_aware_utc(table.activated_at):
+            raise HTTPException(409, detail={
+                "code": "TABLE_VISIT_CHANGED",
+                "message": "This table has a new visit. Scan the QR again before ordering.",
+            })
+
     # ============ GET OR CREATE SHARED ORDER ============
     # Order is created when table is activated only as a slot; we create it on first item add.
     # If no active order yet, we will create one below (requires at least one item).
@@ -14873,12 +14956,44 @@ def list_orders(
             models.ReceiptRefund.tenant_id == current_user.tenant_id,
         ).order_by(models.ReceiptRefund.id)).all():
             refunds_by_order.setdefault(refund.order_id, []).append(refund_public(refund))
-    orders = session.exec(
-        select(models.Order)
-        .where(models.Order.tenant_id == current_user.tenant_id)
-        .where(models.Order.deleted_at.is_(None))
-        .order_by(models.Order.created_at.desc())
-    ).all()
+    query = select(models.Order).where(
+        models.Order.tenant_id == current_user.tenant_id,
+        models.Order.deleted_at.is_(None),
+    )
+    if kitchen_view:
+        outstanding = select(models.OrderItem.order_id).where(
+            models.OrderItem.removed_by_customer == False,
+            models.OrderItem.removed_by_user_id.is_(None),
+            models.OrderItem.status.notin_([models.OrderItemStatus.delivered, models.OrderItemStatus.cancelled]),
+        )
+        query = query.where(models.Order.id.in_(outstanding))
+    orders = session.exec(query.order_by(models.Order.created_at.desc())).all()
+    if not orders:
+        return []
+
+    # Load each relationship once per page instead of re-reading every ticket per poll.
+    tables = session.exec(select(models.Table).where(models.Table.tenant_id == current_user.tenant_id)).all()
+    table_by_id = {t.id: t for t in tables}
+    groups: dict[int, list[str]] = {}
+    for t in tables:
+        if t.table_group_id:
+            groups.setdefault(t.table_group_id, []).append(t.name or "")
+    group_labels = {gid: " + ".join(sorted(names)) for gid, names in groups.items()}
+    items_by_order: dict[int, list[models.OrderItem]] = {}
+    order_ids = [o.id for o in orders]
+    for offset in range(0, len(order_ids), 1000):
+        for item in session.exec(select(models.OrderItem).where(
+            models.OrderItem.order_id.in_(order_ids[offset:offset + 1000])
+        ).order_by(models.OrderItem.removed_by_customer, models.OrderItem.id)):
+            items_by_order.setdefault(item.order_id, []).append(item)
+    product_ids = {item.product_id for items in items_by_order.values() for item in items}
+    product_map = {p.id: p for p in session.exec(select(models.Product).where(
+        models.Product.tenant_id == current_user.tenant_id, models.Product.id.in_(product_ids)
+    ))}
+    customer_ids = {o.billing_customer_id for o in orders if o.billing_customer_id}
+    customers = {c.id: c for c in session.exec(select(models.BillingCustomer).where(
+        models.BillingCustomer.tenant_id == current_user.tenant_id, models.BillingCustomer.id.in_(customer_ids)
+    ))} if customer_ids else {}
 
     adjustment_rows = session.exec(
         select(models.ReceiptAdjustment)
@@ -14912,33 +15027,12 @@ def list_orders(
     for order in orders:
         if kitchen_view and _awaiting_prep_release(order):
             continue
-        table = session.exec(select(models.Table).where(models.Table.id == order.table_id)).first()
-        
-        # Get items, optionally including removed ones
-        if include_removed:
-            items = session.exec(
-                select(models.OrderItem)
-                .where(models.OrderItem.order_id == order.id)
-                .order_by(models.OrderItem.removed_by_customer.asc(), models.OrderItem.id.asc())
-            ).all()
-        else:
-            items = session.exec(
-                select(models.OrderItem)
-                .where(
-                    models.OrderItem.order_id == order.id,
-                    models.OrderItem.removed_by_customer == False
-                )
-            ).all()
-        
-        # Compute order status from items (if not paid or cancelled)
+        table = table_by_id.get(order.table_id)
+        all_items = items_by_order.get(order.id, [])
+        items = all_items if include_removed else [item for item in all_items if not item.removed_by_customer]
         computed_status = order.status
-        if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
-            computed_status = compute_order_status_from_items(
-                session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order.id)).all()
-            )
-        
-        # Get all items for removed count calculation
-        all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order.id)).all()
+        if order.status not in (models.OrderStatus.paid, models.OrderStatus.cancelled):
+            computed_status = compute_order_status_from_items(all_items)
         
         # Calculate total from active items only (exclude items removed by customer OR staff, and cancelled)
         active_items = [
@@ -14987,19 +15081,9 @@ def list_orders(
         else:
             receipt_status = "open"
 
-        # Product categories for kitchen/bar display filtering (one query per order)
-        product_ids = list({i.product_id for i in items})
-        product_map = {}
-        if product_ids:
-            products = session.exec(
-                select(models.Product).where(models.Product.id.in_(product_ids))
-            ).all()
-            product_map = {p.id: p for p in products}
-
-        # Billing customer for tax invoice (if set)
         billing_customer = None
         if order.billing_customer_id:
-            bc = session.get(models.BillingCustomer, order.billing_customer_id)
+            bc = customers.get(order.billing_customer_id)
             if bc and bc.tenant_id == current_user.tenant_id:
                 billing_customer = {
                     "id": bc.id,
@@ -15052,7 +15136,7 @@ def list_orders(
 
         tg_label = None
         if table:
-            tg_label = _table_group_display_label(session, current_user.tenant_id, table)
+            tg_label = group_labels.get(table.table_group_id)
 
         table_display = "Unknown"
         if getattr(order, "delivery_integration_id", None):
@@ -15277,11 +15361,13 @@ def mark_order_paid(
     tenant = session.get(models.Tenant, current_user.tenant_id)
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
-    if order.staff_terminal_checkout and (
-        method != "terminal" or payment_data.expected_total_cents is None or not tenant
-        or payment_data.expected_total_cents != calculate_order_totals(order.items, tenant=tenant, order=order).total_cents
-    ):
+    if order.staff_terminal_checkout and method != "terminal":
         raise HTTPException(409, "Record the confirmed terminal payment for the current bill total.")
+    expected = payment_data.expected_total_cents
+    if order.payment_before_prep or order.staff_terminal_checkout or expected is not None:
+        current_total = calculate_order_totals(order.items, tenant=tenant, order=order).total_cents
+        if expected is None or expected != current_total:
+            raise HTTPException(409, "Bill total changed. Refresh the bill and confirm the amount before taking payment.")
     tip_pct, tip_amt = _resolve_tip_for_mark_paid(
         session, tenant, order_id, payment_data
     )

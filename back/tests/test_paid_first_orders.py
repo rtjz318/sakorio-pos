@@ -21,6 +21,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         tenant = models.Tenant(
             name="Paid First QA", currency_code="SGD", hitpay_mode="sandbox",
             hitpay_api_key="qa-key", hitpay_webhook_salt="qa-salt",
+            print_restaurant_receipt_copy=True,
         )
         self.session.add(tenant)
         self.session.flush()
@@ -65,6 +66,15 @@ class TestPaidFirstOrders(PgClientTestCase):
 
     def _all_print_jobs(self, order_id):
         return self.session.exec(select(models.PrintJob).where(models.PrintJob.order_id == order_id)).all()
+
+    def _assert_paid_copies(self, order_id, method):
+        copies = {j.payload["station_name"]: j.payload for j in self._all_print_jobs(order_id)
+                  if j.payload["receipt_type"] == "CUSTOMER RECEIPT"}
+        self.assertEqual(set(copies), {"Customer Copy", "Restaurant Copy"})
+        self.assertEqual({**copies["Customer Copy"], "station_name": "Restaurant Copy"}, copies["Restaurant Copy"])
+        self.assertEqual(copies["Customer Copy"]["payment_method"], method)
+        self.assertEqual(copies["Customer Copy"]["total_cents"], 2560)
+        self.assertEqual(copies["Customer Copy"]["items"][0]["quantity"], 2)
 
     def _kitchen_ids(self):
         response = self.client.get("/orders", params={"for_kitchen": "true"}, headers=self.headers)
@@ -176,7 +186,8 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertIn(order_id, self._kitchen_ids())
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
         copies = [j.payload["receipt_type"] for j in self._all_print_jobs(order_id) if j.job_type == "customer_receipt"]
-        self.assertCountEqual(copies, ["UNPAID BILL", "CUSTOMER RECEIPT"])
+        self.assertCountEqual(copies, ["UNPAID BILL", "CUSTOMER RECEIPT", "CUSTOMER RECEIPT"])
+        self._assert_paid_copies(order_id, "terminal")
         second = self._draft(key="round-after-toggle-on")
         self.assertEqual(self._request_counter_payment(second).status_code, 409)
         self.assertEqual(self._take_cash(second).status_code, 409)
@@ -189,7 +200,8 @@ class TestPaidFirstOrders(PgClientTestCase):
         paid = self._take_cash(order_id)
         self.assertEqual(paid.status_code, 200, paid.text)
         self.assertEqual(paid.json()["payment_method"], "cash")
-        self.assertEqual(len(self._all_print_jobs(order_id)), 4)
+        self.assertEqual(len(self._all_print_jobs(order_id)), 5)
+        self._assert_paid_copies(order_id, "cash")
 
     def test_toggle_off_does_not_switch_an_existing_hitpay_attempt_to_counter(self):
         order_id = self._draft()
@@ -235,7 +247,8 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(order.hitpay_charge_id, "charge-paid-first")
         self.assertIsNotNone(order.prep_released_at)
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
-        self.assertEqual(sum(j.job_type == "customer_receipt" for j in self._all_print_jobs(order_id)), 1)
+        self.assertEqual(sum(j.job_type == "customer_receipt" for j in self._all_print_jobs(order_id)), 2)
+        self._assert_paid_copies(order_id, "hitpay")
 
     def test_mor_d04_uncertain_provider_create_blocks_retry_and_release(self):
         order_id = self._draft()
@@ -314,7 +327,7 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(self._checkout(order_id).json()["status"], "paid")
             create.assert_called_once()
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
-        self.assertEqual(sum(j.job_type == "customer_receipt" for j in self._all_print_jobs(order_id)), 1)
+        self.assertEqual(sum(j.job_type == "customer_receipt" for j in self._all_print_jobs(order_id)), 2)
 
     def test_expired_unpaid_can_be_replaced_only_with_a_new_reference(self):
         order_id = self._draft()

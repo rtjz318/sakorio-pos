@@ -311,6 +311,20 @@ def test_customer_receipt_is_idempotent():
     assert session.added == []
 
 
+def test_paid_receipt_copies_are_idempotent_even_if_enqueue_is_called_again():
+    customer = models.PrintJob(tenant_id=1, order_id=55, dedupe_key="order:55:customer-receipt",
+                               payload={"station_name": "Customer Copy", "total_cents": 1500})
+    restaurant = models.PrintJob(tenant_id=1, order_id=55, dedupe_key="order:55:restaurant-receipt",
+                                 payload={**customer.payload, "station_name": "Restaurant Copy"})
+    tenant = models.Tenant(id=1, name="Receipt QA", print_restaurant_receipt_copy=True)
+    order = models.Order(id=55, tenant_id=1, table_id=7)
+    for existing in ([customer], [customer, restaurant]):
+        session = _Session(existing, [])
+        assert enqueue_customer_receipt(session, tenant=tenant, table=None, order=order) is customer
+        assert [job.dedupe_key for job in session.added] == ([] if len(existing) == 2 else [restaurant.dedupe_key])
+        assert all(job.payload == restaurant.payload for job in session.added)
+
+
 def test_receipt_payload_contract_sanitizes_messy_printer_data():
     payload = validate_receipt_payload(
         {

@@ -89,6 +89,7 @@ class Tenant(SQLModel, table=True):
     # remain available so archived demos can still be opened deliberately.
     is_publicly_listed: bool = Field(default=True, index=True)
     require_payment_before_prep: bool = False
+    print_restaurant_receipt_copy: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     # Business Profile Fields

@@ -176,23 +176,38 @@ def enqueue_customer_receipt(
     order: models.Order,
     unpaid_bill: bool = False,
 ) -> models.PrintJob | None:
-    """Queue one unpaid bill and one paid receipt at most, on the customer printer route."""
+    """Queue an unpaid bill or the tenant's paid copies on the customer printer route."""
     if order.id is None:
         return None
 
     kind = "customer-unpaid-bill" if unpaid_bill else "customer-receipt"
     dedupe_key = f"order:{order.id}:{kind}"
-    existing = session.exec(
+    restaurant_key = f"order:{order.id}:restaurant-receipt"
+    print_restaurant_copy = bool(not unpaid_bill and tenant.print_restaurant_receipt_copy)
+    keys = (dedupe_key, restaurant_key) if print_restaurant_copy else (dedupe_key,)
+    existing = {job.dedupe_key: job for job in session.exec(
         select(models.PrintJob).where(
             models.PrintJob.tenant_id == tenant.id,
-            models.PrintJob.dedupe_key == dedupe_key,
+            models.PrintJob.dedupe_key.in_(keys),
         )
-    ).first()
-    if existing:
-        return existing
+    ).all()}
+
+    def add_restaurant_copy(customer_job: models.PrintJob) -> None:
+        if print_restaurant_copy and restaurant_key not in existing:
+            session.add(models.PrintJob(
+                tenant_id=tenant.id,
+                order_id=customer_job.order_id,
+                job_type="customer_receipt",
+                dedupe_key=restaurant_key,
+                payload={**customer_job.payload, "station_name": "Restaurant Copy"},
+            ))
+
+    if customer_job := existing.get(dedupe_key):
+        add_restaurant_copy(customer_job)
+        return customer_job
 
     items = session.exec(
-        select(models.OrderItem).where(models.OrderItem.order_id == order.id)
+        select(models.OrderItem).where(models.OrderItem.order_id == order.id).order_by(models.OrderItem.id)
     ).all()
     active_items = [
         item
@@ -250,4 +265,5 @@ def enqueue_customer_receipt(
         ),
     )
     session.add(job)
+    add_restaurant_copy(job)
     return job

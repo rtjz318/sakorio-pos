@@ -12,7 +12,7 @@ from app import models
 class TestMultiPrinterRouting(PgClientTestCase):
     def setUp(self) -> None:
         super().setUp()
-        tenant = models.Tenant(name="Two Printer Ramen")
+        tenant = models.Tenant(name="Two Printer Ramen", print_restaurant_receipt_copy=True)
         self.session.add(tenant)
         self.session.commit()
         self.session.refresh(tenant)
@@ -81,16 +81,12 @@ class TestMultiPrinterRouting(PgClientTestCase):
                 payload={"station_name": other_station.name, "items": [{"name": "Karaage"}]},
             )
         )
-        self.session.add(
-            models.PrintJob(
-                tenant_id=tenant.id,
-                order_id=order.id,
-                kitchen_station_id=None,
-                job_type="customer_receipt",
-                dedupe_key=f"routing:{order.id}:customer",
-                payload={"station_name": "Customer Copy", "items": [{"name": "Ramen"}]},
-            )
-        )
+        for copy in ("Customer Copy", "Restaurant Copy"):
+            self.session.add(models.PrintJob(
+                tenant_id=tenant.id, order_id=order.id, job_type="customer_receipt",
+                dedupe_key=f"routing:{order.id}:{copy}",
+                payload={"receipt_type": "CUSTOMER RECEIPT", "station_name": copy, "items": [{"name": "Ramen"}]},
+            ))
         self.session.add(models.PrintJob(
             tenant_id=tenant.id, order_id=order.id, job_type="customer_receipt",
             dedupe_key=f"routing:{order.id}:unpaid",
@@ -106,7 +102,9 @@ class TestMultiPrinterRouting(PgClientTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         jobs = response.json()
         self.assertEqual({job["job_type"] for job in jobs}, {"kitchen_receipt", "customer_receipt"})
-        self.assertEqual(len(jobs), 3)
+        self.assertEqual(len(jobs), 4)
+        self.assertEqual({job["payload"]["station_name"] for job in jobs if job["payload"].get("receipt_type") == "CUSTOMER RECEIPT"},
+                         {"Customer Copy", "Restaurant Copy"})
         self.assertEqual(sum(job["payload"].get("receipt_type") == "UNPAID BILL" for job in jobs), 1)
         self.assertNotIn("Ramen — Printer 1", {job["payload"]["station_name"] for job in jobs})
 

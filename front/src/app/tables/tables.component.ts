@@ -16,8 +16,11 @@ import { ApiErrorMessageService } from '../services/api-error-message.service';
 import { findNonOverlappingDefaultPosition } from './table-floor-layout.util';
 import { getCustomerPublicOrigin } from '../shared/host-portal.util';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh, withEffectiveMenuPrice } from '../shared/scheduled-menu-price.util';
+import { SizeReviewComponent } from '../shared/size-review.component';
 import {
   effectiveProductPriceCents,
+  expiredSize,
+  refreshSizeAnswer,
   questionChoiceOptions,
   questionOptionLabel,
 } from '../shared/product-customization-price.util';
@@ -72,7 +75,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
 @Component({
   selector: 'app-tables',
   standalone: true,
-  imports: [CommonModule, FormsModule, QRCodeComponent, SidebarComponent, StaffPosToolbarComponent, RouterLink, TranslateModule, ConfirmationModalComponent, FocusFirstInputDirective],
+  imports: [CommonModule, FormsModule, QRCodeComponent, SidebarComponent, StaffPosToolbarComponent, RouterLink, TranslateModule, ConfirmationModalComponent, FocusFirstInputDirective, SizeReviewComponent],
   template: `
     <app-sidebar>
         <div class="page-header page-header--staff-flow">
@@ -1073,7 +1076,9 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                           <article class="quick-cart-line">
                             <div>
                               <strong>{{ line.product.name }}</strong>
-                              @if (line.customizationSummary) { <small>{{ line.customizationSummary }}</small> }
+                              @if (expiredSize(line.product.questions, line.customizationAnswers); as size) {
+                                <app-size-review [question]="size" (selectSize)="changeQuickSize(line, size, $event)" />
+                              } @else if (line.customizationSummary) { <small>{{ line.customizationSummary }}</small> }
                               <span>{{ formatQuickMoney(line.effectivePriceCents * line.quantity) }}</span>
                             </div>
                             <div class="quick-quantity">
@@ -1099,7 +1104,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                           {{ activatingTableId() === serviceTable.id ? 'Opening table…' : 'Open table for QR ordering' }}
                         </button>
                       } @else {
-                        <button type="button" class="quick-submit" (click)="submitQuickOrder()" [disabled]="!quickOrderCart().length || quickOrderSubmitting()">
+                        <button type="button" class="quick-submit" (click)="submitQuickOrder()" [disabled]="!quickOrderCart().length || quickOrderSubmitting() || needsSize()">
                           {{ serviceTable.payment_before_prep
                             ? (quickOrderSubmitting() ? 'Saving…' : 'Save for payment')
                             : (quickOrderSubmitting() ? 'Sending…' : (serviceTable.active_order_id ? 'Add to order & kitchen' : 'Open table & send')) }}
@@ -2792,6 +2797,8 @@ export class TablesComponent implements OnInit {
   quickOrderSearch = signal('');
   quickOrderCategory = signal('All items');
   quickOrderCart = signal<QuickOrderLine[]>([]);
+  expiredSize = expiredSize;
+  needsSize = computed(() => this.quickOrderCart().some(i => expiredSize(i.product.questions, i.customizationAnswers)));
   quickOrderError = signal('');
   quickOrderSuccess = signal('');
   quickCustomizeProduct = signal<Product | null>(null);
@@ -3200,6 +3207,7 @@ export class TablesComponent implements OnInit {
           if (repriceCart) {
             this.quickCustomizeProduct.update(current => current
               ? available.find(p => p.id === current.id) ?? current : null);
+            this.quickCustomizationAnswers.update(a => refreshSizeAnswer(this.quickCustomizeProduct()?.questions, a));
             this.quickOrderCart.update(lines => lines.map(line => {
               const product = available.find(p => p.id === line.product.id);
               return product ? {
@@ -3368,7 +3376,12 @@ export class TablesComponent implements OnInit {
       this.quickCustomizationError.set(`Choose ${missing.label} before adding this item.`);
       return;
     }
-    const summary = (product.questions || [])
+    this.addQuickOrderLine(product, answers, this.quickSummary(product, answers));
+    this.cancelQuickCustomization();
+  }
+
+  private quickSummary(product: Product, answers: NonNullable<QuickOrderLine['customizationAnswers']>) {
+    return (product.questions || [])
       .map((question) => {
         const value = answers[String(question.id)];
         if (value == null || value === '' || (Array.isArray(value) && value.length === 0)) return null;
@@ -3376,11 +3389,18 @@ export class TablesComponent implements OnInit {
       })
       .filter(Boolean)
       .join(' · ');
-    this.addQuickOrderLine(product, answers, summary);
-    this.cancelQuickCustomization();
+  }
+
+  changeQuickSize(line: QuickOrderLine, size: ProductQuestion, option: string) {
+    const answers = { ...line.customizationAnswers, [size.id]: option };
+    this.quickOrderCart.update(lines => lines.map(row => row !== line ? row : {
+      ...line, customizationAnswers: answers, customizationSummary: this.quickSummary(line.product, answers),
+      effectivePriceCents: effectiveProductPriceCents(line.product.price_cents, line.product.questions, answers),
+    }));
   }
 
   submitQuickOrder(): void {
+    if (this.needsSize()) return;
     const table = this.quickOrderTable();
     if (!table?.id || !this.quickOrderCart().length || this.quickOrderSubmitting()) return;
     const items: OrderItemCreate[] = this.quickOrderCart().map((line) => ({

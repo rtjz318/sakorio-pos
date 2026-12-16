@@ -968,6 +968,7 @@ export interface ProductBulkImportConfirmResult {
 
 export interface ProductQuestion {
   id: number;
+  scheduled_size?: boolean;
   type: 'choice' | 'scale' | 'text';
   label: string;
   options?: string[] | { min: number; max: number } | { choices: string[]; multi?: boolean; prices_cents?: Record<string, number> } | null;

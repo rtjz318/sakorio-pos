@@ -487,7 +487,7 @@ def serve_tenant_product_image(tenant_id: int, filename: str):
     if "/" in filename or "\\" in filename or filename.startswith("."):
         raise HTTPException(status_code=404, detail="Invalid filename")
     path = UPLOADS_DIR / str(tenant_id) / "products" / filename
-    if tenant_id == 3 and not path.is_file() and filename.startswith("morinaga-drinks-"):
+    if tenant_id == 3 and not path.is_file() and filename.startswith(("morinaga-drinks-", "morinaga-noodles-")):
         # Deployment-packaged catalog photos, separate from the runtime upload volume.
         path = Path(__file__).parent / "catalog_images" / "morinaga" / filename
     if not path.is_file():
@@ -14176,7 +14176,7 @@ def _create_table_order(
         if scheduled_price:
             price_cents = scheduled_price.effective_cents
         if (
-            (scheduled_price or item.expected_base_price_cents is not None)
+            ((scheduled_price and scheduled_price.noodle_lunch is None) or item.expected_base_price_cents is not None)
             and item.expected_base_price_cents != price_cents
         ):
             raise HTTPException(
@@ -14192,7 +14192,7 @@ def _create_table_order(
         # can never choose or override the surcharge.
         raw_answers = item.customization_answers if hasattr(item, "customization_answers") else None
         item_answers, cust_summary = validate_and_normalize_customization_answers(
-            session, table.tenant_id, effective_product_id, raw_answers
+            session, table.tenant_id, effective_product_id, raw_answers, scheduled_price
         )
         price_cents += customization_price_cents(
             session, table.tenant_id, effective_product_id, item_answers, scheduled_price

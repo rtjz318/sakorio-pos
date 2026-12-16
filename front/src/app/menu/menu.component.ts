@@ -11,8 +11,11 @@ import { LanguagePickerComponent } from '../shared/language-picker.component';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { getSubcategoryLabel as resolveSubcategoryLabel } from '../shared/product-subcategory-label.util';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
+import { SizeReviewComponent } from '../shared/size-review.component';
 import {
   effectiveProductPriceCents,
+  expiredSize,
+  refreshSizeAnswer,
   questionChoiceOptions,
   questionOptionPriceCents,
 } from '../shared/product-customization-price.util';
@@ -53,7 +56,7 @@ interface MenuCategoryGroup {
 @Component({
   selector: 'app-menu',
   standalone: true,
-  imports: [CommonModule, FormsModule, FocusFirstInputDirective, LanguagePickerComponent, TranslateModule, SlicePipe],
+  imports: [CommonModule, FormsModule, FocusFirstInputDirective, LanguagePickerComponent, TranslateModule, SlicePipe, SizeReviewComponent],
   templateUrl: './menu.component.html',
   styleUrl: './menu.component.scss'
 })
@@ -107,6 +110,8 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   // Cart & Orders
   cart = signal<CartItem[]>([]);
+  expiredSize = expiredSize;
+  needsSize = computed(() => this.cart().some(i => expiredSize(i.product.questions, i.customization_answers)));
   orderNotes = '';
   submitting = signal(false);
   placedOrders = signal<PlacedOrder[]>([]);
@@ -424,6 +429,7 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.cart.update(lines => lines.map(line => ({ ...line, product: refreshed(line.product) })));
         this.selectedProduct.update(p => p && refreshed(p));
         this.productToAddWithQuestions.update(p => p && refreshed(p));
+        this.customizationAnswersForm.update(a => refreshSizeAnswer(this.productToAddWithQuestions()?.questions, a));
         if (repriceCart) this.openCartReview();
         this.tenantName.set(data.tenant_name);
         this.tableName.set(data.table_name);
@@ -969,7 +975,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.cart.update(items => {
       const existing = items.find(i => this.getProductKey(i.product, i.customization_answers) === productKey);
       if (existing) {
-        return items.map(i => this.getProductKey(i.product, i.customization_answers) === productKey ? { ...i, quantity: i.quantity + 1 } : i);
+        return items.map(i => i === existing ? { ...i, quantity: i.quantity + 1 } : i);
       }
       return [...items, { product, quantity: 1, notes: '', customization_answers: customizationAnswers }];
     });
@@ -1026,6 +1032,12 @@ export class MenuComponent implements OnInit, OnDestroy {
       return this.formatPrice(product.price_cents + surcharge);
     }
     return surcharge ? `+${this.formatPrice(surcharge)}` : '';
+  }
+
+  changeCartSize(item: CartItem, question: ProductQuestion, option: string) {
+    const answers = { ...item.customization_answers, [question.id]: option };
+    this.cart.update(lines => lines.map(line => line === item
+      ? { ...line, customization_answers: answers } : line));
   }
 
   getCartItemUnitPrice(item: CartItem): number {
@@ -1087,24 +1099,22 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   incrementItem(item: CartItem) {
     const productKey = this.getProductKey(item.product, item.customization_answers);
-    this.cart.update(items => items.map(i => this.getProductKey(i.product, i.customization_answers) === productKey ? { ...i, quantity: i.quantity + 1 } : i));
+    this.cart.update(items => items.map(i => i === item ? { ...i, quantity: i.quantity + 1 } : i));
     this.flashProductAdded(item.product, productKey);
   }
 
   decrementItem(item: CartItem) {
-    const productKey = this.getProductKey(item.product, item.customization_answers);
     if (item.quantity <= 1) {
-      this.cart.update(items => items.filter(i => this.getProductKey(i.product, i.customization_answers) !== productKey));
+      this.cart.update(items => items.filter(i => i !== item));
       if (!this.cart().length) this.closeCartReview();
     } else {
-      this.cart.update(items => items.map(i => this.getProductKey(i.product, i.customization_answers) === productKey ? { ...i, quantity: i.quantity - 1 } : i));
+      this.cart.update(items => items.map(i => i === item ? { ...i, quantity: i.quantity - 1 } : i));
     }
   }
 
   updateCartItemNotes(item: CartItem, notes: string) {
-    const productKey = this.getProductKey(item.product, item.customization_answers);
     this.cart.update(items => items.map(i =>
-      this.getProductKey(i.product, i.customization_answers) === productKey
+      i === item
         ? { ...i, notes: (notes || '').slice(0, 160) }
         : i
     ));
@@ -1200,7 +1210,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   // ORDER SUBMISSION
   // ============================================
   submitOrder() {
-    if (this.submitting()) {
+    if (this.submitting() || this.needsSize()) {
       return;
     }
     if (this.paymentBeforePrep() &&

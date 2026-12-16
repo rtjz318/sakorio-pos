@@ -51,6 +51,16 @@ try {
       return original.call(this, text, ...args);
     };
     const outputs = [];
+    for (const [name, jp] of [
+      ['R9 Kitakata-Style Flat Noodle Rich Soy Sauce Ramen', '喜多方風醤油ラーメン'],
+      ['T4 Spicy Mapo Style Tsukemen', '麻婆魚介つけ麺'],
+    ]) {
+      labels.clear();
+      await renderMorinagaReceipt({ ...jobs[0], items: [{ name, quantity: 1 }] });
+      if (!labels.has('*** Ramen & Tsukemen ***') || !labels.has(jp)) {
+        throw Error('Missing noodle station or translation: ' + name);
+      }
+    }
     for (const job of jobs) {
       labels.clear();
       const bytes = await renderMorinagaReceipt(job);

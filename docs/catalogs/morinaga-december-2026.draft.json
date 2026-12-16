@@ -8,7 +8,7 @@
   "printer_1_categories": ["Ramen", "Dry Noodle Menu"],
   "printer_2_categories": ["Ready Quick Bites", "Quick Bites", "Stir Fried Menu", "Deep Fried Menu", "Izakaya Menu", "Drinks"],
   "kaedama_enabled": false,
-  "lunch_price": {"timezone": "Asia/Singapore", "start_inclusive": "10:00", "end_exclusive": "16:00", "price_cents": 200, "item_codes": ["DR18", "DR19", "DR20", "DR21", "DR22", "DR24"]},
+  "lunch_price": {"timezone": "Asia/Singapore", "start_inclusive": "10:30", "end_exclusive": "16:00", "price_cents": 200, "item_codes": ["DR18", "DR19", "DR20", "DR21", "DR22", "DR23", "DR24"], "alcohol_range_cents": [900, 1100], "alcohol_price_cents": 780, "noodle_size": [["Regular", 0], ["Free Upsize", 0]]},
   "option_group_layout": ["label", "required", "multiple", "choices_as_label_and_surcharge_cents"],
   "option_groups": {
     "noodle_size": ["Noodle size", true, false, [["Regular", 0], ["Large", 100], ["Extra Large", 200]]],
@@ -78,12 +78,14 @@
       ["R5", "R5 Special Japanese-style (Wafu) Tonkotsu Ramen", 1880, ["Special Japanese Style Wafu Tonkotsu Ramen"], ["noodle_size", "ramen_toppings"]],
       ["R6", "R6 Special KOTTERI Collagen Ramen", 1980, ["Special KOTTERI Collagen Ramen"], ["noodle_size", "ramen_toppings"]],
       ["R7", "R7 Tonkotsu Shoyu Ramen", 1280, ["Tonkotsu Shoyu Ramen"], ["noodle_size", "ramen_toppings"]],
-      ["R8", "R8 Special Tonkotsu Shoyu Ramen", 1880, ["Special Tonkotsu Shoyu Ramen"], ["noodle_size", "ramen_toppings"]]
+      ["R8", "R8 Special Tonkotsu Shoyu Ramen", 1880, ["Special Tonkotsu Shoyu Ramen"], ["noodle_size", "ramen_toppings"]],
+      ["R9", "R9 Kitakata-Style Flat Noodle Rich Soy Sauce Ramen", 1480, ["Flat Noodle Rich Soy Sauce Ramen"], ["noodle_size", "ramen_toppings"]]
     ],
     "Dry Noodle Menu": [
-      ["T1", "T1 Tsukemen", 1380, ["Tsukemen"], ["noodle_size"]],
-      ["T2", "T2 Spicy Tsukemen", 1480, ["Spicy Tsukemen"], ["noodle_size"]],
-      ["T3", "T3 Savory Dashi Shoyu Tsukemen", 1480, ["Shoyu Tsukemen"], ["noodle_size"]],
+      ["T1", "T1 Tsukemen", 1380, ["Tsukemen"], []],
+      ["T2", "T2 Spicy Tsukemen", 1480, ["Spicy Tsukemen"], []],
+      ["T3", "T3 Savory Dashi Shoyu Tsukemen", 1480, ["Shoyu Tsukemen"], []],
+      ["T4", "T4 Spicy Mapo Style Tsukemen", 1480, [], []],
       ["M1", "M1 Mazesoba Dry Noodles", 1280, ["Mazesoba Dry Noodles"], []]
     ]
   },
@@ -145,6 +147,6 @@
     "Pork Chashu Fried Rice", "R3 Kimchi Fried Rice", "Add Kimchi $2", "Add Spring Onion Negi $1",
     "Char Siu 1pc", "Harusame Salad (Vermicelli)", "Steamed Chicken", "R4 Aburi Pork Chashu Don",
     "B7 Ramen Izakaya Style Omelette", "T4 Stir Fried Noodle", "Shrimp Fried Rice", "98WINES SOU 2024 ROSE",
-    "Arugabranca Clareza 2024", "Aruga-no Fuego", "Umeshu/Bottle", "Flat Noodle Rich Soy Sauce Ramen"
+    "Arugabranca Clareza 2024", "Aruga-no Fuego", "Umeshu/Bottle"
   ]
 }

@@ -522,11 +522,13 @@
     </header>
     <div class="cart-expanded-content">
       <div class="cart-items-list">
-        @for (item of cart(); track getProductKey(item.product, item.customization_answers)) {
+        @for (item of cart(); track $index) {
         <div class="cart-item-card" [class.just-added]="isCartLineJustAdded(item)">
           <div class="cart-item-info">
             <span class="cart-item-name">{{ item.product.name }}</span>
-            @if (formatCustomizationSummary(item.customization_answers, item.customization_summary)) {
+            @if (expiredSize(item.product.questions, item.customization_answers); as size) {
+              <app-size-review [question]="size" (selectSize)="changeCartSize(item, size, $event)" />
+            } @else if (formatCustomizationSummary(item.customization_answers, item.customization_summary)) {
             <span class="cart-item-customization">{{ formatCustomizationSummary(item.customization_answers, item.customization_summary) }}</span>
             }
             <label class="cart-item-note">
@@ -587,7 +589,7 @@
       } @else if (paymentBeforePrep() && placedOrders().some(unpaidRoundExists)) {
         <p role="status">{{ 'PAYMENTS.FINISH_CURRENT_PAYMENT' | translate }}</p>
       } @else {
-      <button class="place-order-btn" (click)="submitOrder()" [disabled]="submitting()">
+      <button class="place-order-btn" (click)="submitOrder()" [disabled]="submitting() || needsSize()">
         @if (submitting()) {
         <span class="btn-loading">
           <span class="spinner-small"></span>

@@ -37,6 +37,23 @@ def test_lunch_boundaries(hour, minute, second, price, refresh_ms):
     assert lunch.lunch_menu_price(tenant, drink, 900, now) is None
 
 
+@pytest.mark.parametrize("clock,active", [
+    ("10:29:59", False), ("10:30:00", True), ("15:59:59", True), ("16:00:00", False),
+])
+def test_noodle_schedule(clock, active):
+    tenant = models.Tenant(lunch_specials_enabled=True)
+    product = models.Product(category="Ramen")
+    now = datetime.fromisoformat(f"2026-12-16T{clock}+08:00")
+    assert lunch.lunch_menu_price(tenant, models.Product(category="Dry Noodle Menu"), 1480, now) is None
+    price = lunch.lunch_menu_price(tenant, product, 1280, now)
+    assert price.effective_cents == 1280
+    assert price.noodle_lunch == active
+    assert price.presentation()["price_refresh_after_ms"] > 0
+    tenant.lunch_specials_enabled = False
+    assert lunch.lunch_menu_price(tenant, product, 1280, now).noodle_lunch is False
+    assert lunch.lunch_menu_price(models.Tenant(), product, 1280, now) is None
+
+
 class TestLunchOrders(PgClientTestCase):
     def setUp(self):
         super().setUp()
@@ -131,6 +148,60 @@ class TestLunchOrders(PgClientTestCase):
             assert response.status_code == 200, response.text
         items = self.session.exec(select(models.OrderItem).where(models.OrderItem.product_id == self.product_id)).all()
         assert sorted(i.price_cents for i in items) == [780, 11000]
+
+    def _noodle(self, category):
+        product = self.session.get(models.Product, self.product_id)
+        product.category, product.name, product.price_cents = category, "Noodles", 1280
+        size = models.ProductQuestion(tenant_id=self.tenant_id, product_id=product.id,
+            type=models.ProductQuestionType.choice, label="Noodle size", required=True,
+            options={"choices": ["Regular", "Large", "Extra Large"],
+                     "prices_cents": {"Regular": 0, "Large": 100, "Extra Large": 200}})
+        topping = models.ProductQuestion(tenant_id=self.tenant_id, product_id=product.id,
+            type=models.ProductQuestionType.choice, label="Additional toppings", sort_order=1,
+            options={"multi": True, "choices": ["Egg"], "prices_cents": {"Egg": 200}})
+        self.session.add_all([size, topping])
+        self.session.commit()
+        return str(size.id), str(topping.id)
+
+    def test_noodle_qr_and_pos_preserve_toppings_and_placed_prices(self):
+        size, topping = self._noodle("Ramen")
+        for during in (True, False):
+            qr = self.client.get(self.menu_url, params={"qr_access": self.qr_access}).json()["products"][0]
+            staff = self.client.get("/products", headers=self.headers).json()[0]
+            for row in (qr, staff):
+                q, extra = row["questions"]
+                assert q["required"] and q["scheduled_size"] and not q["multi"]
+                assert q["options"]["choices"] == (["Regular", "Free Upsize"] if during
+                                                    else ["Regular", "Large", "Extra Large"])
+                assert extra["options"]["prices_cents"] == {"Egg": 200}
+            for invalid in (["Large", "Extra Large"] if during else ["Free Upsize"]):
+                rejected = self._submit(None, include_expected=False, answers={size: invalid})
+                assert rejected.status_code == 409, rejected.text
+                assert rejected.json()["detail"]["code"] == "MENU_PRICE_CHANGED"
+                self.session.rollback()
+            for choice in q["options"]["choices"]:
+                response = self._submit(None, staff=not during, include_expected=False,
+                                        answers={size: choice, topping: ["Egg"]})
+                assert response.status_code == 200, response.text
+            self.now += timedelta(seconds=1)
+        items = self.session.exec(select(models.OrderItem).where(models.OrderItem.product_id == self.product_id)).all()
+        assert {i.customization_answers[size]: (i.price_cents, i.quantity) for i in items} == {
+            "Regular": (1480, 2), "Free Upsize": (1480, 1), "Large": (1580, 1), "Extra Large": (1680, 1)}
+        assert any("Noodle size: Free Upsize" in i.customization_summary for i in items)
+
+    def test_ramen_switch_and_required_size(self):
+        size, _ = self._noodle("Ramen")
+        for answers in ({}, {size: ["Free Upsize", "Regular"]}):
+            assert self._submit(None, include_expected=False, answers=answers).status_code == 422
+            self.session.rollback()
+        for enabled, choice in ((False, "Large"), (True, "Free Upsize")):
+            response = self.client.put("/tenant/service-settings/lunch-specials",
+                                       headers=self.headers, json={"enabled": enabled})
+            assert response.status_code == 200
+            placed = self._submit(None, staff=True, include_expected=False, answers={size: choice})
+            assert placed.status_code == 200, placed.text
+        items = self.session.exec(select(models.OrderItem).where(models.OrderItem.product_id == self.product_id)).all()
+        assert sorted(i.price_cents for i in items) == [1280, 1380]
 
     def test_stale_or_unacknowledged_price_does_not_create_ticket(self):
         for expected, include in ((280, True), (1, True), (None, False)):

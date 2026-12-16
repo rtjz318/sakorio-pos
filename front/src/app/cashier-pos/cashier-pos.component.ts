@@ -21,8 +21,11 @@ import { StaffLayoutService } from '../services/staff-layout.service';
 import { SidebarComponent } from '../shared/sidebar.component';
 import { StaffPosToolbarComponent } from '../shared/staff-pos-toolbar.component';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
+import { SizeReviewComponent } from '../shared/size-review.component';
 import {
   effectiveProductPriceCents,
+  expiredSize,
+  refreshSizeAnswer,
   questionChoiceOptions as resolveQuestionChoiceOptions,
   questionOptionLabel,
 } from '../shared/product-customization-price.util';
@@ -51,6 +54,7 @@ interface PosSellableProduct {
 }
 
 interface PosCartLine {
+  sizeReview?: ProductQuestion;
   lineKey: string;
   productId: number;
   name: string;
@@ -110,7 +114,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 @Component({
   selector: 'app-cashier-pos',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, StaffPosToolbarComponent, TranslatePipe],
+  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, StaffPosToolbarComponent, TranslatePipe, SizeReviewComponent],
   template: `
     <app-sidebar>
       <div class="page-shell">
@@ -791,7 +795,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <span class="muted-pill">Qty {{ line.quantity }}</span>
                         </div>
                         <span>{{ formatPrice(line.priceCents) }} each</span>
-                        @if (line.customizationSummary) {
+                        @if (line.sizeReview; as size) {
+                          <app-size-review [question]="size" (selectSize)="changeCartSize(line, size, $event)" />
+                        } @else if (line.customizationSummary) {
                           <small class="line-customization">{{ line.customizationSummary }}</small>
                         }
                         <label class="line-note-field">
@@ -1399,7 +1405,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             <article class="pos-service-cart-line">
                               <div class="pos-service-line-main">
                                 <strong>{{ line.name }}</strong>
-                                @if (line.customizationSummary) {
+                                @if (line.sizeReview; as size) {
+                                  <app-size-review [question]="size" (selectSize)="changeCartSize(line, size, $event)" />
+                                } @else if (line.customizationSummary) {
                                   <small>{{ line.customizationSummary }}</small>
                                 }
                                 <span>{{ formatPrice(line.priceCents * line.quantity) }}</span>
@@ -6183,7 +6191,8 @@ export class CashierPosComponent {
   onlinePaymentToggleSaving = signal(false);
   lunchToggleSaving = signal(false);
   lunchActive = computed(() => this.sellableProducts().some(
-    p => p.regularPriceCents != null && p.regularPriceCents > p.priceCents,
+    p => (p.regularPriceCents != null && p.regularPriceCents > p.priceCents)
+      || p.questions?.some(q => q.scheduled_size && resolveQuestionChoiceOptions(q).includes('Free Upsize')),
   ));
 
   /**
@@ -6216,6 +6225,7 @@ export class CashierPosComponent {
   selectedOrderId = signal<number | null>(null);
   cartTableId = signal<number | null>(null);
   cartLines = signal<PosCartLine[]>([]);
+  needsSize = computed(() => this.cartLines().some(line => !!line.sizeReview));
   private parkedCarts = signal<Record<number, { lines: PosCartLine[]; activatedAt: string | null }>>({});
   reservationPrefill = signal<{
     reservationId: number | null;
@@ -6625,6 +6635,7 @@ export class CashierPosComponent {
     }
   });
   canSubmitCart = computed(() =>
+    !this.needsSize() &&
     !!this.effectiveCheckoutTable() &&
     this.hasCheckoutWork() &&
     (!this.billUsesHitPayOnly() || this.hitPayConfigured() || !!this.payableLiveBillOrder()?.online_checkout_started || !!this.payableLiveBillOrder()?.staff_terminal_checkout) &&
@@ -6636,6 +6647,7 @@ export class CashierPosComponent {
   );
 
   canSendOrderToKitchen = computed(() =>
+    !this.needsSize() &&
     !this.paymentBeforePrep() &&
     !!this.effectiveCheckoutTable() &&
     this.cartItemCount() > 0 &&
@@ -7233,7 +7245,7 @@ export class CashierPosComponent {
     this.parkedCarts.update(({ [tableId]: _, ...others }) => others);
     if (draft.activatedAt !== (table.activated_at ?? null)) return;
     this.cartTableId.set(tableId);
-    this.cartLines.set(draft.lines);
+    this.cartLines.set(this.repriceDraft(draft.lines));
   }
 
   setPosDrawerView(view: PosDrawerView): void {
@@ -8248,7 +8260,7 @@ export class CashierPosComponent {
   }
 
   async submitCart(mode: PosCheckoutMode, refreshHitPayLink = false): Promise<void> {
-    if (this.processingCheckout()) return;
+    if (this.processingCheckout() || this.needsSize()) return;
     const table = this.cartBoundTable() || this.effectiveCheckoutTable();
     if (!table?.id) {
       this.error.set('Select a table before sending or settling the ticket.');
@@ -8407,6 +8419,7 @@ export class CashierPosComponent {
   }
 
   async sendOrderToKitchen(): Promise<void> {
+    if (this.needsSize()) return;
     if (this.paymentBeforePrep()) {
       this.error.set('Collect and record payment before sending this round to the kitchen.');
       return;
@@ -8477,19 +8490,39 @@ export class CashierPosComponent {
     }
   }
 
+  changeCartSize(line: PosCartLine, size: ProductQuestion, option: string) {
+    const product = this.sellableProducts().find(p => p.id === line.productId && p.source === line.source);
+    if (!product) return;
+    const answers = { ...line.customizationAnswers, [size.id]: option };
+    const key = this.buildCartLineKey(product, answers);
+    this.cartLines.update(lines => lines.map(row => row !== line ? row : {
+      ...line, sizeReview: undefined,
+      lineKey: lines.some(other => other !== line && other.lineKey === key) ? key + ':' + line.lineKey : key,
+      customizationAnswers: answers, customizationSummary: this.formatCustomizationSummary(answers),
+      priceCents: effectiveProductPriceCents(product.priceCents, product.questions, answers),
+    }));
+  }
+
   private async refreshDraftPrices(): Promise<void> {
     await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
     const menu = this.sellableProducts();
     this.productQuestionDialogProduct.update(current => current
       ? menu.find(p => p.id === current.id && p.source === current.source) ?? current : null);
-    this.cartLines.update(lines => lines.map(line => {
+    this.productQuestionAnswers.update(a => refreshSizeAnswer(this.productQuestionDialogProduct()?.questions, a));
+    this.cartLines.update(lines => this.repriceDraft(lines));
+  }
+
+  private repriceDraft(lines: PosCartLine[]): PosCartLine[] {
+    const menu = this.sellableProducts();
+    return lines.map(line => {
       const product = menu.find(p => p.id === line.productId && p.source === line.source);
       return product ? {
         ...line,
+        sizeReview: expiredSize(product.questions, line.customizationAnswers),
         priceCents: effectiveProductPriceCents(product.priceCents, product.questions, line.customizationAnswers),
         expectedBasePriceCents: product.expectedBasePriceCents,
       } : line;
-    }));
+    });
   }
 
   private async refreshCreatedOrder(orderId: number): Promise<void> {

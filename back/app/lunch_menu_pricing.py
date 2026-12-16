@@ -1,4 +1,4 @@
-"""Server clock and explicit eligibility for Morinaga's lunch drinks."""
+"""Server clock and explicit eligibility for Morinaga's lunch specials."""
 
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -28,16 +28,31 @@ class LunchMenuPrice:
     regular_cents: int
     effective_cents: int
     refresh_after_ms: int
+    noodle_lunch: bool | None = None
 
     def presentation(self) -> dict[str, int]:
+        if self.noodle_lunch is not None:
+            # The bowl's base price never changes. Only the size choices do.
+            return {"price_refresh_after_ms": self.refresh_after_ms}
         return {
             "effective_price_cents": self.effective_cents,
             "regular_price_cents": self.regular_cents,
             "price_refresh_after_ms": self.refresh_after_ms,
         }
 
+    def is_noodle_size(self, options: dict | list | None, label: str) -> bool:
+        choices = options.get("choices") if isinstance(options, dict) else options
+        return self.noodle_lunch is not None and (
+            label.strip().casefold() == "noodle size" or choices == ["Regular", "Large", "Extra Large"]
+        )
 
-    def options(self, options: dict | list | None) -> dict | list | None:
+    def options(self, options: dict | list | None, label: str) -> dict | list | None:
+        if self.noodle_lunch is not None:
+            if not self.is_noodle_size(options, label):
+                return options
+            prices = ({"Regular": 0, "Free Upsize": 0} if self.noodle_lunch
+                      else {"Regular": 0, "Large": 100, "Extra Large": 200})
+            return {"choices": list(prices), "multi": False, "prices_cents": prices}
         # Bottle prices are stored as increments over a glass. Offset the glass
         # reduction on both the displayed choices and the trusted order calculation.
         discount = self.regular_cents - self.effective_cents
@@ -53,19 +68,30 @@ class LunchMenuPrice:
         return {**options, "prices_cents": adjusted}
 
     def questions(self, questions: list[dict]) -> list[dict]:
-        return [{**q, "options": self.options(q.get("options"))} for q in questions]
+        result = []
+        for q in questions:
+            options = q.get("options")
+            item = {**q, "options": self.options(options, q["label"])}
+            if self.is_noodle_size(options, q["label"]):
+                item.update(scheduled_size=True, required=True, multi=False)
+            result.append(item)
+        return result
 
 
 def lunch_menu_price(
     tenant: models.Tenant | None, product: models.Product | models.ProductCatalog | None,
     base_cents: int | None, now: datetime,
 ) -> LunchMenuPrice | None:
-    if not lunch_setting(tenant) or not product or base_cents is None:
+    enabled = lunch_setting(tenant)
+    if enabled is None or not product or base_cents is None:
         return None
-    if (product.category or "").strip().casefold() != "drinks":
-        return None
+    category = (product.category or "").strip().casefold()
     group = (product.subcategory or "").strip().casefold()
-    if group == "soft drinks" and base_cents >= 200:
+    if category == "ramen":
+        offer = base_cents
+    elif not enabled or category != "drinks":
+        return None
+    elif group == "soft drinks" and base_cents >= 200:
         offer = 200
     elif group in _ALCOHOL and 900 <= base_cents <= 1100:
         offer = 780
@@ -83,4 +109,5 @@ def lunch_menu_price(
     remaining = boundary.astimezone(timezone.utc) - now
     # Round up to prevent a client request being scheduled just before the boundary.
     remaining_ms = (remaining // timedelta(microseconds=1) + 999) // 1000
-    return LunchMenuPrice(base_cents, offer if during_lunch else base_cents, remaining_ms)
+    return LunchMenuPrice(base_cents, offer if during_lunch else base_cents, remaining_ms,
+                          enabled and during_lunch if category == "ramen" else None)

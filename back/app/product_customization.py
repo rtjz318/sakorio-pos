@@ -76,7 +76,7 @@ def customization_price_cents(
         selected = answer if isinstance(answer, list) else [answer]
         for option in selected:
             if isinstance(option, str):
-                options = scheduled_price.options(question.options) if scheduled_price else question.options
+                options = scheduled_price.options(question.options, question.label) if scheduled_price else question.options
                 total += choice_option_price_cents(options, option)
     return total
 
@@ -86,6 +86,7 @@ def validate_and_normalize_customization_answers(
     tenant_id: int,
     product_id: int,
     raw_answers: dict[str, Any] | None,
+    scheduled_price: LunchMenuPrice | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """
     Validate answers against ProductQuestion rows; return normalized JSON and a snapshot summary.
@@ -196,14 +197,16 @@ def validate_and_normalize_customization_answers(
             summary_parts.append(f"{q.label}: {num}")
 
         elif q.type == models.ProductQuestionType.choice:
-            allowed = choice_options_allowed_list(q.options)
+            scheduled_size = scheduled_price and scheduled_price.is_noodle_size(q.options, q.label)
+            options = scheduled_price.options(q.options, q.label) if scheduled_price else q.options
+            allowed = choice_options_allowed_list(options)
             if not allowed:
                 continue
             allowed_set = set(allowed)
-            multi = choice_options_is_multi(q.options)
+            multi = choice_options_is_multi(options)
 
             if val is None or val == "" or val == []:
-                if q.required:
+                if q.required or scheduled_size:
                     raise HTTPException(
                         status_code=422,
                         detail=f'Missing answer for question "{q.label}"',
@@ -248,6 +251,11 @@ def validate_and_normalize_customization_answers(
                     )
                 s = str(val).strip()
                 if s not in allowed_set:
+                    if scheduled_size and s in {"Large", "Extra Large", "Free Upsize"}:
+                        raise HTTPException(status_code=409, detail={
+                            "code": "MENU_PRICE_CHANGED",
+                            "message": "Noodle sizes have changed. Choose a new size in your cart.",
+                        })
                     raise HTTPException(
                         status_code=422,
                         detail=f'Invalid choice for "{q.label}"',

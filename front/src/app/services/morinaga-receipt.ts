@@ -18,7 +18,8 @@ const japanese: Record<string, string> = {
   D5: '粗挽きソーセージ', D6: '甘えび唐揚げ', D7: 'メヒカリ唐揚げ',
   R1: '豚骨拉麺', R2: '和風豚骨拉麺', R3: 'こってり拉麺', R4: '特製豚骨拉麺',
   R5: '特製和風豚骨拉麺', R6: '特製こってり拉麺', R7: '豚骨醤油拉麺', R8: '特製豚骨醤油拉麺',
-  T1: '魚介系つけ麺', T2: 'スパイシーつけ麺', T3: '特製もりそば（つけ麺）', M1: '油そば',
+  R9: '喜多方風醤油ラーメン',
+  T1: '魚介系つけ麺', T2: 'スパイシーつけ麺', T3: '特製もりそば（つけ麺）', T4: '麻婆魚介つけ麺', M1: '油そば',
   'Green Tea': '緑茶', 'Oolong Tea': 'ウーロン茶', 'Coca-Cola': 'コカ・コーラ',
   'Coca-Cola Zero': 'コカ・コーラ ゼロ', Sprite: 'スプライト', Calpis: 'カルピス',
   'Bottled Water': '水', Water: '水',
@@ -136,7 +137,7 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
     row(`POS: ${p.order_source || 'Sakorio'}`);
   } else {
     const name = p.items?.[0]?.name || '';
-    const station = /^(R[1-8]|T[1-3]|M1)\s/i.test(name)
+    const station = /^(R[1-9]|T[1-4]|M1)\s/i.test(name)
       ? 'Ramen & Tsukemen' : (p.station_name || 'Kitchen').replace(/\s*[—–-]\s*Printer \d+$/i, '');
     row(`*** ${station} ***`, { center: true, bold: true, size: 24 });
     row(number, { center: true, bold: true, size: 42 });

@@ -2,6 +2,20 @@ import type { ProductQuestion } from '../services/api.service';
 
 export type ProductCustomizationAnswers = Record<string, string | number | string[]>;
 
+/** A meal change must never silently downgrade a bowl or add a paid upsize. */
+export function expiredSize(questions?: ProductQuestion[], answers?: ProductCustomizationAnswers) {
+  return questions?.find(q => q.scheduled_size &&
+    !questionChoiceOptions(q).includes(String(answers?.[q.id] ?? '')));
+}
+
+export function refreshSizeAnswer(questions: ProductQuestion[] | undefined, answers: ProductCustomizationAnswers) {
+  const expired = expiredSize(questions, answers);
+  if (!expired || !(expired.id in answers)) return answers;
+  const next = { ...answers };
+  delete next[expired.id];
+  return next;
+}
+
 export function questionChoiceOptions(question: ProductQuestion): string[] {
   if (Array.isArray(question.options)) return question.options.map(String);
   if (question.options && 'choices' in question.options && Array.isArray(question.options.choices)) {

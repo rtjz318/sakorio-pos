@@ -24,6 +24,8 @@ function loadModule(path, requireMap = {}) {
     },
     TextEncoder,
     Uint8Array,
+    setInterval,
+    clearInterval,
     console,
   };
   vm.createContext(sandbox);
@@ -166,6 +168,103 @@ async function runFailureCase() {
   assert(events[1][1] === 3, 'failure case should fail the same job id');
   assert(events[1][2] === 'lease-token-3', 'failure case should fail with lease token');
 }
+
+async function runWorkerCase() {
+  const writes = [], completed = [], failed = [];
+  let releasePoll, offline = false, loseAck = true, reconnected = 0;
+  let polls = 0;
+  const queue = { RAMEN: [], OTHER: [] };
+  const firstPoll = new Promise(resolve => { releasePoll = resolve; });
+  const printer = {
+    isNativeAvailable: true,
+    refreshStatus: async () => ({ connected: !offline }),
+    connect: async () => {
+      reconnected++;
+      offline = false;
+      return { connected: true };
+    },
+    printEscPos: async (id, bytes, device) => {
+      if (id === 4 && !failed.includes(id)) {
+        offline = true;
+        throw new Error('Bluetooth disconnected');
+      }
+      writes.push([device, id]);
+    },
+  };
+  const http = {
+    async post(url, body, { headers }) {
+      const device = headers['X-Printer-Agent-Token'];
+      if (url.endsWith('/lease?limit=5')) {
+        polls++;
+        if (polls === 1) return firstPoll;
+        return queue[device].splice(0, 5);
+      }
+      const [, raw, action] = url.match(/jobs\/(\d+)\/(complete|fail)$/);
+      const id = Number(raw);
+      if (action === 'fail') { failed.push(id); return; }
+      if (id === 3 && loseAck) { loseAck = false; throw new Error('Lost acknowledgement'); }
+      completed.push(id);
+      if (id === 1) queue.OTHER.push(...[2, 3].map(n => makeJob(n, { receipt_type: 'CUSTOMER RECEIPT' })));
+    },
+  };
+  const workerModule = loadModule('src/app/services/ipad-printer-worker.service.ts', {
+    '@angular/common/http': { HttpClient: http, HttpHeaders: class { constructor(values) { return values; } } },
+    '@angular/core': {
+      Injectable: () => () => {}, inject: value => value,
+      signal: value => Object.assign(() => value, {
+        set: next => { value = next; }, update: fn => { value = fn(value); },
+      }),
+    },
+    rxjs: { firstValueFrom: value => value },
+    '../../environments/environment': { environment: { apiUrl: '/api' } },
+    './ipad-printer-job-runner': runnerModule,
+    './xp80t-printer.service': { Xp80tPrinterService: printer },
+  });
+  const worker = new workerModule.IpadPrinterWorkerService();
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  worker.configureProfiles(Object.keys(queue).map(id => ({
+    id, name: id, token: id, deviceId: id, deviceName: id,
+  })));
+  try {
+    worker.startAll(60000); // No interval can help the event-driven path.
+    await flush();
+    queue.RAMEN.push(makeJob(1, { receipt_type: 'KITCHEN' }));
+    worker.wake();
+    worker.wake();
+    await flush();
+    assert(!writes.length, 'a busy station must not start overlapping leases');
+    releasePoll([]);
+    await flush();
+    assert(JSON.stringify(writes) === JSON.stringify([['RAMEN', 1], ['OTHER', 2], ['OTHER', 3]]),
+      'payment during an empty poll should immediately drain prep and unlock both copies');
+    assert(failed.join() === '3', 'a failed acknowledgement must be reported');
+    queue.OTHER.push(makeJob(3, { receipt_type: 'CUSTOMER RECEIPT' }));
+    worker.wake();
+    await flush();
+    assert(writes.length === 3 && completed.join() === '1,2,3', 're-lease must retry the ACK without printing twice');
+    queue.RAMEN.push(makeJob(4, {}));
+    worker.wake();
+    await flush();
+    assert(failed.join() === '3,4', 'a disconnected write should be eligible for retry');
+    queue.RAMEN.push(makeJob(4, {}));
+    worker.wake();
+    await flush();
+    assert(reconnected > 0 && completed.join() === '1,2,3,4', 'the reconnect must deliver the unsent item');
+    const beforeStop = polls;
+    worker.wake();
+    worker.wake();
+    worker.stopAll();
+    await flush();
+    worker.wake();
+    await flush();
+    assert(polls <= beforeStop + 2, 'stopping must discard queued wake-ups');
+  } finally {
+    worker.stopAll();
+  }
+}
+
+await runWorkerCase();
+console.log('[ipad-printer-sim] Immediate pickup, two stations, lost ACK, reconnect and stop checked');
 
 await runSuccessCase();
 console.log('[ipad-printer-sim] XP80T-W01 OK — leased kitchen job prints and completes');

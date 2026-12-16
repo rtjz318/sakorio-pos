@@ -43,6 +43,10 @@ export class IpadPrinterWorkerService {
   private readonly profiles = new Map<string, TabletPrinterProfile>();
   private readonly timers = new Map<string, ReturnType<typeof setInterval>>();
   private readonly busyProfiles = new Set<string>();
+  private readonly pendingWake = new Set<string>();
+  // A lost completion response can cause the same job to be leased again.
+  // Remember successful native writes, not attempts, for this app session.
+  private readonly sentJobs = new Map<number, number>();
 
   readonly profileStatuses = signal<Record<string, IpadPrinterWorkerStatus>>({});
   readonly status = signal<IpadPrinterWorkerStatus>({ ...EMPTY_STATUS });
@@ -113,12 +117,12 @@ export class IpadPrinterWorkerService {
       nativePrinterAvailable: true,
       lastError: null,
     });
-    void this.runOnce(profileId);
     const timer = setInterval(
       () => void this.runOnce(profileId),
       Math.max(1000, intervalMs),
     );
     this.timers.set(profileId, timer);
+    this.wakeProfile(profileId);
   }
 
   stopAll(): void {
@@ -129,7 +133,18 @@ export class IpadPrinterWorkerService {
     const timer = this.timers.get(profileId);
     if (timer) clearInterval(timer);
     this.timers.delete(profileId);
+    this.pendingWake.delete(profileId);
     this.patchProfileStatus(profileId, { running: false });
+  }
+
+  // Notifications are only hints. Always let the server lease eligible jobs.
+  wake(): void {
+    for (const id of this.timers.keys()) this.wakeProfile(id);
+  }
+
+  private wakeProfile(id: string): void {
+    if (this.busyProfiles.has(id)) this.pendingWake.add(id);
+    else void this.runOnce(id);
   }
 
   async runOnce(profileId: string): Promise<number> {
@@ -138,9 +153,19 @@ export class IpadPrinterWorkerService {
     this.busyProfiles.add(profileId);
     try {
       await this.ensureConnected(profile);
-      await this.heartbeat(profile);
       const jobs = await this.leaseJobs(profile);
-      for (const job of jobs) await this.printJob(profile, job);
+      // The lease endpoint updates last_seen_at even for an empty queue.
+      this.patchProfileStatus(profileId, { lastHeartbeatAt: new Date().toISOString() });
+      let prepCompleted = false;
+      for (const job of jobs) {
+        const completed = await this.printJob(profile, job);
+        if (completed && (job.job_type === 'kitchen_receipt' || job.job_type === 'bar_receipt')) {
+          prepCompleted = true;
+        }
+      }
+      // The last prep acknowledgement unlocks both copies, possibly on another printer.
+      if (prepCompleted) this.wake();
+      else if (jobs.length === 5 && this.timers.has(profileId)) this.pendingWake.add(profileId);
       return jobs.length;
     } catch (error) {
       this.patchProfileStatus(profileId, {
@@ -150,6 +175,9 @@ export class IpadPrinterWorkerService {
       return 0;
     } finally {
       this.busyProfiles.delete(profileId);
+      if (this.pendingWake.delete(profileId) && this.timers.has(profileId)) {
+        void this.runOnce(profileId);
+      }
     }
   }
 
@@ -166,13 +194,6 @@ export class IpadPrinterWorkerService {
     this.patchProfileStatus(profile.id, { connected: true, lastError: null });
   }
 
-  private async heartbeat(profile: TabletPrinterProfile): Promise<void> {
-    await firstValueFrom(
-      this.http.post(`${this.apiUrl}/printer-agent/heartbeat`, {}, { headers: this.headers(profile) }),
-    );
-    this.patchProfileStatus(profile.id, { lastHeartbeatAt: new Date().toISOString() });
-  }
-
   private async leaseJobs(profile: TabletPrinterProfile): Promise<LeasedPrintJob[]> {
     return firstValueFrom(
       this.http.post<LeasedPrintJob[]>(
@@ -183,10 +204,14 @@ export class IpadPrinterWorkerService {
     );
   }
 
-  private async printJob(profile: TabletPrinterProfile, job: LeasedPrintJob): Promise<void> {
+  private async printJob(profile: TabletPrinterProfile, job: LeasedPrintJob): Promise<boolean> {
     const result = await runIpadPrintJob(job, {
-      printEscPos: (jobId, bytes) =>
-        this.printer.printEscPos(jobId, bytes, profile.deviceId),
+      printEscPos: async (jobId, bytes) => {
+        if (this.sentJobs.get(jobId) === job.order_id) return;
+        await this.printer.printEscPos(jobId, bytes, profile.deviceId);
+        this.sentJobs.set(jobId, job.order_id);
+        if (this.sentJobs.size > 512) this.sentJobs.delete(this.sentJobs.keys().next().value!);
+      },
       complete: (jobId, leaseToken) =>
         firstValueFrom(
           this.http.post(
@@ -213,6 +238,7 @@ export class IpadPrinterWorkerService {
     } else {
       this.patchProfileStatus(profile.id, { lastError: result.error });
     }
+    return result.printed;
   }
 
   private headers(profile: TabletPrinterProfile): HttpHeaders {

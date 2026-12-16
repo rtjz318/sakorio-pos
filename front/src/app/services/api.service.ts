@@ -15,6 +15,7 @@ import {
 import { environment } from '../../environments/environment';
 import { isCustomerPublicHost } from '../shared/host-portal.util';
 import { LanguageService } from './language.service';
+import { IpadPrinterWorkerService } from './ipad-printer-worker.service';
 
 // Interfaces
 export type UserRole = 'owner' | 'admin' | 'kitchen' | 'bartender' | 'waiter' | 'receptionist' | 'courier' | 'provider';
@@ -1874,6 +1875,7 @@ export interface TenantProduct extends ScheduledMenuPrice {
 })
 export class ApiService {
   private http = inject(HttpClient);
+  private readonly printerWorker = inject(IpadPrinterWorkerService);
   private language = inject(LanguageService);
   private apiUrl = environment.apiUrl;
   private wsUrl = environment.wsUrl;
@@ -2672,7 +2674,9 @@ export class ApiService {
     } else if (opts?.tipPercent != null && opts.tipPercent > 0) {
       body.tip_percent = opts.tipPercent;
     }
-    return this.http.put(`${this.apiUrl}/orders/${orderId}/mark-paid`, body);
+    return this.http.put(`${this.apiUrl}/orders/${orderId}/mark-paid`, body).pipe(
+      tap(() => this.printerWorker.wake()),
+    );
   }
 
   /** Deliver all active items and mark order paid in one request (staff fast checkout). */
@@ -2702,7 +2706,9 @@ export class ApiService {
     } else if (opts?.tipPercent != null && opts.tipPercent > 0) {
       body.tip_percent = opts.tipPercent;
     }
-    return this.http.put(`${this.apiUrl}/orders/${orderId}/finish`, body);
+    return this.http.put(`${this.apiUrl}/orders/${orderId}/finish`, body).pipe(
+      tap(() => this.printerWorker.wake()),
+    );
   }
 
   unmarkOrderPaid(orderId: number): Observable<{ status: string; order_id: number; new_status: string }> {
@@ -3466,6 +3472,9 @@ export class ApiService {
           } else if (isQueue) {
             this.queueUpdates.next(data);
           } else {
+            if (['order_paid', 'payment_requested', 'new_order', 'items_added'].includes(data?.type)) {
+              this.printerWorker.wake();
+            }
             this.orderUpdates.next(data);
           }
         } catch (e) {

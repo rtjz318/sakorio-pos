@@ -21,6 +21,7 @@ class OrderTotals:
     tax_cents: int
     tip_cents: int
     total_cents: int
+    service_tax_cents: int = 0
 
     def as_dict(self) -> dict[str, int]:
         return {
@@ -85,6 +86,7 @@ def calculate_order_totals(
     service_percent = order_service_charge_percent(order, tenant)
     service_cents = percentage_cents(subtotal, service_percent)
 
+    service_tax_cents = 0
     if order_uses_tax_inclusive_prices(order, tenant):
         # Legacy prices already contain tax; stored line tax is a reporting breakdown.
         tax_cents = sum(max(0, int(getattr(item, "tax_amount_cents", 0) or 0)) for item in active_items)
@@ -103,7 +105,8 @@ def calculate_order_totals(
             if default_tax_id and getattr(item, "tax_id", None) == default_tax_id:
                 service_tax_rate = int(getattr(item, "tax_rate_percent", 0) or 0)
                 break
-        tax_cents = line_tax_cents + percentage_cents(service_cents, service_tax_rate)
+        service_tax_cents = percentage_cents(service_cents, service_tax_rate)
+        tax_cents = line_tax_cents + service_tax_cents
         payable_tax_cents = tax_cents
 
     tip = max(0, int(tip_cents if tip_cents is not None else (order.tip_amount_cents or 0)))
@@ -114,4 +117,5 @@ def calculate_order_totals(
         tax_cents=tax_cents,
         tip_cents=tip,
         total_cents=subtotal + service_cents + payable_tax_cents + tip,
+        service_tax_cents=service_tax_cents,
     )

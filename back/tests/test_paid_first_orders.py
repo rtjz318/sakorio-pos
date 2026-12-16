@@ -145,6 +145,73 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(len(self._prep_jobs(first)), 2)
         self.assertEqual(self._all_print_jobs(second), [])
 
+    def test_five_units_two_printers_then_restaurant_and_customer_copies(self):
+        tenant = self.session.get(models.Tenant, self.session.get(models.Table, self.table_id).tenant_id)
+        tenant.name = "Morinaga Ramen Izakaya"
+        self.enterContext(patch("app.printing_service.MORINAGA_TENANT_ID", tenant.id))
+        stations = [models.KitchenStation(tenant_id=tenant.id, name=name, display_route="kitchen")
+                    for name in ("Ramen", "Other")]
+        self.session.add_all(stations)
+        self.session.flush()
+        ramen = self.session.get(models.Product, self.product_id)
+        ramen.kitchen_station_id = stations[0].id
+        other = models.Product(tenant_id=tenant.id, name="C1 Deep Fried Chicken", price_cents=600,
+                               kitchen_station_id=stations[1].id)
+        self.session.add(other)
+        tokens = [uuid4().hex, uuid4().hex]
+        for index, station in enumerate(stations):
+            self.session.add(models.PrinterAgent(
+                tenant_id=tenant.id, name=station.name, kitchen_station_id=station.id,
+                receives_customer_receipts=index == 1,
+                token_hash=hashlib.sha256(tokens[index].encode()).hexdigest(),
+            ))
+        self.session.commit()
+        response = self.client.post("/orders/staff", headers=self.headers, json={
+            "table_id": self.table_id, "items": [
+                {"product_id": ramen.id, "quantity": 2, "notes": "No onions"},
+                {"product_id": other.id, "quantity": 3},
+            ],
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        order_id = response.json()["order_id"]
+        self.assertEqual(self._all_print_jobs(order_id), [])
+        self.assertEqual(self._take_cash(order_id).status_code, 200)
+        self.assertEqual(len(self._all_print_jobs(order_id)), 7)
+
+        def lease(index):
+            result = self.client.post("/printer-agent/jobs/lease?limit=5",
+                                      headers={"X-Printer-Agent-Token": tokens[index]})
+            self.assertEqual(result.status_code, 200, result.text)
+            return result.json()
+
+        def complete(index, job):
+            result = self.client.post(f"/printer-agent/jobs/{job['id']}/complete",
+                                      headers={"X-Printer-Agent-Token": tokens[index]},
+                                      json={"lease_token": job["lease_token"]})
+            self.assertEqual(result.status_code, 200, result.text)
+
+        for index, count in ((1, 3), (0, 2)):
+            jobs = lease(index)
+            self.assertEqual(len(jobs), count)
+            for job in jobs:
+                payload = job["payload"]
+                self.assertEqual(payload["print_profile"], "morinaga-v1")
+                self.assertEqual(payload["order_number"], f"#{tenant.id}-{order_id}")
+                self.assertEqual(len(payload["items"]), 1)
+                self.assertEqual(payload["items"][0]["quantity"], 1)
+                if index == 0:
+                    self.assertEqual(payload["items"][0]["notes"], "No onions")
+                self.assertEqual(lease(1), [])
+                complete(index, job)
+        copies = lease(1)
+        self.assertEqual([j["payload"]["station_name"] for j in copies], ["Restaurant Copy", "Customer Copy"])
+        for job in copies:
+            self.assertEqual(job["payload"]["total_cents"], 4360)
+            self.assertEqual(sum(i["quantity"] for i in job["payload"]["items"]), 5)
+            complete(1, job)
+        self.assertEqual(lease(1), [])
+        self.assertEqual(lease(0), [])
+
     def test_toggle_off_allows_qr_counter_checkout_and_prints_once_after_staff_payment(self):
         self._set_online_payment(False)
         order_id = self._draft()

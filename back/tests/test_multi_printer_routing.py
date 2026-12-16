@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timedelta, timezone
 
 from pg_client_mixin import PgClientTestCase
+from sqlmodel import select
 
 from app import models
 
@@ -40,6 +42,7 @@ class TestMultiPrinterRouting(PgClientTestCase):
         self.session.add(order)
         self.session.commit()
         self.session.refresh(order)
+        self.order_id = order.id
 
         self.ramen_token = "ramen-printer-token"
         self.other_token = "other-printer-token"
@@ -116,6 +119,24 @@ class TestMultiPrinterRouting(PgClientTestCase):
         ramen_jobs = ramen_response.json()
         self.assertEqual(len(ramen_jobs), 1)
         self.assertEqual(ramen_jobs[0]["payload"]["station_name"], "Ramen — Printer 1")
+
+    def test_offline_station_does_not_block_paid_copies_indefinitely_or_delay_unpaid_bill(self):
+        copies = self.session.exec(select(models.PrintJob).where(
+            models.PrintJob.order_id == self.order_id,
+            models.PrintJob.job_type == "customer_receipt",
+        )).all()
+        paid = [job for job in copies if job.payload["receipt_type"] == "CUSTOMER RECEIPT"]
+        for job in paid:
+            job.payload = {**job.payload, "print_profile": "morinaga-v1"}
+        self.session.commit()
+        headers = {"X-Printer-Agent-Token": self.other_token}
+        first = self.client.post("/printer-agent/jobs/lease", headers=headers).json()
+        self.assertEqual([job["payload"].get("receipt_type") for job in first], [None, "UNPAID BILL"])
+        for job in paid:
+            job.created_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        self.session.commit()
+        fallback = self.client.post("/printer-agent/jobs/lease", headers=headers).json()
+        self.assertEqual({job["id"] for job in fallback}, {job.id for job in paid})
 
 
 def _hash(token: str) -> str:

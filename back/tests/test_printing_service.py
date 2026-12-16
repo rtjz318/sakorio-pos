@@ -258,7 +258,7 @@ def test_customer_receipt_prints_morinaga_service_charge_and_gst():
     )
     session = _Session([], [item])
     tenant = models.Tenant(
-        id=1,
+        id=3,
         name="Morinaga Ramen Izakaya",
         currency_code="SGD",
         service_charge_percent=10,
@@ -267,10 +267,11 @@ def test_customer_receipt_prints_morinaga_service_charge_and_gst():
     )
     order = models.Order(
         id=56,
-        tenant_id=1,
+        tenant_id=3,
         table_id=7,
         status=models.OrderStatus.paid,
         payment_method="terminal",
+        notes="No onions\n[PAID: internal-reference]",
         service_charge_percent_applied=10,
         prices_include_tax_applied=False,
     )
@@ -278,7 +279,7 @@ def test_customer_receipt_prints_morinaga_service_charge_and_gst():
     job = enqueue_customer_receipt(
         session,
         tenant=tenant,
-        table=models.Table(id=7, tenant_id=1, name="T07"),
+        table=models.Table(id=7, tenant_id=3, name="T07"),
         order=order,
     )
 
@@ -287,6 +288,10 @@ def test_customer_receipt_prints_morinaga_service_charge_and_gst():
     assert job.payload["service_charge_percent"] == 10
     assert job.payload["service_charge_cents"] == 50
     assert job.payload["tax_cents"] == 50
+    assert job.payload["tax_rate_percent"] == 9
+    assert job.payload["service_tax_cents"] == 5
+    assert job.payload["order_notes"] == "No onions"
+    assert job.payload["order_number"] == "#3-56"
     assert job.payload["total_cents"] == 600
 
 

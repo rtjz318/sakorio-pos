@@ -1,4 +1,11 @@
 export interface EscposReceiptPayload {
+  print_profile?: string;
+  order_number?: string;
+  order_source?: string;
+  address?: string;
+  phone?: string;
+  registration?: string;
+  logo_filename?: string;
   receipt_type?: string;
   tenant_name?: string;
   station_name?: string;
@@ -10,6 +17,7 @@ export interface EscposReceiptPayload {
   items?: Array<{
     quantity?: number;
     name?: string;
+    unit_price_cents?: number;
     line_total_cents?: number;
     customization?: string | null;
     modifiers?: string | null;
@@ -20,6 +28,9 @@ export interface EscposReceiptPayload {
   service_charge_percent?: number;
   service_charge_cents?: number;
   tax_cents?: number;
+  service_tax_cents?: number;
+  tax_rate_percent?: number;
+  tax_included?: boolean;
   tip_cents?: number;
   total_cents?: number;
   payment_method?: string;

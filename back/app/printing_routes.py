@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import or_
+from sqlalchemy.orm import aliased
 from sqlmodel import Session, select
 
 from . import models
@@ -209,8 +210,26 @@ def lease_print_jobs(
         pass
     else:
         statement = statement.where(models.PrintJob.job_type == "customer_receipt")
+    if agent.receives_customer_receipts or agent.kitchen_station_id is None:
+        # Two tablet profiles poll independently. Hold only the new paid pair until
+        # both stations acknowledge prep. A disconnected kitchen must not strand
+        # the customer's proof of payment indefinitely.
+        prep = aliased(models.PrintJob)
+        outstanding = select(prep.id).where(
+            prep.tenant_id == models.PrintJob.tenant_id,
+            prep.order_id == models.PrintJob.order_id,
+            prep.job_type.in_(("kitchen_receipt", "bar_receipt")),
+            prep.status != models.PrintJobStatus.completed,
+        ).exists()
+        statement = statement.where(or_(
+            models.PrintJob.job_type != "customer_receipt",
+            models.PrintJob.payload["print_profile"].as_string().is_distinct_from("morinaga-v1"),
+            models.PrintJob.created_at <= now - timedelta(seconds=60),
+            ~outstanding,
+        ))
     jobs = session.exec(
-        statement.order_by(models.PrintJob.created_at.asc()).with_for_update(skip_locked=True).limit(limit)
+        statement.order_by(models.PrintJob.created_at.asc(), models.PrintJob.id.asc())
+        .with_for_update(skip_locked=True).limit(limit)
     ).all()
 
     leased: list[dict] = []

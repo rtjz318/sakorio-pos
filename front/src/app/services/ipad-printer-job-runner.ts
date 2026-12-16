@@ -26,14 +26,18 @@ export async function runIpadPrintJob(
   job: LeasedPrintJob,
   runner: IpadPrintJobRunner,
 ): Promise<IpadPrintJobResult> {
-  const bytes = renderEscposReceipt(job.payload || {});
+  let byteLength = 0;
   try {
+    const bytes = job.payload?.print_profile === 'morinaga-v1'
+      ? await (await import('./morinaga-receipt')).renderMorinagaReceipt(job.payload)
+      : renderEscposReceipt(job.payload || {});
+    byteLength = bytes.length;
     await runner.printEscPos(job.id, bytes);
     await runner.complete(job.id, job.lease_token);
     return {
       jobId: job.id,
       printed: true,
-      byteLength: bytes.length,
+      byteLength,
       error: null,
     };
   } catch (error) {
@@ -50,7 +54,7 @@ export async function runIpadPrintJob(
     return {
       jobId: job.id,
       printed: false,
-      byteLength: bytes.length,
+      byteLength,
       error: message,
     };
   }

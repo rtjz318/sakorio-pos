@@ -16,6 +16,31 @@ from .order_pricing import calculate_order_totals
 MAX_RECEIPT_TEXT_LENGTH = 500
 MAX_RECEIPT_ITEM_NAME_LENGTH = 120
 MAX_RECEIPT_ITEMS = 100
+MORINAGA_TENANT_ID = 3
+
+
+def _apply_print_profile(payload: dict, tenant: models.Tenant, order: models.Order) -> None:
+    """Only send Morinaga's stationery to its own devices. Legacy agents ignore the extra fields."""
+    if tenant.id != MORINAGA_TENANT_ID or tenant.is_demo or tenant.name.strip().casefold() != "morinaga ramen izakaya":
+        return
+    payload["print_profile"] = "morinaga-v1"
+    payload["order_number"] = f"#{tenant.id}-{order.id}"
+    payload["order_source"] = (
+        "Table QR" if order.requires_hitpay or order.bill_requested_at or order.payment_method == "hitpay"
+        else "Staff POS"
+    )
+    # Internal payment references and staff transfer logs are not kitchen instructions.
+    payload["order_notes"] = _receipt_text("\n".join(
+        line for line in (order.notes or "").splitlines()
+        if not line.startswith(("[PAID:", "[STAFF MOVE]"))
+    ))
+    if payload["receipt_type"] == "CUSTOMER RECEIPT":
+        payload.update(
+            address=_receipt_text(tenant.address),
+            phone=_receipt_text(tenant.phone, max_length=64),
+            registration=_receipt_text(tenant.cif or tenant.tax_id, max_length=64),
+            logo_filename=_receipt_text(tenant.logo_filename, max_length=160),
+        )
 
 
 def _receipt_text(value: object, *, max_length: int = MAX_RECEIPT_TEXT_LENGTH) -> str | None:
@@ -163,6 +188,7 @@ def enqueue_kitchen_receipts(
                         }
                     ),
                 )
+                _apply_print_profile(job.payload, tenant, order)
                 session.add(job)
                 jobs.append(job)
     return jobs
@@ -198,6 +224,7 @@ def enqueue_customer_receipt(
                 tenant_id=tenant.id,
                 order_id=customer_job.order_id,
                 job_type="customer_receipt",
+                created_at=customer_job.created_at,
                 dedupe_key=restaurant_key,
                 payload={**customer_job.payload, "station_name": "Restaurant Copy"},
             ))
@@ -264,6 +291,16 @@ def enqueue_customer_receipt(
             }
         ),
     )
-    session.add(job)
+    if not unpaid_bill:
+        _apply_print_profile(job.payload, tenant, order)
+        if job.payload.get("print_profile"):
+            rates = {item.tax_rate_percent for item in active_items}
+            job.payload.update(
+                service_tax_cents=totals.service_tax_cents,
+                tax_rate_percent=next(iter(rates)) if len(rates) == 1 else None,
+                tax_included=order.prices_include_tax_applied is not False,
+            )
+    # Both have the same timestamp; insertion order breaks the tie when leasing.
     add_restaurant_copy(job)
+    session.add(job)
     return job

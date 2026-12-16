@@ -72,6 +72,7 @@ try {
         const width = view.getUint16(pos + 4, true);
         const rows = view.getUint16(pos + 6, true);
         if (width !== 64 || !rows || rows > 128) throw Error('Invalid raster strip');
+        if (pos === 5 && rows > 32) throw Error('Slow first raster strip');
         pos += 8;
         data.push(...bytes.subarray(pos, pos + width * rows));
         pos += width * rows;

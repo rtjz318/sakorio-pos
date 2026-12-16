@@ -26,6 +26,7 @@ function loadModule(path, requireMap = {}) {
     Uint8Array,
     setInterval,
     clearInterval,
+    performance,
     console,
   };
   vm.createContext(sandbox);
@@ -229,8 +230,8 @@ async function runWorkerCase() {
     worker.startAll(60000); // No interval can help the event-driven path.
     await flush();
     queue.RAMEN.push(makeJob(1, { receipt_type: 'KITCHEN' }));
-    worker.wake();
-    worker.wake();
+    worker.wake(9001);
+    worker.wake(9001);
     await flush();
     assert(!writes.length, 'a busy station must not start overlapping leases');
     releasePoll([]);
@@ -238,6 +239,9 @@ async function runWorkerCase() {
     assert(JSON.stringify(writes) === JSON.stringify([['RAMEN', 1], ['OTHER', 2], ['OTHER', 3]]),
       'payment during an empty poll should immediately drain prep and unlock both copies');
     assert(failed.join() === '3', 'a failed acknowledgement must be reported');
+    const timing = worker.profileStatuses().RAMEN.firstSlip;
+    assert(timing?.orderId === 9001 && timing.beforeSendMs >= 0 && timing.bluetoothMs >= 0,
+      'the first paid slip must report queue and Bluetooth timings separately');
     queue.OTHER.push(makeJob(3, { receipt_type: 'CUSTOMER RECEIPT' }));
     worker.wake();
     await flush();

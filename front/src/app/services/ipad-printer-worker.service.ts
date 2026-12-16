@@ -22,6 +22,7 @@ export interface IpadPrinterWorkerStatus {
   connected: boolean;
   lastHeartbeatAt: string | null;
   lastPrintedJobId: number | null;
+  firstSlip?: { orderId: number; beforeSendMs: number; bluetoothMs: number };
   lastError: string | null;
 }
 
@@ -47,6 +48,7 @@ export class IpadPrinterWorkerService {
   // A lost completion response can cause the same job to be leased again.
   // Remember successful native writes, not attempts, for this app session.
   private readonly sentJobs = new Map<number, number>();
+  private readonly paidAt = new Map<number, number>();
 
   readonly profileStatuses = signal<Record<string, IpadPrinterWorkerStatus>>({});
   readonly status = signal<IpadPrinterWorkerStatus>({ ...EMPTY_STATUS });
@@ -138,7 +140,11 @@ export class IpadPrinterWorkerService {
   }
 
   // Notifications are only hints. Always let the server lease eligible jobs.
-  wake(): void {
+  wake(paidOrderId?: number): void {
+    if (this.timers.size && paidOrderId && !this.paidAt.has(paidOrderId)) {
+      this.paidAt.set(paidOrderId, performance.now());
+      if (this.paidAt.size > 64) this.paidAt.delete(this.paidAt.keys().next().value!);
+    }
     for (const id of this.timers.keys()) this.wakeProfile(id);
   }
 
@@ -208,9 +214,21 @@ export class IpadPrinterWorkerService {
     const result = await runIpadPrintJob(job, {
       printEscPos: async (jobId, bytes) => {
         if (this.sentJobs.get(jobId) === job.order_id) return;
+        const started = performance.now();
         await this.printer.printEscPos(jobId, bytes, profile.deviceId);
         this.sentJobs.set(jobId, job.order_id);
         if (this.sentJobs.size > 512) this.sentJobs.delete(this.sentJobs.keys().next().value!);
+        const paid = this.paidAt.get(job.order_id);
+        if (paid !== undefined && started >= paid && job.payload?.receipt_type !== 'UNPAID BILL' &&
+            this.profileStatuses()[profile.id]?.firstSlip?.orderId !== job.order_id) {
+          this.patchProfileStatus(profile.id, {
+            firstSlip: {
+              orderId: job.order_id,
+              beforeSendMs: Math.round(started - paid),
+              bluetoothMs: Math.round(performance.now() - started),
+            },
+          });
+        }
       },
       complete: (jobId, leaseToken) =>
         firstValueFrom(

@@ -2675,7 +2675,7 @@ export class ApiService {
       body.tip_percent = opts.tipPercent;
     }
     return this.http.put(`${this.apiUrl}/orders/${orderId}/mark-paid`, body).pipe(
-      tap(() => this.printerWorker.wake()),
+      tap(() => this.printerWorker.wake(orderId)),
     );
   }
 
@@ -2707,7 +2707,7 @@ export class ApiService {
       body.tip_percent = opts.tipPercent;
     }
     return this.http.put(`${this.apiUrl}/orders/${orderId}/finish`, body).pipe(
-      tap(() => this.printerWorker.wake()),
+      tap(() => this.printerWorker.wake(orderId)),
     );
   }
 
@@ -3473,7 +3473,7 @@ export class ApiService {
             this.queueUpdates.next(data);
           } else {
             if (['order_paid', 'payment_requested', 'new_order', 'items_added'].includes(data?.type)) {
-              this.printerWorker.wake();
+              this.printerWorker.wake(data.type === 'order_paid' ? data.order_id : undefined);
             }
             this.orderUpdates.next(data);
           }

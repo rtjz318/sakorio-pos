@@ -19,12 +19,16 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
 
+import java.io.IOException;
 import java.io.OutputStream;
 import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Native Android Bluetooth Classic plugin for ESC/POS receipt printers.
@@ -62,6 +66,7 @@ public class Xp80tPrinterPlugin extends Plugin {
         UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
     private BluetoothAdapter adapter;
+    private final PrinterIo io = new PrinterIo();
     private final Map<String, BluetoothSocket> sockets = new ConcurrentHashMap<>();
     private final Map<String, BluetoothDevice> connectedDevices = new ConcurrentHashMap<>();
 
@@ -142,14 +147,25 @@ public class Xp80tPrinterPlugin extends Plugin {
             return;
         }
 
+        io.submit(normalizeDeviceId(deviceId), () -> connectDevice(call, deviceId));
+    }
+
+    private void connectDevice(PluginCall call, String deviceId) {
         try {
             BluetoothDevice device = adapter.getRemoteDevice(deviceId);
             String key = normalizeDeviceId(device.getAddress());
             disconnectSocket(key);
             adapter.cancelDiscovery();
             BluetoothSocket nextSocket = connectSpp(device);
-            sockets.put(key, nextSocket);
-            connectedDevices.put(key, device);
+            synchronized (io) {
+                if (io.closed) {
+                    nextSocket.close();
+                    call.reject("Printer service closed");
+                    return;
+                }
+                sockets.put(key, nextSocket);
+                connectedDevices.put(key, device);
+            }
 
             JSObject result = new JSObject();
             result.put("connected", true);
@@ -169,11 +185,14 @@ public class Xp80tPrinterPlugin extends Plugin {
     public void disconnect(PluginCall call) {
         String deviceId = call.getString("deviceId");
         if (deviceId == null || deviceId.trim().isEmpty()) {
-            disconnectAllSockets();
+            io.disconnectAll(this::disconnectSocket, call::resolve);
         } else {
-            disconnectSocket(normalizeDeviceId(deviceId));
+            String key = normalizeDeviceId(deviceId);
+            io.submit(key, () -> {
+                disconnectSocket(key);
+                call.resolve();
+            });
         }
-        call.resolve();
     }
 
     @PluginMethod
@@ -188,6 +207,10 @@ public class Xp80tPrinterPlugin extends Plugin {
             call.reject("deviceId is required when more than one Bluetooth printer is configured");
             return;
         }
+        io.submit(deviceId, () -> printDevice(call, deviceId, base64));
+    }
+
+    private void printDevice(PluginCall call, String deviceId, String base64) {
         BluetoothSocket socket = sockets.get(deviceId);
         if (socket == null || !socket.isConnected()) {
             call.reject("Bluetooth ESC/POS printer is not connected: " + deviceId);
@@ -196,16 +219,7 @@ public class Xp80tPrinterPlugin extends Plugin {
 
         try {
             byte[] payload = Base64.decode(base64, Base64.DEFAULT);
-            OutputStream output = socket.getOutputStream();
-            int offset = 0;
-            int chunkSize = 512;
-            while (offset < payload.length) {
-                int count = Math.min(chunkSize, payload.length - offset);
-                output.write(payload, offset, count);
-                output.flush();
-                offset += count;
-                Thread.sleep(20);
-            }
+            PrinterIo.write(socket.getOutputStream(), payload);
 
             JSObject result = new JSObject();
             result.put("printed", true);
@@ -368,9 +382,54 @@ public class Xp80tPrinterPlugin extends Plugin {
         }
     }
 
-    private void disconnectAllSockets() {
+    @Override
+    protected void handleOnDestroy() {
+        io.close();
         for (String deviceId : sockets.keySet()) {
             disconnectSocket(deviceId);
         }
+        super.handleOnDestroy();
+    }
+}
+
+// Capacitor dispatches all plugins on one thread. Never make a working till
+// wait for another Bluetooth device's connect timeout. Keep each device FIFO.
+final class PrinterIo {
+    private final Map<String, ThreadPoolExecutor> queues = new ConcurrentHashMap<>();
+    boolean closed;
+
+    synchronized void submit(String id, Runnable work) {
+        if (closed) return;
+        queues.computeIfAbsent(id, key -> new ThreadPoolExecutor(
+            0, 1, 30L, TimeUnit.SECONDS, new LinkedBlockingQueue<>()
+        )).execute(work);
+    }
+
+    synchronized void disconnectAll(java.util.function.Consumer<String> disconnect, Runnable done) {
+        if (queues.isEmpty()) {
+            done.run();
+            return;
+        }
+        java.util.concurrent.atomic.AtomicInteger remaining =
+            new java.util.concurrent.atomic.AtomicInteger(queues.size());
+        queues.forEach((id, queue) -> queue.execute(() -> {
+            disconnect.accept(id);
+            if (remaining.decrementAndGet() == 0) done.run();
+        }));
+    }
+
+    synchronized void close() {
+        closed = true;
+        queues.values().forEach(ThreadPoolExecutor::shutdownNow);
+        queues.clear();
+    }
+
+    static void write(OutputStream output, byte[] payload) throws IOException {
+        // Bounded writes permit socket backpressure. Flush at the receipt boundary,
+        // not after every fragment of a raster image.
+        for (int offset = 0; offset < payload.length; offset += 1024) {
+            output.write(payload, offset, Math.min(1024, payload.length - offset));
+        }
+        output.flush();
     }
 }

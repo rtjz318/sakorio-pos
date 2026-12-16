@@ -225,11 +225,15 @@ function rasterize(ctx: CanvasRenderingContext2D, draw: Draw[], height: number):
   const start = [0x1b, 0x40, 0x1b, 0x61, 1];
   const end = [0x1b, 0x64, 4, 0x1d, 0x56, 0]; // feed past the cutter, full cut
   const stride = WIDTH / 8;
-  const bytes = new Uint8Array(start.length + Math.ceil(height / STRIP) * 8 + stride * height + end.length);
+  // Send a short first raster command so the printer can start after 2 KB,
+  // without waiting for a full 8 KB strip. Keep the remaining strips large.
+  const firstRows = Math.min(32, height);
+  const strips = 1 + Math.ceil((height - firstRows) / STRIP);
+  const bytes = new Uint8Array(start.length + strips * 8 + stride * height + end.length);
   bytes.set(start);
   let cursor = start.length;
-  for (let top = 0; top < height; top += STRIP) {
-    const rows = Math.min(STRIP, height - top);
+  for (let top = 0; top < height;) {
+    const rows = top === 0 ? firstRows : Math.min(STRIP, height - top);
     ctx.fillStyle = 'white';
     ctx.fillRect(0, 0, WIDTH, STRIP);
     ctx.fillStyle = 'black';
@@ -246,6 +250,7 @@ function rasterize(ctx: CanvasRenderingContext2D, draw: Draw[], height: number):
       }
     }
     cursor += stride * rows;
+    top += rows;
   }
   bytes.set(end, cursor);
   return bytes;

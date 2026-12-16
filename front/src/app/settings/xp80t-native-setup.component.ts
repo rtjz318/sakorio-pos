@@ -88,10 +88,18 @@ import {
                 <dd>{{ profileStatus(profile.id).lastHeartbeatAt ? (profileStatus(profile.id).lastHeartbeatAt | date:'shortTime') : '-' }}</dd>
               </div>
             </dl>
+            @if (profileStatus(profile.id).firstSlip; as timing) {
+              <p class="muted">Order #{{ timing.orderId }} · First slip on this printer:
+                {{ timing.beforeSendMs }} ms from paid to send · {{ timing.bluetoothMs }} ms Bluetooth</p>
+            }
             @if (profileStatus(profile.id).lastError) {
               <p class="profile-error">{{ profileStatus(profile.id).lastError }}</p>
             }
             <div class="profile-actions">
+              <button type="button" class="button secondary" (click)="testPrint(profile)"
+                [disabled]="busy() || !profileStatus(profile.id).running || !profileStatus(profile.id).connected">
+                Print test slip
+              </button>
               <button type="button" class="text-button" (click)="connectProfile(profile)">Reconnect</button>
               <button type="button" class="text-button" (click)="startProfile(profile.id)">Start</button>
               <button type="button" class="text-button" (click)="stopProfile(profile.id)">Stop</button>
@@ -356,6 +364,26 @@ export class Xp80tNativeSetupComponent implements OnInit {
     this.setMessage(`${profile.name} removed from this tablet.`);
   }
 
+  async testPrint(profile: TabletPrinterProfile): Promise<void> {
+    if (this.busy()) return;
+    this.busy.set(true);
+    try {
+      const { renderMorinagaReceipt } = await import('../services/morinaga-receipt');
+      const bytes = await renderMorinagaReceipt({
+        station_name: 'PRINTER TEST', order_number: 'TEST ONLY', table_name: 'TEST',
+        order_source: 'Local test - no sale', submitted_at: new Date().toISOString(),
+        items: [{ name: 'DO NOT PREPARE', quantity: 1, notes: profile.name }],
+      });
+      const start = performance.now();
+      await this.worker.printLabel(profile.id, bytes);
+      this.setMessage(`${profile.name}: test slip sent in ${Math.round(performance.now() - start)} ms (local Bluetooth, no sale).`);
+    } catch (error) {
+      this.setMessage(errorMessage(error), 'error');
+    } finally {
+      this.busy.set(false);
+    }
+  }
+
   async connectProfile(profile: TabletPrinterProfile): Promise<void> {
     this.busy.set(true);
     try {
@@ -401,6 +429,7 @@ export class Xp80tNativeSetupComponent implements OnInit {
         connected: false,
         lastHeartbeatAt: null,
         lastPrintedJobId: null,
+        firstSlip: undefined,
         lastError: null,
       }
     );

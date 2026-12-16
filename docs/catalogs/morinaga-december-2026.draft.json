@@ -8,6 +8,10 @@
   "printer_1_categories": ["Ramen", "Dry Noodle Menu"],
   "printer_2_categories": ["Ready Quick Bites", "Quick Bites", "Stir Fried Menu", "Deep Fried Menu", "Izakaya Menu", "Drinks"],
   "kaedama_enabled": false,
+  "lunch_menu": {
+    "whole_categories": ["Ramen", "Dry Noodle Menu", "Drinks"],
+    "Izakaya Menu": ["D1", "D2", "D3", "D4", "D6", "D7", "C1", "C3"]
+  },
   "lunch_price": {"timezone": "Asia/Singapore", "start_inclusive": "10:30", "end_exclusive": "16:00", "price_cents": 200, "item_codes": ["DR18", "DR19", "DR20", "DR21", "DR22", "DR23", "DR24"], "alcohol_range_cents": [900, 1100], "alcohol_price_cents": 780, "noodle_size": [["Regular", 0], ["Free Upsize", 0]]},
   "option_group_layout": ["label", "required", "multiple", "choices_as_label_and_surcharge_cents"],
   "option_groups": {

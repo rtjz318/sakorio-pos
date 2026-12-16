@@ -10,7 +10,7 @@ from sqlmodel import Session, select
 
 from . import models
 from .category_codes import get_public_category_display_label
-from .lunch_menu_pricing import lunch_menu_price
+from .lunch_menu_pricing import lunch_category, lunch_menu_active, lunch_menu_price
 from .tenant_currency import normalize_tenant_currency_fields
 from .translation_service import TranslationService
 
@@ -174,6 +174,7 @@ def _load_flat_products(
     tenant = session.get(models.Tenant, tenant_id)
     today = _tenant_today(tenant)
     price_time = datetime.now(timezone.utc)
+    lunch_only = lunch_menu_active(tenant, price_time)
 
     tenant_products = [
         tp
@@ -195,6 +196,10 @@ def _load_flat_products(
     for tp in tenant_products:
         catalog_item = session.get(models.ProductCatalog, tp.catalog_id)
         category = catalog_item.category if catalog_item else None
+        if lunch_only:
+            category = lunch_category(category, tp.name)
+            if not category:
+                continue
         subcategory = catalog_item.subcategory if catalog_item else None
         description = None
         if tp.product_id:
@@ -242,6 +247,9 @@ def _load_flat_products(
     for lp in legacy_products:
         if lp.id in linked_legacy_product_ids:
             continue
+        category = lunch_category(lp.category, lp.name) if lunch_only else lp.category
+        if lunch_only and not category:
+            continue
         name = _translated_name(
             session, tenant_id, "product", lp.id, lp.name or "", lang
         )
@@ -258,7 +266,7 @@ def _load_flat_products(
                 "price_formatted": format_public_price(price, lang),
                 **(lunch.presentation() if lunch else {}),
                 "description": description,
-                "category": lp.category,
+                "category": category,
                 "subcategory": lp.subcategory,
                 "image_url": resolve_product_image_url(tenant_id, lp.image_filename),
                 "available": True,

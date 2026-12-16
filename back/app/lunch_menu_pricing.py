@@ -10,6 +10,7 @@ from .settings import settings
 _SINGAPORE = ZoneInfo("Asia/Singapore")
 _START = time(10, 30)
 _END = time(16)
+_IZAKAYA_CODES = {"D1", "D2", "D3", "D4", "D6", "D7"}
 _ALCOHOL = {"beer", "whisky", "shochu", "shochu cocktail", "plum wine", "sake", "fruit liquor & wine"}
 
 
@@ -20,6 +21,29 @@ def lunch_setting(tenant: models.Tenant | None) -> bool | None:
         return tenant.lunch_specials_enabled
     if tenant.id is not None and tenant.id == settings.morinaga_lunch_pricing_tenant_id:
         return True
+    return None
+
+
+def _during_lunch(now: datetime) -> bool:
+    return _START <= now.astimezone(_SINGAPORE).time() < _END
+
+
+def lunch_menu_active(tenant: models.Tenant | None, now: datetime) -> bool:
+    """Only Morinaga's menu has the photographed Izakaya selection."""
+    return bool(tenant and tenant.id == 3 and not tenant.is_demo
+                and tenant.name.strip().casefold() == "morinaga ramen izakaya"
+                and lunch_setting(tenant) and _during_lunch(now))
+
+
+def lunch_category(category: str | None, name: str | None) -> str | None:
+    """Project existing products into lunch sections without copying or changing them."""
+    section = (category or "").strip().casefold()
+    if section in {"ramen", "dry noodle menu", "drinks"}:
+        return category
+    code = (name or "").strip().partition(" ")[0].upper()
+    if ((section == "izakaya menu" and code in _IZAKAYA_CODES)
+            or (section == "deep fried menu" and code in {"C1", "C3"})):
+        return "Izakaya Menu"
     return None
 
 
@@ -99,7 +123,7 @@ def lunch_menu_price(
         return None
 
     local = now.astimezone(_SINGAPORE)
-    during_lunch = _START <= local.time() < _END
+    during_lunch = _during_lunch(now)
     if local.time() < _START:
         boundary = datetime.combine(local.date(), _START, _SINGAPORE)
     elif during_lunch:

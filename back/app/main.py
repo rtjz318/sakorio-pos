@@ -56,7 +56,7 @@ from .delivery_integration_routes import (
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
 from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts
-from .lunch_menu_pricing import lunch_menu_price, lunch_setting
+from .lunch_menu_pricing import lunch_category, lunch_menu_active, lunch_menu_price, lunch_setting
 from .order_pricing import (
     calculate_order_totals,
     percentage_cents,
@@ -5227,8 +5227,11 @@ def list_products(
     response: list[dict] = []
     price_time = datetime.now(timezone.utc)
     tenant = session.get(models.Tenant, current_user.tenant_id)
+    lunch_only = lunch_menu_active(tenant, price_time)
     for product in products:
         product_data = product.model_dump(mode="json")
+        if lunch_only:
+            product_data["ordering_category"] = lunch_category(product.category, product.name)
         scheduled_price = lunch_menu_price(tenant, product, product.price_cents, price_time)
         product_data["questions"] = questions_by_product.get(product.id, [])
         if scheduled_price:
@@ -6771,6 +6774,7 @@ def list_tenant_products(
     result = []
     price_time = datetime.now(timezone.utc)
     tenant = session.get(models.Tenant, current_user.tenant_id)
+    lunch_only = lunch_menu_active(tenant, price_time)
     for tp in tenant_products:
         # Get catalog item info
         catalog_item = session.exec(
@@ -6807,6 +6811,8 @@ def list_tenant_products(
                 "name": tp.name,
                 "price_cents": tp.price_cents,
                 **(scheduled_price.presentation() if scheduled_price else {}),
+                **({"ordering_category": lunch_category(catalog_item.category if catalog_item else None, tp.name)}
+                   if lunch_only else {}),
                 "image_filename": tp.image_filename,
                 "ingredients": tp.ingredients,
                 "is_active": tp.is_active,
@@ -13099,6 +13105,7 @@ def get_menu(
     # Combine products from both sources
     products_list = []
     price_time = datetime.now(timezone.utc)
+    lunch_only = lunch_menu_active(tenant, price_time)
 
     # Add TenantProducts (from catalog)
     for tp in tenant_products:
@@ -13113,6 +13120,12 @@ def get_menu(
                 models.ProductCatalog.id == tp.catalog_id
             )
         ).first()
+
+        section = catalog_item.category if catalog_item else None
+        if lunch_only:
+            section = lunch_category(section, tp.name)
+            if not section:
+                continue
 
         # Get provider product for detailed wine info
         if tp.provider_product_id:
@@ -13182,11 +13195,11 @@ def get_menu(
         # Add catalog category, subcategory and description
         # Use codes for internationalization
         if catalog_item:
-            if catalog_item.category:
+            if section:
                 from .category_codes import get_category_code
 
-                product_data["category"] = catalog_item.category
-                product_data["category_code"] = get_category_code(catalog_item.category)
+                product_data["category"] = section
+                product_data["category_code"] = get_category_code(section)
             if catalog_item.subcategory:
                 product_data["subcategory"] = catalog_item.subcategory
             if catalog_item.description and not product_data.get("description"):
@@ -13363,6 +13376,9 @@ def get_menu(
 
     # Add legacy Products
     for lp in legacy_products:
+        section = lunch_category(lp.category, lp.name) if lunch_only else lp.category
+        if lunch_only and not section:
+            continue
         product_data = {
             "id": lp.id,
             "name": lp.name,
@@ -13371,7 +13387,7 @@ def get_menu(
             "image_filename": lp.image_filename,
             "tenant_id": lp.tenant_id,
             "ingredients": lp.ingredients,
-            "category": lp.category,
+            "category": section,
             "subcategory": lp.subcategory,
             "_source": "product",
         }
@@ -13402,11 +13418,10 @@ def get_menu(
                     product_data["display_ingredients"] = display_ingredients
 
         # Add category and subcategory if they exist
-        if lp.category:
-            product_data["category"] = lp.category
+        if section:
             from .category_codes import get_category_code
 
-            product_data["category_code"] = get_category_code(lp.category)
+            product_data["category_code"] = get_category_code(section)
 
         if lp.subcategory:
             product_data["subcategory"] = lp.subcategory
@@ -14036,6 +14051,7 @@ def _create_table_order(
     order_date = order.created_at.date() if order.created_at else date.today()
     print_lines: list[dict] = []
     price_time = datetime.now(timezone.utc)
+    lunch_only = lunch_menu_active(tenant, price_time)
     for item in order_data.items:
         # Use source indicator if provided, otherwise try TenantProduct first, then legacy Product
         product_name = None
@@ -14172,6 +14188,11 @@ def _create_table_order(
             session.get(models.ProductCatalog, line_tenant_product.catalog_id)
             if line_tenant_product else product
         )
+        if lunch_only and not lunch_category(menu_product.category if menu_product else None, product_name):
+            raise HTTPException(status_code=409, detail={
+                "code": "MENU_PRICE_CHANGED",
+                "message": f"{product_name} is dinner only. Remove it from the cart to continue.",
+            })
         scheduled_price = lunch_menu_price(tenant, menu_product, price_cents, price_time)
         if scheduled_price:
             price_cents = scheduled_price.effective_cents

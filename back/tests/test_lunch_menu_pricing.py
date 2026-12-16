@@ -54,6 +54,24 @@ def test_noodle_schedule(clock, active):
     assert lunch.lunch_menu_price(models.Tenant(), product, 1280, now) is None
 
 
+def test_lunch_menu_scope_and_selection():
+    tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False, lunch_specials_enabled=True)
+    for clock, active in [("10:29:59", False), ("10:30:00", True), ("15:59:59", True), ("16:00:00", False)]:
+        now = datetime.fromisoformat(f"2026-12-16T{clock}+08:00").astimezone(timezone.utc)
+        assert lunch.lunch_menu_active(tenant, now) is active
+    noon = datetime(2026, 12, 16, 12, tzinfo=SGT)
+    for change in ({"id": 4}, {"name": "Other"}, {"is_demo": True}, {"lunch_specials_enabled": False}):
+        assert not lunch.lunch_menu_active(tenant.model_copy(update=change), noon)
+    for category in ("Ramen", "Dry Noodle Menu", "Drinks"):
+        assert lunch.lunch_category(category, "Any") == category
+    for category in ("Ready Quick Bites", "Quick Bites", "Stir Fried Menu", "Other", None):
+        assert lunch.lunch_category(category, "C1 Chicken") is None
+    selected = {code for section, prefix in [("Deep Fried Menu", "C"), ("Izakaya Menu", "D")]
+                for code in (f"{prefix}{i}" for i in range(1, 12))
+                if lunch.lunch_category(section, f"{code} Dish") == "Izakaya Menu"}
+    assert selected == {"D1", "D2", "D3", "D4", "D6", "D7", "C1", "C3"}
+
+
 class TestLunchOrders(PgClientTestCase):
     def setUp(self):
         super().setUp()
@@ -110,6 +128,60 @@ class TestLunchOrders(PgClientTestCase):
         staff = self.client.get("/products", headers=self.headers).json()
         assert staff[0]["effective_price_cents"] == 200
         assert staff[0]["price_cents"] == 280
+
+    def test_lunch_menu_catalog_and_checkout(self):
+        def active(tenant, _now):
+            return lunch.lunch_menu_active(tenant.model_copy(update={
+                "id": 3, "name": "Morinaga Ramen Izakaya", "is_demo": False,
+            }), self.now)
+
+        for mock in (patch.object(main, "lunch_menu_active", active),
+                     patch("app.public_tenant_menu.lunch_menu_active", active)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+        hidden = self.session.get(models.Product, self.product_id)
+        hidden.category, hidden.name = "Izakaya Menu", "D5 Sausages"
+        chicken = models.Product(tenant_id=self.tenant_id, name="C1 Chicken",
+                                 category="Deep Fried Menu", price_cents=600)
+        catalog = models.ProductCatalog(name="Lunch Gyoza", category="Deep Fried Menu")
+        self.session.add_all([chicken, catalog])
+        self.session.flush()
+        self.session.add(models.TenantProduct(tenant_id=self.tenant_id, catalog_id=catalog.id,
+                                              name="C3 Gyoza", price_cents=600))
+        self.session.commit()
+
+        def menus():
+            qr = self.client.get(self.menu_url, params={"qr_access": self.qr_access}).json()["products"]
+            public = self.client.get(f"/public/tenants/{self.tenant_id}/menu").json()["categories"]
+            for rows in (qr, [p for group in public for p in group["products"]]):
+                yield {p["name"]: p["category"] for p in rows}
+
+        for menu in menus():
+            assert menu == {"C1 Chicken": "Izakaya Menu", "C3 Gyoza": "Izakaya Menu"}
+        staff = {p["name"]: p for p in self.client.get("/products", headers=self.headers).json()}
+        assert staff["C1 Chicken"]["category"] == "Deep Fried Menu"
+        assert staff["C1 Chicken"]["ordering_category"] == "Izakaya Menu"
+        assert staff["D5 Sausages"]["ordering_category"] is None
+        assert self.client.get("/tenant-products", headers=self.headers).json()[0]["ordering_category"] == "Izakaya Menu"
+        for is_staff in (True, False):
+            rejected = self._submit(280, staff=is_staff)
+            assert rejected.status_code == 409, rejected.text
+            assert "dinner only" in rejected.json()["detail"]["message"]
+            self.session.rollback()
+            assert not self.session.exec(select(models.Order).where(models.Order.table_id == self.table_id)).all()
+            assert not self.session.exec(select(models.PrintJob).where(models.PrintJob.tenant_id == self.tenant_id)).all()
+        for enabled in (False, True):
+            assert self.client.put("/tenant/service-settings/lunch-specials", headers=self.headers,
+                                   json={"enabled": enabled}).status_code == 200
+            for menu in menus():
+                assert ("D5 Sausages" in menu) is not enabled
+                assert menu["C1 Chicken"] == ("Izakaya Menu" if enabled else "Deep Fried Menu")
+        self.now += timedelta(seconds=1)
+        for menu in menus():
+            assert menu["D5 Sausages"] == "Izakaya Menu"
+            assert menu["C3 Gyoza"] == "Deep Fried Menu"
+        assert self._submit(280, staff=True).status_code == 200
 
     def test_toggle_restores_base_and_rejects_stale_cart(self):
         url = "/tenant/service-settings/lunch-specials"

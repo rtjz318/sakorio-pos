@@ -54,6 +54,7 @@ interface PosSellableProduct {
 }
 
 interface PosCartLine {
+  unavailable?: boolean;
   sizeReview?: ProductQuestion;
   lineKey: string;
   productId: number;
@@ -129,11 +130,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
               @if (settings()?.lunch_specials_enabled != null) {
                 <div class="customer-payment-control">
                   <div>
-                    <span class="micro-label">Lunch Specials</span>
+                    <span class="micro-label">Lunch Menu</span>
                     <strong>{{ settings()?.lunch_specials_enabled ? (lunchActive() ? 'Active' : 'Scheduled') : 'Off' }}</strong>
                     <small>Daily · 10:30 am – 4 pm</small>
                   </div>
-                  <button type="button" class="payment-toggle" role="switch" aria-label="Lunch Specials"
+                  <button type="button" class="payment-toggle" role="switch" aria-label="Lunch Menu"
+                    title="Lunch dishes, drink specials and free ramen upsize"
                     [class.payment-toggle--on]="settings()?.lunch_specials_enabled"
                     [attr.aria-checked]="settings()?.lunch_specials_enabled"
                     [disabled]="lunchToggleSaving()" (click)="toggleLunchSpecials()">
@@ -795,7 +797,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <span class="muted-pill">Qty {{ line.quantity }}</span>
                         </div>
                         <span>{{ formatPrice(line.priceCents) }} each</span>
-                        @if (line.sizeReview; as size) {
+                        @if (line.unavailable) {
+                          <strong role="status">Not on the current menu. Remove to continue.</strong>
+                        } @else if (line.sizeReview; as size) {
                           <app-size-review [question]="size" (selectSize)="changeCartSize(line, size, $event)" />
                         } @else if (line.customizationSummary) {
                           <small class="line-customization">{{ line.customizationSummary }}</small>
@@ -816,7 +820,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         <div class="qty-control">
                           <button type="button" class="qty-btn" (click)="decrementLine(line.lineKey)" [disabled]="processingCheckout()">-</button>
                           <span class="qty-value">{{ line.quantity }}</span>
-                          <button type="button" class="qty-btn" (click)="incrementLine(line.lineKey)" [disabled]="processingCheckout()">+</button>
+                          <button type="button" class="qty-btn" (click)="incrementLine(line.lineKey)" [disabled]="processingCheckout() || line.unavailable">+</button>
                         </div>
                         <div class="line-total-stack">
                           <span class="micro-label">Line total</span>
@@ -1405,7 +1409,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             <article class="pos-service-cart-line">
                               <div class="pos-service-line-main">
                                 <strong>{{ line.name }}</strong>
-                                @if (line.sizeReview; as size) {
+                                @if (line.unavailable) {
+                                  <strong role="status">Not on the current menu. Remove to continue.</strong>
+                                } @else if (line.sizeReview; as size) {
                                   <app-size-review [question]="size" (selectSize)="changeCartSize(line, size, $event)" />
                                 } @else if (line.customizationSummary) {
                                   <small>{{ line.customizationSummary }}</small>
@@ -1415,7 +1421,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                               <div class="pos-service-quantity">
                                 <button type="button" (click)="decrementLine(line.lineKey)" [disabled]="processingCheckout()" [attr.aria-label]="'Remove one ' + line.name">−</button>
                                 <b>{{ line.quantity }}</b>
-                                <button type="button" (click)="incrementLine(line.lineKey)" [disabled]="processingCheckout()" [attr.aria-label]="'Add one ' + line.name">+</button>
+                                <button type="button" (click)="incrementLine(line.lineKey)" [disabled]="processingCheckout() || line.unavailable" [attr.aria-label]="'Add one ' + line.name">+</button>
                               </div>
                               <label class="line-note-field pos-service-line-note">
                                 <span>Kitchen note</span>
@@ -6225,7 +6231,7 @@ export class CashierPosComponent {
   selectedOrderId = signal<number | null>(null);
   cartTableId = signal<number | null>(null);
   cartLines = signal<PosCartLine[]>([]);
-  needsSize = computed(() => this.cartLines().some(line => !!line.sizeReview));
+  needsReview = computed(() => this.cartLines().some(line => line.unavailable || line.sizeReview));
   private parkedCarts = signal<Record<number, { lines: PosCartLine[]; activatedAt: string | null }>>({});
   reservationPrefill = signal<{
     reservationId: number | null;
@@ -6306,7 +6312,7 @@ export class CashierPosComponent {
         .map((product) => [product.id as number, product]),
     );
     const tenantItems = this.tenantProducts()
-      .filter((product) => product.is_active !== false && (product.price_cents || 0) > 0)
+      .filter((product) => product.ordering_category !== null && product.is_active !== false && (product.price_cents || 0) > 0)
       .filter((product) => this.isProductAvailableToday(product))
       .map<PosSellableProduct>((product) => {
         const linkedLegacy =
@@ -6319,7 +6325,7 @@ export class CashierPosComponent {
           expectedBasePriceCents: product.effective_price_cents,
           source: 'tenant_product',
           // Prefer the linked product category so the cashier category filter matches menu structure.
-          category: linkedLegacy?.category || linkedLegacy?.subcategory || product.catalog_name || null,
+          category: product.ordering_category || linkedLegacy?.category || linkedLegacy?.subcategory || product.catalog_name || null,
           description: linkedLegacy?.description || null,
           ingredients: product.ingredients || linkedLegacy?.ingredients || null,
           imageFilename: product.image_filename || linkedLegacy?.image_filename || null,
@@ -6342,7 +6348,7 @@ export class CashierPosComponent {
     );
 
     const legacyItems = this.legacyProducts()
-      .filter((product) => (product.price_cents || 0) > 0)
+      .filter((product) => product.ordering_category !== null && (product.price_cents || 0) > 0)
       .filter((product) => this.isProductAvailableToday(product))
       .filter((product) => !tenantLinkedLegacyIds.has(product.id!))
       .map<PosSellableProduct>((product) => ({
@@ -6352,7 +6358,7 @@ export class CashierPosComponent {
         regularPriceCents: product.regular_price_cents,
         expectedBasePriceCents: product.effective_price_cents,
         source: 'product',
-        category: product.category || product.subcategory || null,
+        category: product.ordering_category || product.category || product.subcategory || null,
         description: product.description || null,
         ingredients: product.ingredients || null,
         imageFilename: product.image_filename || null,
@@ -6635,7 +6641,7 @@ export class CashierPosComponent {
     }
   });
   canSubmitCart = computed(() =>
-    !this.needsSize() &&
+    !this.needsReview() &&
     !!this.effectiveCheckoutTable() &&
     this.hasCheckoutWork() &&
     (!this.billUsesHitPayOnly() || this.hitPayConfigured() || !!this.payableLiveBillOrder()?.online_checkout_started || !!this.payableLiveBillOrder()?.staff_terminal_checkout) &&
@@ -6647,7 +6653,7 @@ export class CashierPosComponent {
   );
 
   canSendOrderToKitchen = computed(() =>
-    !this.needsSize() &&
+    !this.needsReview() &&
     !this.paymentBeforePrep() &&
     !!this.effectiveCheckoutTable() &&
     this.cartItemCount() > 0 &&
@@ -7165,6 +7171,7 @@ export class CashierPosComponent {
       this.tenantProducts.set(tenantProducts);
       this.legacyProducts.set(legacyProducts);
       if (!loadWarnings.includes('tenant menu') && !loadWarnings.includes('legacy menu')) {
+        if (!this.productCategories().includes(this.selectedCategory())) this.selectedCategory.set('');
         this.priceBoundary.schedule([...tenantProducts, ...legacyProducts], () => {
           void this.refreshDraftPrices();
         });
@@ -8260,7 +8267,7 @@ export class CashierPosComponent {
   }
 
   async submitCart(mode: PosCheckoutMode, refreshHitPayLink = false): Promise<void> {
-    if (this.processingCheckout() || this.needsSize()) return;
+    if (this.processingCheckout() || this.needsReview()) return;
     const table = this.cartBoundTable() || this.effectiveCheckoutTable();
     if (!table?.id) {
       this.error.set('Select a table before sending or settling the ticket.');
@@ -8419,7 +8426,7 @@ export class CashierPosComponent {
   }
 
   async sendOrderToKitchen(): Promise<void> {
-    if (this.needsSize()) return;
+    if (this.needsReview()) return;
     if (this.paymentBeforePrep()) {
       this.error.set('Collect and record payment before sending this round to the kitchen.');
       return;
@@ -8507,7 +8514,7 @@ export class CashierPosComponent {
     await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
     const menu = this.sellableProducts();
     this.productQuestionDialogProduct.update(current => current
-      ? menu.find(p => p.id === current.id && p.source === current.source) ?? current : null);
+      ? menu.find(p => p.id === current.id && p.source === current.source) ?? null : null);
     this.productQuestionAnswers.update(a => refreshSizeAnswer(this.productQuestionDialogProduct()?.questions, a));
     this.cartLines.update(lines => this.repriceDraft(lines));
   }
@@ -8518,10 +8525,11 @@ export class CashierPosComponent {
       const product = menu.find(p => p.id === line.productId && p.source === line.source);
       return product ? {
         ...line,
+        unavailable: false,
         sizeReview: expiredSize(product.questions, line.customizationAnswers),
         priceCents: effectiveProductPriceCents(product.priceCents, product.questions, line.customizationAnswers),
         expectedBasePriceCents: product.expectedBasePriceCents,
-      } : line;
+      } : { ...line, unavailable: true };
     });
   }
 

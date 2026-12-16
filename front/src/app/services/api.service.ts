@@ -757,6 +757,8 @@ export interface GuestFeedback {
 }
 
 export interface ScheduledMenuPrice {
+  /** Absent: normal catalog. Null: not orderable. String: current service section. */
+  ordering_category?: string | null;
   effective_price_cents?: number;
   regular_price_cents?: number;
   price_refresh_after_ms?: number;

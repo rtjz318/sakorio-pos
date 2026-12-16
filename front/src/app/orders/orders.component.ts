@@ -3459,7 +3459,8 @@ export class OrdersComponent implements OnInit, OnDestroy {
       error: (err) => {
         this.addingItem.set(false);
         if (err.status === 409 && err.error?.detail?.code === 'MENU_PRICE_CHANGED') {
-          this.api.getTenantProducts(true).subscribe({ next: list => this.editOrderTenantProducts.set(list), error: () => {} });
+          this.addItemProductId = null;
+          this.api.getTenantProducts(true).subscribe({ next: list => this.editOrderTenantProducts.set(list.filter(p => p.ordering_category !== null)), error: () => {} });
           this.showToast(err.error.detail.message, 'error');
           return;
         }
@@ -3797,7 +3798,7 @@ export class OrdersComponent implements OnInit, OnDestroy {
     this.modifierEditAdd = '';
     this.modifierEditSubstitute = '';
     this.api.getTenantProducts(true).subscribe({
-      next: list => this.editOrderTenantProducts.set(list),
+      next: list => this.editOrderTenantProducts.set(list.filter(p => p.ordering_category !== null)),
       error: () => this.editOrderTenantProducts.set([])
     });
     this.api.getBillingCustomers().subscribe({

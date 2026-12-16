@@ -21,6 +21,7 @@ import {
 } from '../shared/product-customization-price.util';
 
 interface CartItem {
+  unavailable?: boolean;
   product: Product;
   quantity: number;
   notes: string;
@@ -111,7 +112,8 @@ export class MenuComponent implements OnInit, OnDestroy {
   // Cart & Orders
   cart = signal<CartItem[]>([]);
   expiredSize = expiredSize;
-  needsSize = computed(() => this.cart().some(i => expiredSize(i.product.questions, i.customization_answers)));
+  needsReview = computed(() => this.cart().some(i =>
+    i.unavailable || expiredSize(i.product.questions, i.customization_answers)));
   orderNotes = '';
   submitting = signal(false);
   placedOrders = signal<PlacedOrder[]>([]);
@@ -425,10 +427,17 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.products.set(productsWithSource);
         this.priceBoundary.schedule(productsWithSource, () => this.loadMenu());
         const refreshed = (old: Product) => productsWithSource.find(product =>
-          product.id === old.id && product._source === old._source) ?? old;
-        this.cart.update(lines => lines.map(line => ({ ...line, product: refreshed(line.product) })));
-        this.selectedProduct.update(p => p && refreshed(p));
-        this.productToAddWithQuestions.update(p => p && refreshed(p));
+          product.id === old.id && product._source === old._source);
+        this.cart.update(lines => lines.map(line => {
+          const product = refreshed(line.product);
+          return { ...line, product: product ?? line.product, unavailable: !product };
+        }));
+        const detail = this.selectedProduct();
+        if (detail && !refreshed(detail)) this.closeProductDetail();
+        else if (detail) this.selectedProduct.set(refreshed(detail)!);
+        const editing = this.productToAddWithQuestions();
+        if (editing && !refreshed(editing)) this.cancelQuestionsModal();
+        else if (editing) this.productToAddWithQuestions.set(refreshed(editing)!);
         this.customizationAnswersForm.update(a => refreshSizeAnswer(this.productToAddWithQuestions()?.questions, a));
         if (repriceCart) this.openCartReview();
         this.tenantName.set(data.tenant_name);
@@ -444,6 +453,11 @@ export class MenuComponent implements OnInit, OnDestroy {
           }
         });
         this.availableCategories.set(Array.from(categories).sort());
+        const selected = this.selectedCategory();
+        if (selected && !categories.has(selected)) {
+          this.selectedCategory.set(null);
+          this.selectedSubcategory.set(null);
+        }
 
         this.updateSubcategories(this.selectedCategory());
         this.applyFilter(this.selectedCategory(), this.selectedSubcategory());
@@ -1210,7 +1224,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   // ORDER SUBMISSION
   // ============================================
   submitOrder() {
-    if (this.submitting() || this.needsSize()) {
+    if (this.submitting() || this.needsReview()) {
       return;
     }
     if (this.paymentBeforePrep() &&

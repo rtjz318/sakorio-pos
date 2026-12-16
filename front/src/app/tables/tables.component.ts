@@ -59,6 +59,7 @@ type QueueSeatingSuggestion = {
 };
 
 type QuickOrderLine = {
+  unavailable?: boolean;
   product: Product;
   effectivePriceCents: number;
   quantity: number;
@@ -1076,7 +1077,9 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                           <article class="quick-cart-line">
                             <div>
                               <strong>{{ line.product.name }}</strong>
-                              @if (expiredSize(line.product.questions, line.customizationAnswers); as size) {
+                              @if (line.unavailable) {
+                                <strong role="status">Not on the current menu. Remove to continue.</strong>
+                              } @else if (expiredSize(line.product.questions, line.customizationAnswers); as size) {
                                 <app-size-review [question]="size" (selectSize)="changeQuickSize(line, size, $event)" />
                               } @else if (line.customizationSummary) { <small>{{ line.customizationSummary }}</small> }
                               <span>{{ formatQuickMoney(line.effectivePriceCents * line.quantity) }}</span>
@@ -1084,7 +1087,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                             <div class="quick-quantity">
                               <button type="button" (click)="changeQuickLineQuantity(index, -1)" aria-label="Remove one">−</button>
                               <b>{{ line.quantity }}</b>
-                              <button type="button" (click)="changeQuickLineQuantity(index, 1)" aria-label="Add one">+</button>
+                              <button type="button" (click)="changeQuickLineQuantity(index, 1)" [disabled]="line.unavailable" aria-label="Add one">+</button>
                             </div>
                           </article>
                         }
@@ -1104,7 +1107,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                           {{ activatingTableId() === serviceTable.id ? 'Opening table…' : 'Open table for QR ordering' }}
                         </button>
                       } @else {
-                        <button type="button" class="quick-submit" (click)="submitQuickOrder()" [disabled]="!quickOrderCart().length || quickOrderSubmitting() || needsSize()">
+                        <button type="button" class="quick-submit" (click)="submitQuickOrder()" [disabled]="!quickOrderCart().length || quickOrderSubmitting() || needsReview()">
                           {{ serviceTable.payment_before_prep
                             ? (quickOrderSubmitting() ? 'Saving…' : 'Save for payment')
                             : (quickOrderSubmitting() ? 'Sending…' : (serviceTable.active_order_id ? 'Add to order & kitchen' : 'Open table & send')) }}
@@ -2798,7 +2801,8 @@ export class TablesComponent implements OnInit {
   quickOrderCategory = signal('All items');
   quickOrderCart = signal<QuickOrderLine[]>([]);
   expiredSize = expiredSize;
-  needsSize = computed(() => this.quickOrderCart().some(i => expiredSize(i.product.questions, i.customizationAnswers)));
+  needsReview = computed(() => this.quickOrderCart().some(i =>
+    i.unavailable || expiredSize(i.product.questions, i.customizationAnswers)));
   quickOrderError = signal('');
   quickOrderSuccess = signal('');
   quickCustomizeProduct = signal<Product | null>(null);
@@ -3201,20 +3205,23 @@ export class TablesComponent implements OnInit {
     this.api.getProducts().subscribe({
       next: (products) => {
         if (this.quickOrderTable()?.id === tableId) {
-          const available = products.filter((p) => p.id != null).map(withEffectiveMenuPrice);
+          const available = products.filter(p => p.id != null && p.ordering_category !== null)
+            .map(p => withEffectiveMenuPrice({ ...p, category: p.ordering_category ?? p.category }));
           this.quickOrderProducts.set(available);
-          this.priceBoundary.schedule(available, () => this.refreshQuickMenu(tableId, true));
+          if (!this.quickOrderCategories().includes(this.quickOrderCategory())) this.quickOrderCategory.set('All items');
+          this.priceBoundary.schedule(products, () => this.refreshQuickMenu(tableId, true));
           if (repriceCart) {
             this.quickCustomizeProduct.update(current => current
-              ? available.find(p => p.id === current.id) ?? current : null);
+              ? available.find(p => p.id === current.id) ?? null : null);
             this.quickCustomizationAnswers.update(a => refreshSizeAnswer(this.quickCustomizeProduct()?.questions, a));
             this.quickOrderCart.update(lines => lines.map(line => {
               const product = available.find(p => p.id === line.product.id);
               return product ? {
                 ...line,
+                unavailable: false,
                 product,
                 effectivePriceCents: effectiveProductPriceCents(product.price_cents, product.questions, line.customizationAnswers),
-              } : line;
+              } : { ...line, unavailable: true };
             }));
           }
         }
@@ -3400,7 +3407,7 @@ export class TablesComponent implements OnInit {
   }
 
   submitQuickOrder(): void {
-    if (this.needsSize()) return;
+    if (this.needsReview()) return;
     const table = this.quickOrderTable();
     if (!table?.id || !this.quickOrderCart().length || this.quickOrderSubmitting()) return;
     const items: OrderItemCreate[] = this.quickOrderCart().map((line) => ({

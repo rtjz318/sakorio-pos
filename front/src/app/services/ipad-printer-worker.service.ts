@@ -47,6 +47,23 @@ export class IpadPrinterWorkerService {
   readonly profileStatuses = signal<Record<string, IpadPrinterWorkerStatus>>({});
   readonly status = signal<IpadPrinterWorkerStatus>({ ...EMPTY_STATUS });
 
+  // Local labels never enter the order queue. Keep agent tokens inside the worker.
+  labelPrinters() {
+    return Array.from(this.profiles.values(), ({ id, name, deviceName }) => ({
+      id, name, deviceName, ready: !!this.profileStatuses()[id]?.running && !!this.profileStatuses()[id]?.connected,
+    }));
+  }
+
+  async printLabel(profileId: string, bytes: Uint8Array): Promise<void> {
+    const profile = this.profiles.get(profileId);
+    if (!profile || !this.profileStatuses()[profileId]?.running ||
+        !(await this.printer.refreshStatus(profile.deviceId)).connected) {
+      throw new Error('Printer unavailable');
+    }
+    // Job 0 is local only; never acknowledge or retry it as an order.
+    await this.printer.printEscPos(0, bytes, profile.deviceId);
+  }
+
   configureProfiles(profiles: TabletPrinterProfile[]): void {
     const nextIds = new Set(profiles.map((profile) => profile.id));
     for (const existingId of this.profiles.keys()) {

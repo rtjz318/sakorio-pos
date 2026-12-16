@@ -17,7 +17,8 @@ import {
   TenantProduct,
   TenantSettings,
 } from '../services/api.service';
-import { getCustomerPublicOrigin } from '../shared/host-portal.util';
+import { tableMenuUrl } from '../shared/host-portal.util';
+import { TableQrPrintComponent } from '../shared/table-qr-print.component';
 import { StaffLayoutService } from '../services/staff-layout.service';
 import { SidebarComponent } from '../shared/sidebar.component';
 import { StaffPosToolbarComponent } from '../shared/staff-pos-toolbar.component';
@@ -116,8 +117,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 @Component({
   selector: 'app-cashier-pos',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, StaffPosToolbarComponent, TranslatePipe, SizeReviewComponent],
+  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, StaffPosToolbarComponent, TranslatePipe, SizeReviewComponent, TableQrPrintComponent],
   template: `
+    <app-table-qr-print #qrPrint />
     <app-sidebar>
       <div class="page-shell">
         <header class="page-header page-header--staff-flow">
@@ -376,7 +378,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       </div>
                     </button>
 
-                    <div class="table-card-actions">
+                    <div class="table-card-actions" [class.has-qr-print]="qrPrint.native">
+                      @if (qrPrint.native) {
+                        <button type="button" class="btn btn-secondary btn-sm btn-qr-print"
+                          [attr.aria-label]="'Print QR for ' + table.name"
+                          [disabled]="qrPrint.busy()" (click)="qrPrint.open(table)">Print QR</button>
+                      }
                       @if (!table.is_active) {
                         <button
                           type="button"
@@ -1233,6 +1240,10 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     }
                   </div>
                   <div class="pos-service-header-actions">
+                    @if (qrPrint.native) {
+                      <button type="button" class="btn btn-secondary btn-sm"
+                        [disabled]="qrPrint.busy()" (click)="qrPrint.open(serviceTable)">Print QR</button>
+                    }
                     @if (!serviceTable.is_active) {
                       <button type="button" class="btn btn-secondary btn-sm" (click)="openTableForQr(serviceTable)" [disabled]="tableActionBusy()">
                         {{ (pendingTableId() === serviceTable.id ? 'COMMON.LOADING' : 'TABLES.OPEN_TABLE') | translate }}
@@ -3436,6 +3447,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     .table-card-actions .btn-table-session {
       grid-column: 1 / -1;
     }
+
+    .table-card-actions.has-qr-print .btn-table-session { grid-column: auto; }
+    .table-card-actions .btn-qr-print:not(:has(+ .btn-table-session)) { grid-column: 1 / -1; }
 
     .table-card-actions .btn {
       width: 100%;
@@ -7812,10 +7826,7 @@ export class CashierPosComponent {
 
   customerMenuUrl(table: CanvasTable | null | undefined): string | null {
     if (!table?.token) return null;
-    const baseUrl = `${getCustomerPublicOrigin()}/menu/${table.token}`;
-    return table.qr_access
-      ? `${baseUrl}?qr_access=${encodeURIComponent(table.qr_access)}`
-      : baseUrl;
+    return tableMenuUrl(table);
   }
 
   displayedCustomerQrUrl(table: CanvasTable | null | undefined): string | null {

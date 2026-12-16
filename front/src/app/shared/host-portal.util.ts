@@ -3,6 +3,11 @@ import {
   getRuntimePublicOrderOrigin,
 } from './runtime-config.util';
 
+export function tableMenuUrl(table: { token?: string; qr_access?: string }): string {
+  const base = `${getCustomerPublicOrigin()}/menu/${encodeURIComponent(table.token || '')}`;
+  return table.qr_access ? `${base}?qr_access=${encodeURIComponent(table.qr_access)}` : base;
+}
+
 export function isCustomerPublicHost(): boolean {
   if (typeof window === 'undefined') return false;
 

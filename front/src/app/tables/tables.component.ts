@@ -14,7 +14,8 @@ import { TranslateModule } from '@ngx-translate/core';
 import { CommonModule } from '@angular/common';
 import { ApiErrorMessageService } from '../services/api-error-message.service';
 import { findNonOverlappingDefaultPosition } from './table-floor-layout.util';
-import { getCustomerPublicOrigin } from '../shared/host-portal.util';
+import { tableMenuUrl } from '../shared/host-portal.util';
+import { TableQrPrintComponent } from '../shared/table-qr-print.component';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh, withEffectiveMenuPrice } from '../shared/scheduled-menu-price.util';
 import { SizeReviewComponent } from '../shared/size-review.component';
 import {
@@ -76,8 +77,9 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
 @Component({
   selector: 'app-tables',
   standalone: true,
-  imports: [CommonModule, FormsModule, QRCodeComponent, SidebarComponent, StaffPosToolbarComponent, RouterLink, TranslateModule, ConfirmationModalComponent, FocusFirstInputDirective, SizeReviewComponent],
+  imports: [CommonModule, FormsModule, QRCodeComponent, SidebarComponent, StaffPosToolbarComponent, RouterLink, TranslateModule, ConfirmationModalComponent, FocusFirstInputDirective, SizeReviewComponent, TableQrPrintComponent],
   template: `
+    <app-table-qr-print #qrPrint />
     <app-sidebar>
         <div class="page-header page-header--staff-flow">
           <app-staff-pos-toolbar />
@@ -437,6 +439,10 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                         [disabled]="staffMenuOpeningTableId() === table.id"
                         [title]="'TABLES.OPEN_MENU' | translate">↗</button>
                       <button type="button" class="icon-btn" (click)="copyLink(table)" [title]="'COMMON.COPY' | translate">⎘</button>
+                      @if (qrPrint.native) {
+                        <button type="button" class="btn btn-secondary btn-sm" [disabled]="qrPrint.busy()"
+                          [attr.aria-label]="'Print QR for ' + table.name" (click)="qrPrint.open(table)">Print QR</button>
+                      }
                       <button type="button" class="icon-btn icon-btn-danger" (click)="deleteTable(table)" [title]="'COMMON.DELETE' | translate">🗑</button>
                     }
                   </td>
@@ -793,7 +799,8 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                     class="btn btn-ghost btn-sm"
                     [attr.aria-label]="'Print fixed QR for ' + table.name"
                     [attr.data-testid]="'print-fixed-qr-' + table.id"
-                    (click)="openQuickTable(table, 'qr')"
+                    [disabled]="qrPrint.busy()"
+                    (click)="qrPrint.native ? qrPrint.open(table) : openQuickTable(table, 'qr')"
                   >
                     Print QR
                   </button>
@@ -1292,7 +1299,8 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                     <small>{{ getMenuUrl(serviceTable) }}</small>
                   </div>
                   <div class="quick-qr-actions">
-                    <button type="button" class="btn btn-primary" (click)="printTableQr()">Print table QR</button>
+                    <button type="button" class="btn btn-primary" [disabled]="qrPrint.busy()"
+                      (click)="qrPrint.native ? qrPrint.open(serviceTable) : printTableQr()">Print table QR</button>
                     <button type="button" class="btn btn-secondary" (click)="copyLink(serviceTable)">Copy link</button>
                     <a class="btn btn-secondary" [href]="getMenuUrl(serviceTable)" target="_blank" rel="noopener noreferrer">
                       Open customer ordering page
@@ -4141,10 +4149,7 @@ export class TablesComponent implements OnInit {
 
   /** Public customer URL (QR code, copy link). Staff should use {@link openStaffMenu}. */
   getMenuUrl(table: Table): string {
-    const baseUrl = `${getCustomerPublicOrigin()}/menu/${table.token}`;
-    return table.qr_access
-      ? `${baseUrl}?qr_access=${encodeURIComponent(table.qr_access)}`
-      : baseUrl;
+    return tableMenuUrl(table);
   }
 
   openStaffMenu(table: Table) {

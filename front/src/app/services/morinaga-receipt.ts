@@ -58,15 +58,45 @@ function loadLogo(name?: string): Promise<HTMLImageElement | null> | null {
 type Draw = (ctx: CanvasRenderingContext2D) => void;
 type Style = { size?: number; bold?: boolean; center?: boolean; price?: string };
 
-// Lay out once, then print bounded-height strips, even for long bills.
-export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Uint8Array> {
+function paperContext(): CanvasRenderingContext2D {
   const canvas = document.createElement('canvas');
   canvas.width = WIDTH;
   canvas.height = STRIP;
   canvas.lang = 'ja';
   const context = canvas.getContext('2d', { willReadFrequently: true });
   if (!context) throw new Error('Receipt drawing is unavailable.');
-  const ctx = context;
+  return context;
+}
+
+// Print integer-sized modules with a four-module quiet zone, even on
+// printers without a built-in QR command. No staff or session URLs.
+export async function renderTableQrLabel(name: string, url: string): Promise<Uint8Array> {
+  const qr = (await import('qrcode')).default;
+  const { modules } = qr.create(url, { errorCorrectionLevel: 'M' });
+  const scale = Math.floor((WIDTH - 32) / (modules.size + 8));
+  const left = (WIDTH - modules.size * scale) / 2;
+  const top = 92 + 4 * scale;
+  const bottom = top + (modules.size + 4) * scale;
+  const ctx = paperContext();
+  return rasterize(ctx, [c => {
+    c.textAlign = 'center';
+    c.font = 'bold 60px Arial, sans-serif';
+    c.fillText(/^table\s/i.test(name) ? name : 'Table ' + name, WIDTH / 2, 71, INNER);
+    for (let row = 0; row < modules.size; row++) {
+      for (let col = 0; col < modules.size; col++) {
+        if (modules.data[row * modules.size + col]) {
+          c.fillRect(Math.floor(left) + col * scale, top + row * scale, scale, scale);
+        }
+      }
+    }
+    c.font = 'bold 32px Arial, sans-serif';
+    c.fillText('Scan To Order', WIDTH / 2, bottom + 32);
+  }], bottom + 53);
+}
+
+// Lay out once, then print bounded-height strips, even for long bills.
+export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Uint8Array> {
+  const ctx = paperContext();
   const draw: Draw[] = [];
   let y = 12;
   function rule() {

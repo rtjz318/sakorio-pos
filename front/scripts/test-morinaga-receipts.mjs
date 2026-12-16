@@ -18,7 +18,7 @@ try {
     page.on('requestfailed', req => console.log('Logo request:', req.failure()?.errorText));
   }
   const source = readFileSync(new URL('../src/app/services/morinaga-receipt.ts', import.meta.url), 'utf8');
-  await page.addScriptTag({ content: stripTypeScriptTypes(source).replace('export async function', 'async function') });
+  await page.addScriptTag({ content: stripTypeScriptTypes(source).replaceAll('export async function', 'async function') });
   const results = await page.evaluate(async (logo) => {
     const base = {
       tenant_name: 'Morinaga Ramen Izakaya', table_name: 'T1', order_number: '#3-143',

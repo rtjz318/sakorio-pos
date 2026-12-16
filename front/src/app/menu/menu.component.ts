@@ -1163,7 +1163,12 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   getTax(): number {
     if (this.pricesIncludeTax()) return 0;
-    return Math.round((this.getSubtotal() + this.getServiceCharge()) * this.defaultTaxRatePercent() / 100);
+    // Match the cashier and order_pricing: round each line and service charge separately.
+    const tax = (cents: number) => Math.round(cents * this.defaultTaxRatePercent() / 100);
+    return this.cart().reduce(
+      (sum, item) => sum + tax(this.getCartItemUnitPrice(item) * item.quantity),
+      tax(this.getServiceCharge()),
+    );
   }
 
   getTotal(): number {

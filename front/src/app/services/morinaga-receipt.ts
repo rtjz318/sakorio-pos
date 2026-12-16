@@ -58,6 +58,17 @@ function loadLogo(name?: string): Promise<HTMLImageElement | null> | null {
 type Draw = (ctx: CanvasRenderingContext2D) => void;
 type Style = { size?: number; bold?: boolean; center?: boolean; price?: string };
 
+function customizationRows(summary?: string | null): string[] {
+  // Product questions are separated by middle dots. Only the toppings answer
+  // is a comma-separated list; leave punctuation in other answers and notes alone.
+  return (summary || '').split(' · ').flatMap(answer => {
+    const toppings = /^Additional toppings:\s*(.*)$/i.exec(answer.trim());
+    if (!toppings) return [answer];
+    const choices = toppings[1].split(',').map(value => value.trim()).filter(Boolean);
+    return choices.length ? ['Additional toppings:', ...choices.map(value => '+ ' + value)] : [];
+  });
+}
+
 function paperContext(): CanvasRenderingContext2D {
   const canvas = document.createElement('canvas');
   canvas.width = WIDTH;
@@ -188,7 +199,7 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
       row(`${qty} x ${name}`, { bold: true, size: 28 });
       row(jp, { bold: true, size: 26 });
     }
-    for (const detail of [item.customization, item.modifiers, item.notes]) {
+    for (const detail of [...customizationRows(item.customization), item.modifiers, item.notes]) {
       if (detail) row(detail, { bold: !bill, size: bill ? 19 : 23 });
     }
     if (bill) y += 10;

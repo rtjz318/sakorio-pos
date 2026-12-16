@@ -25,12 +25,13 @@ try {
       order_source: 'Staff POS', submitted_at: '2026-12-14T07:02:00Z',
       address: '150 Orchard Road, #04-21 Orchard Plaza, Singapore 238841', phone: '+65 9145 1636',
       logo_filename: logo, currency_code: 'SGD', payment_method: 'terminal',
-      subtotal_cents: 4360, service_charge_percent: 10, service_charge_cents: 436,
-      tax_rate_percent: 9, tax_cents: 431, service_tax_cents: 39, total_cents: 5227,
+      subtotal_cents: 4960, service_charge_percent: 10, service_charge_cents: 496,
+      tax_rate_percent: 9, tax_cents: 491, service_tax_cents: 45, total_cents: 5947,
     };
     const items = [
-      { quantity: 2, name: 'R3 KOTTERI Collagen Ramen', customization: 'Noodle size: Large',
-        unit_price_cents: 1480, line_total_cents: 2960 },
+      { quantity: 2, name: 'R3 KOTTERI Collagen Ramen',
+        customization: 'Noodle size: Large · Additional toppings: Boiled seasoned egg, Spring onion',
+        unit_price_cents: 1780, line_total_cents: 3560 },
       { quantity: 2, name: 'C1 Deep Fried Chicken (Karaage)', customization: 'Portion: 2 pcs',
         unit_price_cents: 600, line_total_cents: 1200 },
       { quantity: 1, name: 'Green Tea', customization: 'Cold', unit_price_cents: 200, line_total_cents: 200 },
@@ -51,6 +52,22 @@ try {
       return original.call(this, text, ...args);
     };
     const outputs = [];
+    for (const [customization, topping] of [
+      ['Noodle size: Free Upsize', null],
+      ['Noodle size: Extra Large · Additional toppings: Kimchi', 'Kimchi'],
+    ]) {
+      labels.clear();
+      await renderMorinagaReceipt({ ...jobs[0], items: [{
+        ...jobs[0].items[0], customization, notes: 'No oil, less salt',
+      }] });
+      assertRow(customization.split(' · ')[0]);
+      assertRow('No oil, less salt');
+      if (labels.has('Additional toppings:') !== Boolean(topping)) throw Error('Incorrect toppings heading');
+      if (topping) assertRow('+ ' + topping);
+    }
+    function assertRow(label) {
+      if (!labels.has(label)) throw Error('Missing receipt row: ' + label);
+    }
     for (const [name, jp] of [
       ['R9 Kitakata-Style Flat Noodle Rich Soy Sauce Ramen', '喜多方風醤油ラーメン'],
       ['T4 Spicy Mapo Style Tsukemen', '麻婆魚介つけ麺'],
@@ -105,17 +122,23 @@ try {
     assert.doesNotMatch(slip, /Subtotal|S\$/);
   });
   assert.match(results[0], /こってり拉麺/);
-  assert.match(results[0], /Noodle size: Large/);
+  for (const index of [0, 1, 5, 6]) {
+    assert.match(results[index], /^Noodle size: Large\nAdditional toppings:\n\+ Boiled seasoned egg\n\+ Spring onion$/m);
+  }
   assert.match(results[2], /Portion: 2 pcs/);
   assert.match(results[4], /Cold/);
   assert.match(results[5], /Restaurant Copy/);
   assert.match(results[6], /Customer Copy/);
   assert.equal(results[5].replace('Restaurant Copy', 'Customer Copy'), results[6]);
-  for (const expected of ['S$52.27', 'S$4.36', 'S$0.39', 'S$3.92', '2 x S$14.80', 'TERMINAL']) {
+  for (const expected of ['S$59.47', 'S$4.96', 'S$0.45', 'S$4.46', '2 x S$17.80', 'TERMINAL']) {
     assert.ok(results[6].includes(expected), expected);
   }
   if (process.env.RECEIPT_PREVIEW) {
     await page.screenshot({ path: process.env.RECEIPT_PREVIEW, fullPage: true });
+  }
+  if (process.env.RAMEN_PREVIEW) {
+    const slip = await page.$('canvas');
+    await slip.screenshot({ path: process.env.RAMEN_PREVIEW });
   }
   console.log('PASS: 5 individual kitchen slips, 2 identical itemised bills, 7 separate cuts.');
 } finally {

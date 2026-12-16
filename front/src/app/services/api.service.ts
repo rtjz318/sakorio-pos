@@ -1592,6 +1592,7 @@ export interface TenantSettings {
   hitpay_mode?: 'sandbox' | 'live' | string | null;
   /** Operational switch controlled from the cashier POS. */
   customer_online_payment_enabled?: boolean;
+  lunch_specials_enabled?: boolean | null;
   /** Safe configured/not-configured indicator; never contains the API key. */
   tenant_hitpay_configured?: boolean;
   logo_size_bytes?: number | null;
@@ -3068,6 +3069,12 @@ export class ApiService {
         }
         this.tenantIsDemo.set(s?.is_demo === true);
       })
+    );
+  }
+
+  updateLunchSpecials(enabled: boolean): Observable<{ lunch_specials_enabled: boolean }> {
+    return this.http.put<{ lunch_specials_enabled: boolean }>(
+      `${this.apiUrl}/tenant/service-settings/lunch-specials`, { enabled },
     );
   }
 

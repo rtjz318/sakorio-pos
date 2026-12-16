@@ -56,7 +56,7 @@ from .delivery_integration_routes import (
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
 from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts
-from .lunch_menu_pricing import lunch_menu_price
+from .lunch_menu_pricing import lunch_menu_price, lunch_setting
 from .order_pricing import (
     calculate_order_totals,
     percentage_cents,
@@ -696,23 +696,25 @@ def publish_order_update(tenant_id: int, order_data: dict, table_id: int | None 
             pass  # Fail silently if Redis unavailable
 
 
-def publish_customer_online_payment_setting(
+def publish_service_setting(
     tenant_id: int,
-    table_ids: list[int],
+    session: Session,
+    event_type: str,
     enabled: bool,
 ) -> None:
-    """Push the customer self-payment switch to staff and open table QR pages."""
+    """Notify staff and open table QR pages of a saved POS switch."""
     r = get_redis()
     if not r:
         return
     payload = json.dumps(
         {
-            "type": "customer_online_payment_changed",
+            "type": event_type,
             "enabled": enabled,
         }
     )
     try:
         r.publish(f"orders:tenant:{tenant_id}", payload)
+        table_ids = session.exec(select(models.Table.id).where(models.Table.tenant_id == tenant_id))
         for table_id in table_ids:
             r.publish(f"orders:table:{table_id}", payload)
     except Exception:
@@ -1366,7 +1368,7 @@ def get_public_tenant_menu(
     body = build_public_tenant_menu(session, tenant_id, lang)
     if body is None:
         raise HTTPException(status_code=404, detail=api_error_payload("tenant_not_found", lang))
-    if tenant_id == settings.morinaga_lunch_pricing_tenant_id:
+    if lunch_setting(session.get(models.Tenant, tenant_id)) is not None:
         response.headers["Cache-Control"] = "no-store"
     return body
 
@@ -3624,6 +3626,7 @@ def get_tenant_service_settings(
             int(default_tax.rate_percent) if default_tax else 0
         ),
         "customer_online_payment_enabled": bool(tenant.customer_online_payment_enabled),
+        "lunch_specials_enabled": lunch_setting(tenant),
         "tenant_hitpay_configured": bool(_tenant_hitpay_api_key(tenant)),
         "payment_before_prep": _paid_first_enabled(tenant),
         "ui_modules": resolve_tenant_ui_modules(tenant.ui_modules),
@@ -3632,8 +3635,29 @@ def get_tenant_service_settings(
     return tenant_dict
 
 
-class CustomerOnlinePaymentSetting(_BaseModel):
+class ServiceToggle(_BaseModel):
     enabled: bool
+
+
+@app.put("/tenant/service-settings/lunch-specials")
+@limiter.limit(
+    f"{getattr(settings, 'rate_limit_admin_per_minute', 30)}/minute",
+    key_func=_rate_limit_key_user,
+)
+def update_lunch_specials(
+    request: Request,
+    response: Response,
+    setting: ServiceToggle,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_MARK_PAID))],
+    session: Session = Depends(get_session),
+) -> dict:
+    tenant = session.get(models.Tenant, current_user.tenant_id)
+    if lunch_setting(tenant) is None:
+        raise HTTPException(status_code=403, detail="Lunch specials are not available")
+    tenant.lunch_specials_enabled = setting.enabled
+    session.commit()
+    publish_service_setting(tenant.id, session, "lunch_specials_changed", setting.enabled)
+    return {"lunch_specials_enabled": setting.enabled}
 
 
 @app.put("/tenant/service-settings/customer-online-payment")
@@ -3644,7 +3668,7 @@ class CustomerOnlinePaymentSetting(_BaseModel):
 def update_customer_online_payment_setting(
     request: Request,
     response: Response,
-    setting: CustomerOnlinePaymentSetting,
+    setting: ServiceToggle,
     current_user: Annotated[
         models.User,
         Depends(require_permission(Permission.ORDER_MARK_PAID)),
@@ -3659,14 +3683,7 @@ def update_customer_online_payment_setting(
     tenant.customer_online_payment_enabled = setting.enabled
     session.add(tenant)
     session.commit()
-    table_ids = [
-        table_id
-        for table_id in session.exec(
-            select(models.Table.id).where(models.Table.tenant_id == tenant.id)
-        ).all()
-        if table_id is not None
-    ]
-    publish_customer_online_payment_setting(tenant.id, table_ids, setting.enabled)
+    publish_service_setting(tenant.id, session, "customer_online_payment_changed", setting.enabled)
     return {
         "customer_online_payment_enabled": bool(tenant.customer_online_payment_enabled),
         "tenant_hitpay_configured": bool(_tenant_hitpay_api_key(tenant)),
@@ -5209,12 +5226,14 @@ def list_products(
 
     response: list[dict] = []
     price_time = datetime.now(timezone.utc)
+    tenant = session.get(models.Tenant, current_user.tenant_id)
     for product in products:
         product_data = product.model_dump(mode="json")
-        scheduled_price = lunch_menu_price(product.tenant_id, product.name, product.price_cents, price_time)
+        scheduled_price = lunch_menu_price(tenant, product, product.price_cents, price_time)
+        product_data["questions"] = questions_by_product.get(product.id, [])
         if scheduled_price:
             product_data.update(scheduled_price.presentation())
-        product_data["questions"] = questions_by_product.get(product.id, [])
+            product_data["questions"] = scheduled_price.questions(product_data["questions"])
         response.append(product_data)
     return response
 
@@ -6751,6 +6770,7 @@ def list_tenant_products(
 
     result = []
     price_time = datetime.now(timezone.utc)
+    tenant = session.get(models.Tenant, current_user.tenant_id)
     for tp in tenant_products:
         # Get catalog item info
         catalog_item = session.exec(
@@ -6780,7 +6800,7 @@ def list_tenant_products(
                         "provider_price_cents": provider_product.price_cents,
                     }
 
-        scheduled_price = lunch_menu_price(tp.tenant_id, tp.name, tp.price_cents, price_time)
+        scheduled_price = lunch_menu_price(tenant, catalog_item, tp.price_cents, price_time)
         result.append(
             {
                 "id": tp.id,
@@ -13121,7 +13141,7 @@ def get_menu(
             "ingredients": tp.ingredients,
             "_source": "tenant_product",  # Indicate this is from TenantProduct table
         }
-        scheduled_price = lunch_menu_price(table.tenant_id, tp.name, tp.price_cents, price_time)
+        scheduled_price = lunch_menu_price(tenant, catalog_item, tp.price_cents, price_time)
         if scheduled_price:
             product_data.update(scheduled_price.presentation())
             product_data["price_cents"] = scheduled_price.effective_cents
@@ -13311,6 +13331,8 @@ def get_menu(
         # Product customization questions (e.g. doneness, spice level)
         if tp.product_id is not None:
             product_data["questions"] = questions_by_product.get(tp.product_id, [])
+            if scheduled_price:
+                product_data["questions"] = scheduled_price.questions(product_data["questions"])
         else:
             product_data["questions"] = []
 
@@ -13353,7 +13375,7 @@ def get_menu(
             "subcategory": lp.subcategory,
             "_source": "product",
         }
-        scheduled_price = lunch_menu_price(table.tenant_id, lp.name, lp.price_cents, price_time)
+        scheduled_price = lunch_menu_price(tenant, lp, lp.price_cents, price_time)
         if scheduled_price:
             product_data.update(scheduled_price.presentation())
             product_data["price_cents"] = scheduled_price.effective_cents
@@ -13396,6 +13418,8 @@ def get_menu(
 
         # Product customization questions
         product_data["questions"] = questions_by_product.get(lp.id, [])
+        if scheduled_price:
+            product_data["questions"] = scheduled_price.questions(product_data["questions"])
 
         products_list.append(product_data)
 
@@ -14144,7 +14168,11 @@ def _create_table_order(
             price_cents=price_cents,
             product_name=product_name,
         )
-        scheduled_price = lunch_menu_price(table.tenant_id, product_name, price_cents, price_time)
+        menu_product = (
+            session.get(models.ProductCatalog, line_tenant_product.catalog_id)
+            if line_tenant_product else product
+        )
+        scheduled_price = lunch_menu_price(tenant, menu_product, price_cents, price_time)
         if scheduled_price:
             price_cents = scheduled_price.effective_cents
         if (
@@ -14167,7 +14195,7 @@ def _create_table_order(
             session, table.tenant_id, effective_product_id, raw_answers
         )
         price_cents += customization_price_cents(
-            session, table.tenant_id, effective_product_id, item_answers
+            session, table.tenant_id, effective_product_id, item_answers, scheduled_price
         )
 
         # Resolve tax for this line (product override or tenant default)

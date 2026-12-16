@@ -1459,6 +1459,19 @@ $cart-collapsed-height: 72px;
   padding-bottom: calc(var(--space-3) + 36px + var(--space-2)); // Prevent overlap with add button
 }
 
+.lunch-offer {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  padding: 0.18rem 0.45rem;
+  border-radius: 0.4rem;
+  background: #fff0d9;
+  color: #873800;
+  font-size: 0.75rem;
+  font-weight: 700;
+  s { color: #705c50; font-weight: 500; }
+}
+
 .product-header-row {
   display: flex;
   justify-content: space-between;

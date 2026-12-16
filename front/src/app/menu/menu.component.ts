@@ -419,14 +419,12 @@ export class MenuComponent implements OnInit, OnDestroy {
         }));
         this.products.set(productsWithSource);
         this.priceBoundary.schedule(productsWithSource, () => this.loadMenu());
-        if (repriceCart) {
-          this.cart.update(lines => lines.map(line => {
-            const current = productsWithSource.find(product =>
-              product.id === line.product.id && product._source === line.product._source);
-            return current ? { ...line, product: current } : line;
-          }));
-          this.openCartReview();
-        }
+        const refreshed = (old: Product) => productsWithSource.find(product =>
+          product.id === old.id && product._source === old._source) ?? old;
+        this.cart.update(lines => lines.map(line => ({ ...line, product: refreshed(line.product) })));
+        this.selectedProduct.update(p => p && refreshed(p));
+        this.productToAddWithQuestions.update(p => p && refreshed(p));
+        if (repriceCart) this.openCartReview();
         this.tenantName.set(data.tenant_name);
         this.tableName.set(data.table_name);
         this.tenantId = data.tenant_id;
@@ -568,6 +566,8 @@ export class MenuComponent implements OnInit, OnDestroy {
             );
           }
           this.loadStoredOrders();
+        } else if (data.type === 'lunch_specials_changed') {
+          this.loadMenu();
         } else if (data.type === 'customer_online_payment_changed') {
           this.customerOnlinePaymentEnabled.set(data.enabled === true);
         } else if (data.type === 'payment_method_changed') {

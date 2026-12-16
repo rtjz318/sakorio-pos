@@ -299,6 +299,9 @@
           </div>
           <div class="featured-info">
             <h3 class="featured-name">{{ product.name }}</h3>
+            @if (product.regular_price_cents && product.regular_price_cents > product.price_cents) {
+              <small class="lunch-offer">Lunch Special <s>{{ formatPrice(product.regular_price_cents) }}</s></small>
+            }
             <span class="featured-price">{{ formatPrice(product.price_cents) }}</span>
           </div>
           <button
@@ -388,6 +391,9 @@
               <h3 class="product-name">{{ product.name }}</h3>
               <span class="product-price">{{ formatPrice(product.price_cents) }}</span>
             </div>
+            @if (product.regular_price_cents && product.regular_price_cents > product.price_cents) {
+              <small class="lunch-offer">Lunch Special <s>{{ formatPrice(product.regular_price_cents) }}</s></small>
+            }
 
             <!-- Origin / Winery -->
             @if (product.country || product.region || product.winery) {
@@ -664,6 +670,11 @@
             <h2 class="detail-name">{{ selectedProduct()!.name }}</h2>
             <span class="detail-price">{{ formatPrice(selectedProduct()!.price_cents) }}</span>
           </div>
+          @if (selectedProduct()!.regular_price_cents; as regular) {
+            @if (regular > selectedProduct()!.price_cents) {
+              <small class="lunch-offer">Lunch Special <s>{{ formatPrice(regular) }}</s></small>
+            }
+          }
 
           <button type="button" class="detail-add-btn detail-add-btn--inline" (click)="addToCartFromDetail()">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -795,6 +806,9 @@
       <header class="modifier-header">
         <div>
           <h2 id="modifier-title" class="modal-title">{{ product.name }}</h2>
+          @if (product.regular_price_cents && product.regular_price_cents > customizationPrice()) {
+            <small class="lunch-offer">Lunch Special <s>{{ formatPrice(product.regular_price_cents) }}</s></small>
+          }
         </div>
         <button type="button" class="modifier-close" autofocus (click)="cancelQuestionsModal()"
           [attr.aria-label]="'COMMON.CLOSE' | translate">×</button>

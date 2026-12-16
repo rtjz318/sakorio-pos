@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from sqlmodel import Session, select
 
 from . import models
+from .lunch_menu_pricing import LunchMenuPrice
 
 # Max text answer length (public menu); aligns with light hardening in docs/0031.
 MAX_TEXT_CUSTOMIZATION_LEN = 500
@@ -56,6 +57,7 @@ def customization_price_cents(
     tenant_id: int,
     product_id: int,
     normalized_answers: dict[str, Any] | None,
+    scheduled_price: LunchMenuPrice | None = None,
 ) -> int:
     """Calculate a product's add-on surcharge from trusted question metadata."""
     if not normalized_answers:
@@ -74,7 +76,8 @@ def customization_price_cents(
         selected = answer if isinstance(answer, list) else [answer]
         for option in selected:
             if isinstance(option, str):
-                total += choice_option_price_cents(question.options, option)
+                options = scheduled_price.options(question.options) if scheduled_price else question.options
+                total += choice_option_price_cents(options, option)
     return total
 
 

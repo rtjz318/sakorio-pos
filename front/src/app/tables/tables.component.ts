@@ -1,5 +1,6 @@
 import { afterNextRender, Component, DestroyRef, effect, inject, signal, computed, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { QRCodeComponent } from 'angularx-qrcode';
 import { ApiService, Table, CanvasTable, TablePaymentStatus, TenantSettings, Floor, User, GuestQueueSummary, GuestQueueEntry, Product, ProductQuestion, Order, OrderItemCreate } from '../services/api.service';
@@ -1032,10 +1033,15 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                               }
                             </div>
                             <div class="quick-product-copy">
-                              <span class="quick-product-category">{{ product.category || 'Menu' }}</span>
+                              <span class="quick-product-category">{{ product.regular_price_cents && product.regular_price_cents > product.price_cents ? 'Lunch Special' : product.category || 'Menu' }}</span>
                               <strong>{{ product.name }}</strong>
                               <small>{{ product.description || 'Tap to add' }}</small>
-                              <span class="quick-product-price">{{ formatQuickMoney(product.price_cents) }}</span>
+                              <span class="quick-product-price">
+                                @if (product.regular_price_cents && product.regular_price_cents > product.price_cents) {
+                                  <s>{{ formatQuickMoney(product.regular_price_cents) }}</s>
+                                }
+                                {{ formatQuickMoney(product.price_cents) }}
+                              </span>
                             </div>
                             <span class="quick-add-badge">{{ quickProductQuantity(product) ? quickProductQuantity(product) : '+' }}</span>
                           </button>
@@ -3003,6 +3009,10 @@ export class TablesComponent implements OnInit {
 
   ngOnInit() {
     this.destroyRef.onDestroy(() => this.priceBoundary.destroy());
+    this.api.orderUpdates$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
+      const tableId = this.quickOrderTable()?.id;
+      if (event.type === 'lunch_specials_changed' && tableId) this.refreshQuickMenu(tableId, true);
+    });
     this.tablesArea.setArea('list');
     const v = this.route.snapshot.queryParamMap.get('view');
     if (v === 'tiles' || v === 'table') {
@@ -3186,8 +3196,10 @@ export class TablesComponent implements OnInit {
         if (this.quickOrderTable()?.id === tableId) {
           const available = products.filter((p) => p.id != null).map(withEffectiveMenuPrice);
           this.quickOrderProducts.set(available);
-          this.priceBoundary.schedule(available, () => this.refreshQuickMenu(tableId));
+          this.priceBoundary.schedule(available, () => this.refreshQuickMenu(tableId, true));
           if (repriceCart) {
+            this.quickCustomizeProduct.update(current => current
+              ? available.find(p => p.id === current.id) ?? current : null);
             this.quickOrderCart.update(lines => lines.map(line => {
               const product = available.find(p => p.id === line.product.id);
               return product ? {

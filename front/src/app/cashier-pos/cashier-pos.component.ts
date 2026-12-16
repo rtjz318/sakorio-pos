@@ -36,6 +36,7 @@ interface PosSellableProduct {
   name: string;
   priceCents: number;
   expectedBasePriceCents?: number;
+  regularPriceCents?: number;
   source: PosProductSource;
   category: string | null;
   description: string | null;
@@ -121,6 +122,21 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
               <h1>Service counter</h1>
             </div>
             <div class="pos-header-actions">
+              @if (settings()?.lunch_specials_enabled != null) {
+                <div class="customer-payment-control">
+                  <div>
+                    <span class="micro-label">Lunch Specials</span>
+                    <strong>{{ settings()?.lunch_specials_enabled ? (lunchActive() ? 'Active' : 'Scheduled') : 'Off' }}</strong>
+                    <small>Daily · 10:30 am – 4 pm</small>
+                  </div>
+                  <button type="button" class="payment-toggle" role="switch" aria-label="Lunch Specials"
+                    [class.payment-toggle--on]="settings()?.lunch_specials_enabled"
+                    [attr.aria-checked]="settings()?.lunch_specials_enabled"
+                    [disabled]="lunchToggleSaving()" (click)="toggleLunchSpecials()">
+                    <span></span>
+                  </button>
+                </div>
+              }
               <div class="customer-payment-control">
                 <div>
                   <span class="micro-label">Customer online payment</span>
@@ -1319,9 +1335,14 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                                 }
                               </div>
                               <div class="pos-service-product-copy">
-                                <span>{{ product.category || product.catalogName || productSourceLabel(product) }}</span>
+                                <span>{{ product.regularPriceCents && product.regularPriceCents > product.priceCents ? 'Lunch Special' : product.category || product.catalogName || productSourceLabel(product) }}</span>
                                 <strong>{{ product.name }}</strong>
-                                <b>{{ formatPrice(product.priceCents) }}</b>
+                                <b>
+                                  @if (product.regularPriceCents && product.regularPriceCents > product.priceCents) {
+                                    <s>{{ formatPrice(product.regularPriceCents) }}</s>
+                                  }
+                                  {{ formatPrice(product.priceCents) }}
+                                </b>
                               </div>
                               <span class="pos-service-add-badge" aria-hidden="true">{{ cartQuantityFor(product.id!) || '+' }}</span>
                             </button>
@@ -1898,6 +1919,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       flex-wrap: wrap;
     }
 
+    .pos-service-product-copy s { font-size: .78em; color: #64748b; margin-right: 4px; }
     .customer-payment-control {
       display: flex;
       align-items: center;
@@ -6159,6 +6181,10 @@ export class CashierPosComponent {
   queueSeatEntry = signal<GuestQueueEntry | null>(null);
   queueSeatTargetId = signal<number | null>(null);
   onlinePaymentToggleSaving = signal(false);
+  lunchToggleSaving = signal(false);
+  lunchActive = computed(() => this.sellableProducts().some(
+    p => p.regularPriceCents != null && p.regularPriceCents > p.priceCents,
+  ));
 
   /**
    * The POS now uses the table-service drawer as the single ordering/payment workflow.
@@ -6279,6 +6305,7 @@ export class CashierPosComponent {
           id: product.id!,
           name: product.name,
           priceCents: product.effective_price_cents ?? product.price_cents,
+          regularPriceCents: product.regular_price_cents,
           expectedBasePriceCents: product.effective_price_cents,
           source: 'tenant_product',
           // Prefer the linked product category so the cashier category filter matches menu structure.
@@ -6312,6 +6339,7 @@ export class CashierPosComponent {
         id: product.id!,
         name: product.name,
         priceCents: product.effective_price_cents ?? product.price_cents,
+        regularPriceCents: product.regular_price_cents,
         expectedBasePriceCents: product.effective_price_cents,
         source: 'product',
         category: product.category || product.subcategory || null,
@@ -6932,6 +6960,10 @@ export class CashierPosComponent {
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(() => this.scheduleQueueBoardRefresh());
     this.api.orderUpdates$.pipe(
+      filter(event => event.type === 'lunch_specials_changed' && !this.lunchToggleSaving()),
+      takeUntilDestroyed(this.destroyRef),
+    ).subscribe(() => void this.refreshDraftPrices());
+    this.api.orderUpdates$.pipe(
       filter(event => event.type === 'payment_requested'),
       auditTime(200),
       takeUntilDestroyed(this.destroyRef),
@@ -7013,6 +7045,22 @@ export class CashierPosComponent {
 
   loadData(): void {
     void this.refreshPosData({ setLoading: true, clearError: true });
+  }
+
+  async toggleLunchSpecials(): Promise<void> {
+    const enabled = this.settings()?.lunch_specials_enabled;
+    if (enabled == null || this.lunchToggleSaving()) return;
+    this.lunchToggleSaving.set(true);
+    this.error.set(null);
+    try {
+      const saved = await firstValueFrom(this.api.updateLunchSpecials(!enabled));
+      this.settings.update(current => current ? { ...current, ...saved } : current);
+      await this.refreshDraftPrices();
+    } catch (err) {
+      this.error.set(this.getErrorMessage(err, 'Unable to update lunch specials.'));
+    } finally {
+      this.lunchToggleSaving.set(false);
+    }
   }
 
   async toggleCustomerOnlinePayment(): Promise<void> {
@@ -7106,7 +7154,7 @@ export class CashierPosComponent {
       this.legacyProducts.set(legacyProducts);
       if (!loadWarnings.includes('tenant menu') && !loadWarnings.includes('legacy menu')) {
         this.priceBoundary.schedule([...tenantProducts, ...legacyProducts], () => {
-          void this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+          void this.refreshDraftPrices();
         });
       }
       this.guestQueueEntries.set(guestQueueEntries);
@@ -8432,6 +8480,8 @@ export class CashierPosComponent {
   private async refreshDraftPrices(): Promise<void> {
     await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
     const menu = this.sellableProducts();
+    this.productQuestionDialogProduct.update(current => current
+      ? menu.find(p => p.id === current.id && p.source === current.source) ?? current : null);
     this.cartLines.update(lines => lines.map(line => {
       const product = menu.find(p => p.id === line.productId && p.source === line.source);
       return product ? {

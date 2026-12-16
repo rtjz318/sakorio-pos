@@ -222,7 +222,7 @@ def _load_flat_products(
             lang,
         )
 
-        lunch = lunch_menu_price(tenant_id, tp.name, tp.price_cents, price_time)
+        lunch = lunch_menu_price(tenant, catalog_item, tp.price_cents, price_time)
         price = lunch.effective_cents if lunch else tp.price_cents
         products.append(
             {
@@ -248,7 +248,7 @@ def _load_flat_products(
         description = _translated_description(
             session, tenant_id, "product", lp.id, lp.description, lang
         )
-        lunch = lunch_menu_price(tenant_id, lp.name, lp.price_cents, price_time)
+        lunch = lunch_menu_price(tenant, lp, lp.price_cents, price_time)
         price = lunch.effective_cents if lunch else lp.price_cents
         products.append(
             {

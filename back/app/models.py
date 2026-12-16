@@ -139,6 +139,7 @@ class Tenant(SQLModel, table=True):
     hitpay_mode: str | None = Field(
         default="sandbox", max_length=16
     )  # "sandbox" or "live"
+    lunch_specials_enabled: bool | None = None  # NULL: not enrolled
     customer_online_payment_enabled: bool = Field(
         default=True
     )  # Staff-controlled switch for customer QR self-payment

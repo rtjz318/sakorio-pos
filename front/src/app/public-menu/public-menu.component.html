@@ -104,7 +104,12 @@
                     <div class="public-menu-product-body">
                       <div class="public-menu-product-header">
                         <span class="public-menu-product-name">{{ product.name }}</span>
-                        <span class="public-menu-product-price">{{ formatPrice(product) }}</span>
+                        <span class="public-menu-product-price">
+                          @if (product.regular_price_cents && product.price_cents != null && product.regular_price_cents > product.price_cents) {
+                            <small>Lunch Special <s>S${{ (product.regular_price_cents / 100).toFixed(2) }}</s></small><br>
+                          }
+                          {{ formatPrice(product) }}
+                        </span>
                       </div>
                       @if (product.description?.trim()) {
                         <p class="public-menu-product-desc">{{ product.description }}</p>

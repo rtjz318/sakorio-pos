@@ -49,7 +49,8 @@ class TestQueueConversionReport(PgClientTestCase):
         self.headers = _bearer_headers(owner)
 
     def test_completed_seated_visit_counts_in_conversion_and_daily_throughput(self) -> None:
-        now = datetime.now(timezone.utc)
+        # 00:30 in Singapore, still the previous calendar day on a UTC host.
+        now = datetime(2026, 12, 16, 16, 30, tzinfo=timezone.utc)
         seated = models.GuestQueueEntry(
             tenant_id=self.tenant.id,
             customer_name="Completed seated party",
@@ -75,7 +76,7 @@ class TestQueueConversionReport(PgClientTestCase):
         self.session.add(cancelled)
         self.session.commit()
 
-        today = date.today().isoformat()
+        today = "2026-12-17"
         response = self.client.get(
             f"/reports/sales?from_date={today}&to_date={today}",
             headers=self.headers,
@@ -89,6 +90,12 @@ class TestQueueConversionReport(PgClientTestCase):
         self.assertEqual(len(queue["daily"]), 1)
         self.assertEqual(queue["daily"][0]["count"], 2)
         self.assertEqual(queue["daily"][0]["seated_count"], 1)
+        previous = self.client.get(
+            "/reports/sales?from_date=2026-12-16&to_date=2026-12-16",
+            headers=self.headers,
+        )
+        self.assertEqual(previous.status_code, 200, previous.text)
+        self.assertEqual(previous.json()["queue"]["total"], 0)
 
     def test_reservation_report_uses_explicit_source_even_when_all_have_tokens(self) -> None:
         today = date.today()

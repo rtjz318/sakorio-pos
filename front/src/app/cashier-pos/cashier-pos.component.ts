@@ -8405,7 +8405,23 @@ export class CashierPosComponent {
       }
 
       if (mode === 'cash' || mode === 'card_terminal') {
-        await firstValueFrom(this.api.markOrderPaid(orderId, mode, { expectedTotalCents: checkoutAmountCents }));
+        try {
+          await firstValueFrom(this.api.markOrderPaid(orderId, mode, { expectedTotalCents: checkoutAmountCents }));
+        } catch (error) {
+          const status = (error as { status?: number })?.status;
+          if (!this.isNetworkOrSessionError(error) && !(status && status >= 500)) throw error;
+          // A lost reply is not a failed collection. Read the ledger, never resend the tender.
+          const orders = await firstValueFrom(
+            this.api.getOrders().pipe(timeout(8000), catchError(() => of([]))),
+          );
+          const saved = orders.find(order => order.id === orderId && order.table_id === tableId);
+          const tender = mode === 'cash' ? 'cash' : 'terminal';
+          if (!saved || !this.isPaid(saved) || saved.payment_method !== tender || saved.total_cents !== checkoutAmountCents) {
+            this.error.set(`Check Receipts for ${table.name}, order #${orderId}. Payment could not be verified. Do not collect again.`);
+            void this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+            return;
+          }
+        }
         this.applyPaidOrderLocally(orderId, tableId, mode);
         if (this.isViewingTable(tableId)) this.selectSavedOrder(tableId, orderId);
         this.lastCheckoutOutcome.set({

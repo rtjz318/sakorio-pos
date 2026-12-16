@@ -184,6 +184,26 @@ class TestVerifiedRefunds(PgClientTestCase):
         unpaid, unpaid_item, _ = self._sale(paid=False)
         self.assertEqual(self._preview(unpaid, {"item_id": unpaid_item, "quantity": 1}).status_code, 409)
 
+    def test_refund_after_singapore_midnight_is_not_deducted_twice(self):
+        order, item, _ = self._sale()
+        sale = self.session.get(models.Order, order)
+        sale.paid_at = datetime(2026, 12, 16, 15, 59, tzinfo=timezone.utc)
+        self.session.commit()
+        selection = {"item_id": item, "quantity": 1}
+        pending = self._start(order, self._body(selection, 1654)).json()
+        self.assertEqual(self._report("2026-12-16")["summary"]["total_collected_cents"], 4964)
+        self.assertEqual(self._resolve(order, pending["id"], "cash-midnight").status_code, 200)
+        refund = self.session.get(models.ReceiptRefund, pending["id"])
+        refund.resolved_at = datetime(2026, 12, 16, 16, 1, tzinfo=timezone.utc)
+        self.session.commit()
+        before = self._report("2026-12-16")["summary"]
+        after = self._report("2026-12-17")["summary"]
+        both = self.client.get("/reports/sales", headers=self.owner, params={
+            "from_date": "2026-12-16", "to_date": "2026-12-17",
+        }).json()["summary"]
+        self.assertEqual([s["total_collected_cents"] for s in (before, after, both)], [3310, 0, 3310])
+        self.assertEqual([s["verified_refunds_by_date_cents"] for s in (before, after, both)], [0, 1654, 1654])
+
     def test_mor_e04_existing_external_refund_and_historical_charge_block(self):
         order, item, charge = self._sale(hitpay=True)
         selection = {"item_id": item, "quantity": 1}

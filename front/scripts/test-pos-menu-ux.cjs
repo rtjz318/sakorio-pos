@@ -290,15 +290,18 @@ async function verifyFreshCustomerCheckout(browser) {
   await page.close();
 }
 
-async function verifyCounterCheckout(browser) {
+async function verifyCounterCheckout(browser, loseResponse = false) {
   const page = await pageFor(browser, { width: 390, height: 844 }, false, false);
   let draft = null;
   let counterRequests = 0;
   let hitPayRequests = 0;
+  const submissions = [];
   await page.route('**/api/menu/qa-table/order?*', route => route.fulfill({ json: { order: draft } }));
   await page.route('**/api/menu/qa-table/order', route => {
     assert.equal(route.request().method(), 'POST');
+    submissions.push(route.request().postDataJSON());
     draft = { ...pendingBill, online_checkout_started: false };
+    if (loseResponse && submissions.length === 1) return route.abort('connectionreset');
     return route.fulfill({ json: { order_id: 41, payment_before_prep: true } });
   });
   await page.route('**/api/menu/qa-table/order/41/request-payment', route => {
@@ -318,6 +321,10 @@ async function verifyCounterCheckout(browser) {
   await page.getByText(/Your bill was sent to staff. Please stay at your table./).waitFor();
   assert.equal(counterRequests, 1);
   assert.equal(hitPayRequests, 0);
+  assert.equal(submissions.length, loseResponse ? 2 : 1);
+  assert.ok(submissions[0].idempotency_key);
+  if (loseResponse) assert.deepEqual(submissions[0], submissions[1]);
+  console.log('PASS counter checkout: one bill request, lost response recovery =', loseResponse);
   await page.close();
 }
 
@@ -499,7 +506,7 @@ async function verifyStaffPaymentReturn(browser) {
   await page.close();
 }
 
-async function verifyStaffTerminalAndNavigation(browser) {
+async function verifyStaffTerminalAndNavigation(browser, loseReply = false) {
   const page = await pageFor(browser, { width: 390, height: 844 });
   let bill = pendingBill;
   let active = true;
@@ -519,6 +526,7 @@ async function verifyStaffTerminalAndNavigation(browser) {
     terminalPayments++;
     assert.deepEqual(route.request().postDataJSON(), { payment_method: 'card_terminal', expected_total_cents: 719 });
     bill = { ...bill, status: 'paid', payment_method: 'terminal', paid_at: new Date().toISOString() };
+    if (loseReply) return route.abort('failed');
     return route.fulfill({ json: { status: 'paid' } });
   });
   await page.route('**/api/tables/9/close', route => {
@@ -556,6 +564,7 @@ async function verifyStaffTerminalAndNavigation(browser) {
   await record.click();
   await drawer.getByText(/Terminal settled/).waitFor();
   assert.equal(terminalPayments, 1);
+  assert.doesNotMatch(await drawer.innerText(), /retry sending the ticket/i);
   await drawer.locator('header').getByRole('button', { name: 'Close table' }).click();
   await page.getByRole('button', { name: 'Mark served and close table' }).click();
   await drawer.waitFor({ state: 'detached' });
@@ -576,10 +585,12 @@ async function verifyStaffTerminalAndNavigation(browser) {
     await verifyReceiptFilters(browser);
     await verifyFreshCustomerCheckout(browser);
     await verifyCounterCheckout(browser);
+    await verifyCounterCheckout(browser, true);
     await verifyCustomerEditsUnpaidOrder(browser);
     await verifyCustomerCancellation(browser);
     await verifyUnavailableCustomerTable(browser);
     await verifyStaffPaymentReturn(browser);
     await verifyStaffTerminalAndNavigation(browser);
+    await verifyStaffTerminalAndNavigation(browser, true);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

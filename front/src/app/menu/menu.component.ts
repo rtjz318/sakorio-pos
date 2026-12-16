@@ -3,6 +3,7 @@ import { DomSanitizer, SafeResourceUrl, SafeStyle } from '@angular/platform-brow
 import { FormsModule } from '@angular/forms';
 import { CommonModule, SlicePipe } from '@angular/common';
 import { ActivatedRoute } from '@angular/router';
+import { retry, throwError, timer } from 'rxjs';
 import { ApiService, Product, ProductQuestion, OrderItemCreate } from '../services/api.service';
 import { AudioService } from '../services/audio.service';
 import { environment } from '../../environments/environment';
@@ -193,7 +194,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   private hadStoredCustomerStateOnInit = false;
   /** When set (from staff link), PIN is not required; sent with getMenu and submitOrder. */
   private staffAccess: string | null = null;
-  private activeSubmissionKey: string | null = null;
+  private pendingSubmission: { fingerprint: string; key: string } | null = null;
   /** Permanent signed bearer credential embedded in the printed table QR. */
   private qrAccess: string | null = null;
 
@@ -291,6 +292,7 @@ export class MenuComponent implements OnInit, OnDestroy {
    * Table tokens are permanent, while dining sessions are not.
    */
   private clearCustomerSession(startFresh: boolean) {
+    this.pendingSubmission = null;
     localStorage.removeItem(`session_${this.tableToken}`);
     localStorage.removeItem(`customer_name_${this.tableToken}`);
     localStorage.removeItem(`orders_${this.tableToken}`);
@@ -1246,7 +1248,6 @@ export class MenuComponent implements OnInit, OnDestroy {
       return;
     }
 
-    this.activeSubmissionKey = this.generateUUID();
     this.submitting.set(true);
 
     // Proceed with order submission
@@ -1285,18 +1286,38 @@ export class MenuComponent implements OnInit, OnDestroy {
       // Location denied or unavailable - continue without it
     }
 
+    if (visit !== this.visitStartedAt || !this.tableIsActive()) {
+      this.submitting.set(false);
+      return;
+    }
+    // Only retry the order save, never a charge. The server deduplicates the
+    // same key within this visit even if the first response was lost.
+    const fingerprint = JSON.stringify([this.tableToken, visit, this.sessionId, items, this.orderNotes]);
+    if (this.pendingSubmission?.fingerprint !== fingerprint) {
+      this.pendingSubmission = { fingerprint, key: this.generateUUID() };
+    }
+    const submission = this.pendingSubmission;
+    const interrupted = (status: number) => [0, 502, 503, 504].includes(status);
     this.api.submitOrder(this.tableToken, {
       items,
       notes: this.orderNotes || undefined,
       session_id: this.sessionId,
       table_session_started_at: visit,
-      idempotency_key: this.activeSubmissionKey || undefined,
+      idempotency_key: submission.key,
       staff_access: this.staffAccess ?? undefined,
       qr_access: this.qrAccess ?? undefined,
       latitude,
       longitude
-    }).subscribe({
+    }).pipe(retry({
+      count: 1,
+      delay: err => this.paymentBeforePrep() && visit && interrupted(err.status)
+        ? timer(350) : throwError(() => err),
+    })).subscribe({
       next: (response: any) => {
+        if (this.pendingSubmission !== submission) {
+          this.submitting.set(false);
+          return;
+        }
         const orderId = response.order_id;
 
         if (response.session_id && response.session_id !== this.sessionId) {
@@ -1315,13 +1336,18 @@ export class MenuComponent implements OnInit, OnDestroy {
         }
         this.ordersExpanded.set(true);
         this.submitting.set(false);
-        this.activeSubmissionKey = null;
+        this.pendingSubmission = null;
 
         this.loadStoredOrders(paidFirst || this.immediatePaymentRequired() ? orderId : undefined);
       },
       error: (err) => {
         this.submitting.set(false);
-        this.activeSubmissionKey = null;
+        if (this.pendingSubmission !== submission) return;
+        if (this.paymentBeforePrep() && interrupted(err.status)) {
+          alert('Connection interrupted. Reconnect and retry this cart to recover your order.');
+          return;
+        }
+        this.pendingSubmission = null;
         const detail = err.error?.detail;
         if (detail?.code === 'TABLE_VISIT_CHANGED') {
           this.clearCustomerSession(true);

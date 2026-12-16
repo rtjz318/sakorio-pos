@@ -92,6 +92,69 @@ class TestPaidFirstOrders(PgClientTestCase):
             "payment_method": "cash", "expected_total_cents": total,
         }, headers=self.headers)
 
+    def test_unavailable_item_rejects_whole_stale_cart_for_guest_and_staff(self):
+        product = self.session.get(models.Product, self.product_id)
+        available = models.Product(tenant_id=product.tenant_id, name="Still available", price_cents=500)
+        self.session.add(available)
+        product.available_until = datetime.now(timezone.utc).date() - timedelta(days=2)
+        self.session.commit()
+        items = [{"product_id": pid, "quantity": 1, "source": "product"}
+                 for pid in (available.id, self.product_id)]
+        for staff in (False, True):
+            with self.subTest(staff=staff):
+                if staff:
+                    response = self.client.post("/orders/staff", headers=self.headers, json={
+                        "table_id": self.table_id, "items": items,
+                    })
+                else:
+                    response = self.client.post(f"/menu/{self.token}/order", json={
+                        "qr_access": self.qr, "table_session_started_at": self.visit, "items": items,
+                    })
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertIn("QA ramen", response.json()["detail"]["message"])
+                self.session.rollback()  # Request-scoped DB session closes on error in production.
+                self.assertIsNone(self.session.get(models.Table, self.table_id).active_order_id)
+                self.assertIsNone(self.session.exec(select(models.Order).where(
+                    models.Order.table_id == self.table_id)).first())
+
+    def test_inactive_or_temporarily_hidden_catalog_items_cannot_be_submitted(self):
+        product = self.session.get(models.Product, self.product_id)
+        catalog = models.ProductCatalog(name="Catalog ramen", normalized_name="qa " + uuid4().hex)
+        self.session.add(catalog)
+        self.session.flush()
+        entry = models.TenantProduct(
+            tenant_id=product.tenant_id, catalog_id=catalog.id, name="QA ramen",
+            product_id=product.id, price_cents=1280, is_active=False,
+        )
+        self.session.add(entry)
+        self.session.commit()
+        body = {"qr_access": self.qr, "table_session_started_at": self.visit,
+                "items": [{"product_id": entry.id, "source": "tenant_product", "quantity": 1}]}
+
+        def reject():
+            self.session.commit()
+            result = self.client.post(f"/menu/{self.token}/order", json=body)
+            self.assertEqual(result.status_code, 409, result.text)
+            self.assertEqual(result.json()["detail"]["code"], "MENU_PRICE_CHANGED")
+            self.session.rollback()
+
+        reject()
+        entry.is_active = True
+        entry.available_from = datetime.now(timezone.utc).date() + timedelta(days=2)
+        reject()
+        entry.available_from = None
+        product.available_until = datetime.now(timezone.utc).date() - timedelta(days=2)
+        entry.name = "Renamed ramen"
+        reject()
+        entry.product_id = None
+        entry.name = "  QA RAMEN "
+        reject()
+        product.available_until = None
+        entry.product_id = product.id
+        self.session.commit()
+        accepted = self.client.post(f"/menu/{self.token}/order", json=body)
+        self.assertEqual(accepted.status_code, 200, accepted.text)
+
     def test_old_visit_and_missing_visit_cannot_place_orders(self):
         self.assertEqual(self.client.post(f"/tables/{self.table_id}/close", headers=self.headers).status_code, 200)
         self.assertEqual(self.client.post(f"/tables/{self.table_id}/activate", headers=self.headers).status_code, 200)

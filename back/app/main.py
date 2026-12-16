@@ -13019,6 +13019,24 @@ def validate_table_token(
 # ============ PUBLIC MENU ============
 
 
+def _available_on(product: models.Product | models.TenantProduct, day: date) -> bool:
+    return (
+        (product.available_from is None or product.available_from <= day)
+        and (product.available_until is None or product.available_until >= day)
+    )
+
+
+def _catalog_item_available(
+    item: models.TenantProduct, day: date, hidden_ids: set[int], hidden_names: set[str]
+) -> bool:
+    # Some older catalog entries share only a name with the staff-managed product.
+    return (
+        item.is_active and _available_on(item, day)
+        and item.product_id not in hidden_ids
+        and (item.name or "").strip().casefold() not in hidden_names
+    )
+
+
 @app.get("/menu/{table_token}")
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
@@ -13144,36 +13162,15 @@ def get_menu(
     ).first()
 
     # Customer-facing: only show products available today (within available_from..available_until)
-    try:
-        tz = ZoneInfo(tenant.timezone) if tenant and tenant.timezone else timezone.utc
-    except Exception:
-        tz = timezone.utc
-    today = datetime.now(tz).date()
-    def _is_available(available_from, available_until):
-        if available_from is not None and available_from > today:
-            return False
-        if available_until is not None and available_until < today:
-            return False
-        return True
-
-    def _availability_name_key(name: str | None) -> str:
-        return (name or "").strip().casefold()
-
-    # Launch data can contain both a legacy Product and a customer-facing TenantProduct
-    # for the same menu item. Products availability is managed in the staff Products
-    # screen, so a same-name legacy Product marked unavailable must also suppress the
-    # TenantProduct row on QR menus even when the older row is not linked by product_id.
-    unavailable_legacy_names = {
-        _availability_name_key(product.name)
-        for product in legacy_products
-        if product.name and not _is_available(product.available_from, product.available_until)
-    }
+    today = datetime.now(_tenant_timezone(tenant)).date()
+    hidden = [p for p in legacy_products if not _available_on(p, today)]
+    hidden_ids = {p.id for p in hidden}
+    hidden_names = {p.name.strip().casefold() for p in hidden if p.name}
     tenant_products = [
         tp for tp in tenant_products
-        if _is_available(tp.available_from, tp.available_until)
-        and _availability_name_key(tp.name) not in unavailable_legacy_names
+        if _catalog_item_available(tp, today, hidden_ids, hidden_names)
     ]
-    legacy_products = [p for p in legacy_products if _is_available(p.available_from, p.available_until)]
+    legacy_products = [p for p in legacy_products if p.id not in hidden_ids]
 
     # Load product questions for all effective product IDs (for customization e.g. doneness, spice level)
     effective_product_ids = [tp.product_id for tp in tenant_products if tp.product_id is not None]
@@ -14160,6 +14157,8 @@ def _create_table_order(
     print_lines: list[dict] = []
     price_time = datetime.now(timezone.utc)
     lunch_only = lunch_menu_active(tenant, price_time)
+    service_day = price_time.astimezone(_tenant_timezone(tenant)).date()
+    hidden_catalog_sources = None
     for item in order_data.items:
         # Use source indicator if provided, otherwise try TenantProduct first, then legacy Product
         product_name = None
@@ -14282,6 +14281,23 @@ def _create_table_order(
                 cost_cents = getattr(product, "cost_cents", None)
                 product_tax_id = getattr(product, "tax_id", None)
                 effective_product_id = product.id
+
+        # Revalidate a stale cart at submission, before pricing or releasing any line.
+        if line_tenant_product is not None:
+            if hidden_catalog_sources is None:
+                hidden = session.exec(select(models.Product.id, models.Product.name).where(
+                    models.Product.tenant_id == table.tenant_id,
+                    (models.Product.available_from > service_day) | (models.Product.available_until < service_day),
+                )).all()
+                hidden_catalog_sources = ({pid for pid, _ in hidden}, {name.strip().casefold() for _, name in hidden if name})
+            available = _catalog_item_available(line_tenant_product, service_day, *hidden_catalog_sources)
+        else:
+            available = _available_on(product, service_day)
+        if not available:
+            raise HTTPException(status_code=409, detail={
+                "code": "MENU_PRICE_CHANGED",
+                "message": f"{product_name} is no longer available. Remove it from your cart and try again.",
+            })
 
         price_cents = _finalize_menu_order_line_price_cents(
             session,

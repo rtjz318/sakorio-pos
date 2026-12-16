@@ -45,10 +45,12 @@ try {
         ({ ...base, station_name, receipt_type: 'CUSTOMER RECEIPT', items })),
     ];
     document.body.style.cssText = 'background:#ddd;display:grid;grid-template-columns:512px 512px;gap:12px;width:1036px';
-    const labels = new Set();
+    const labels = [];
     const original = CanvasRenderingContext2D.prototype.fillText;
     CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
-      labels.add(text);
+      // The renderer repeats the draw list for each clipped raster strip.
+      // Capture the first pass only so duplicate receipt rows remain detectable.
+      if (this.getTransform().f === 0) labels.push(text);
       return original.call(this, text, ...args);
     };
     const outputs = [];
@@ -56,30 +58,30 @@ try {
       ['Noodle size: Free Upsize', null],
       ['Noodle size: Extra Large · Additional toppings: Kimchi', 'Kimchi'],
     ]) {
-      labels.clear();
+      labels.length = 0;
       await renderMorinagaReceipt({ ...jobs[0], items: [{
         ...jobs[0].items[0], customization, notes: 'No oil, less salt',
       }] });
       assertRow(customization.split(' · ')[0]);
       assertRow('No oil, less salt');
-      if (labels.has('Additional toppings:') !== Boolean(topping)) throw Error('Incorrect toppings heading');
+      if (labels.includes('Additional toppings:') !== Boolean(topping)) throw Error('Incorrect toppings heading');
       if (topping) assertRow('+ ' + topping);
     }
     function assertRow(label) {
-      if (!labels.has(label)) throw Error('Missing receipt row: ' + label);
+      if (!labels.includes(label)) throw Error('Missing receipt row: ' + label);
     }
     for (const [name, jp] of [
       ['R9 Kitakata-Style Flat Noodle Rich Soy Sauce Ramen', '喜多方風醤油ラーメン'],
       ['T4 Spicy Mapo Style Tsukemen', '麻婆魚介つけ麺'],
     ]) {
-      labels.clear();
+      labels.length = 0;
       await renderMorinagaReceipt({ ...jobs[0], items: [{ name, quantity: 1 }] });
-      if (!labels.has('*** Ramen & Tsukemen ***') || !labels.has(jp)) {
+      if (!labels.includes('*** Ramen & Tsukemen ***') || !labels.includes(jp)) {
         throw Error('Missing noodle station or translation: ' + name);
       }
     }
     for (const job of jobs) {
-      labels.clear();
+      labels.length = 0;
       const bytes = await renderMorinagaReceipt(job);
       const view = new DataView(bytes.buffer);
       if (bytes[0] !== 27 || bytes[1] !== 64) throw Error('Missing initialisation');
@@ -110,7 +112,7 @@ try {
       });
       if (outputs.length === 5) document.body.append(document.createElement('div'));
       document.body.append(canvas);
-      outputs.push([...labels].join('\n'));
+      outputs.push(labels.join('\n'));
     }
     return outputs;
   }, process.env.RECEIPT_LOGO || null);
@@ -130,7 +132,12 @@ try {
   assert.match(results[5], /Restaurant Copy/);
   assert.match(results[6], /Customer Copy/);
   assert.equal(results[5].replace('Restaurant Copy', 'Customer Copy'), results[6]);
-  for (const expected of ['S$59.47', 'S$4.96', 'S$0.45', 'S$4.46', '2 x S$17.80', 'TERMINAL']) {
+  for (const bill of results.slice(5)) {
+    assert.match(bill, /^Subtotal\nS\$49\.60\nGST \(9%\)\nS\$4\.91\nService Charge \(10%\)\nS\$4\.96\nTotal\nS\$59\.47$/m);
+    assert.equal(bill.match(/^GST/gm)?.length, 1);
+    assert.equal(bill.match(/^Service Charge/gim)?.length, 1);
+  }
+  for (const expected of ['2 x S$17.80', 'TERMINAL']) {
     assert.ok(results[6].includes(expected), expected);
   }
   if (process.env.RECEIPT_PREVIEW) {

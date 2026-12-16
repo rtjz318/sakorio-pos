@@ -208,18 +208,14 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
   rule();
   if (bill) {
     row('Subtotal', { bold: true, price: money(p.subtotal_cents) });
-    const serviceTax = p.service_tax_cents || 0;
-    if (serviceTax) {
-      const rate = p.tax_rate_percent && p.service_charge_percent
-        ? `, ${p.tax_rate_percent * p.service_charge_percent / 100}%` : '';
-      row('GST (Service Charge)' + rate, { price: money(serviceTax) });
-    }
     if (p.tax_cents) {
-      const rate = p.tax_rate_percent ? `, ${p.tax_rate_percent}%` : '';
-      row('GST' + rate + (p.tax_included ? ' (included)' : ''), { price: money(p.tax_cents - serviceTax) });
+      // The server's GST total already includes the tax on service.
+      const rate = p.tax_rate_percent ? ` (${p.tax_rate_percent}%)` : '';
+      row('GST' + rate + (p.tax_included ? ' (included)' : ''), { price: money(p.tax_cents) });
     }
     if (p.service_charge_cents) {
-      row(`Service charge, ${p.service_charge_percent}%`, { price: money(p.service_charge_cents) });
+      const rate = p.service_charge_percent ? ` (${p.service_charge_percent}%)` : '';
+      row('Service Charge' + rate, { price: money(p.service_charge_cents) });
     }
     if (p.tip_cents) row('Tip', { price: money(p.tip_cents) });
     rule();

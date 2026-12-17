@@ -2941,6 +2941,15 @@ export class ApiService {
     return this.http.post(`${this.apiUrl}/orders/staff`, order);
   }
 
+  checkoutSeparateStaffOrder(order: StaffOrderCreate & {
+    checkout_id: string;
+    qr_order_id: number;
+    payment_method: 'cash' | 'card_terminal';
+    expected_total_cents: number;
+  }): Observable<{ status: 'paid'; order_id: number }> {
+    return this.http.post<{ status: 'paid'; order_id: number }>(`${this.apiUrl}/orders/staff/checkout`, order);
+  }
+
   getCurrentOrder(
     tableToken: string,
     sessionId?: string,

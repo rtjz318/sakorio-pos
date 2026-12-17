@@ -1004,7 +1004,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       <strong>Use terminal</strong>
                       <small>Machine confirmed</small>
                   </button>
-                  @if (hitPayConfigured() && !payableLiveBillOrder()?.counter_payment_requested) {
+                  @if (hitPayConfigured() && !separateStaffCart() && !payableLiveBillOrder()?.counter_payment_requested) {
                     <button
                       type="button"
                       class="mode-card"
@@ -1278,7 +1278,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     {{ 'MENU.CART' | translate }} <span>{{ cartItemCount() }}</span>
                   </button>
                   <button type="button" [class.active]="posDrawerView() === 'checkout'" [attr.aria-pressed]="posDrawerView() === 'checkout'" (click)="setPosDrawerView('checkout')">
-                    Bill / Pay <span class="pos-service-tab-amount">{{ checkoutSummaryTotalCopy() }}</span>
+                    Bill / Pay <span class="pos-service-tab-amount">{{ pendingPhoneBill() && !hasCheckoutWork() ? 'QR pending' : checkoutSummaryTotalCopy() }}</span>
                   </button>
                   <button type="button" [class.active]="posDrawerView() === 'orders'" [attr.aria-pressed]="posDrawerView() === 'orders'" (click)="setPosDrawerView('orders')">
                     Orders <span>{{ posCurrentSessionOrders().length }}</span>
@@ -1381,6 +1381,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         }
                       </div>
 
+                      @if (separateStaffCart()) {
+                        <small>Separate sale · QR #{{ pendingPhoneBill()?.id }} not included</small>
+                      }
                       @if (cartLines().length === 0) {
                         @if (payableLiveBillOrder(); as liveBill) {
                           <div class="pos-service-live-bill">
@@ -1483,6 +1486,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         <h3>{{ hasCheckoutWork() ? 'Collect payment' : checkoutIntroTitle() }}</h3>
                         <p>{{ hasCheckoutWork() ? settlementSummaryCaption() : checkoutIntroCopy() }}</p>
                       </div>
+                      @if (hasCheckoutWork()) {
                       <div class="pos-service-total-card">
                         <span>Bill breakdown</span>
                         <div class="pos-service-bill-breakdown" aria-label="Bill total breakdown">
@@ -1518,6 +1522,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <small>Estimate until the new items are saved to the bill</small>
                         }
                       </div>
+                      }
                     </div>
 
                     @if (lastCheckoutOutcome() && !hasCheckoutWork()) {
@@ -1609,7 +1614,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <strong>Use terminal</strong>
                           <small>Machine confirmed</small>
                         </button>
-                        @if (hitPayConfigured() && !payableLiveBillOrder()?.counter_payment_requested) {
+                        @if (hitPayConfigured() && !separateStaffCart() && !payableLiveBillOrder()?.counter_payment_requested) {
                           <button
                             type="button"
                             class="mode-card"
@@ -6522,8 +6527,18 @@ export class CashierPosComponent {
     if (!table) return null;
     return this.tableCurrentOrder(table);
   });
+  private isPendingPhoneBill(order: Order): boolean {
+    return !!order.payment_before_prep && !!order.requires_hitpay && !order.staff_terminal_checkout
+      && !this.isPaid(order) && !this.isCancelledOrder(order);
+  }
+  pendingPhoneBill = computed(() => {
+    const order = this.selectedLiveBillOrder();
+    return order && this.isPendingPhoneBill(order) ? order : null;
+  });
+  separateStaffCart = computed(() => !!this.pendingPhoneBill() && this.cartItemCount() > 0);
   payableLiveBillOrder = computed(() => {
     const order = this.selectedLiveBillOrder();
+    if (this.pendingPhoneBill() && (this.separateStaffCart() || this.lastCheckoutOutcome())) return null;
     if (!order || this.isPaid(order) || this.isCancelledOrder(order)) {
       return null;
     }
@@ -6686,7 +6701,7 @@ export class CashierPosComponent {
     if (this.payableLiveBillOrder()?.staff_terminal_checkout) return 'card_terminal';
     if (this.billUsesHitPayOnly()) return 'hitpay';
     const mode = this.selectedSettlementMode();
-    if (mode === 'hitpay' && (!this.hitPayConfigured() || this.payableLiveBillOrder()?.counter_payment_requested)) {
+    if (mode === 'hitpay' && (this.separateStaffCart() || !this.hitPayConfigured() || this.payableLiveBillOrder()?.counter_payment_requested)) {
       return 'card_terminal';
     }
     return mode;
@@ -6816,7 +6831,9 @@ export class CashierPosComponent {
       return '';
     }
 
-    return `${outcome.tableName} bill #${outcome.orderId} is complete.`;
+    const phone = this.pendingPhoneBill();
+    return `${outcome.tableName} bill #${outcome.orderId} is complete.` +
+      (phone ? ` QR #${phone.id} is still unpaid.` : '');
   }
 
   queueOrderActionCopy(order: Order): string {
@@ -7308,7 +7325,7 @@ export class CashierPosComponent {
   private restoreParkedCart(table: CanvasTable): void {
     if (table.id == null || this.cartLines().length || this.processingCheckout()) return;
     const order = this.tableCurrentOrder(table);
-    if (order && !this.isPaid(order) && (order.payment_before_prep || order.online_checkout_started)) return;
+    if (order && !this.isPaid(order) && !this.isPendingPhoneBill(order) && (order.payment_before_prep || order.online_checkout_started)) return;
     const tableId = table.id;
     const draft = this.parkedCarts()[tableId];
     if (!draft) return;
@@ -7320,6 +7337,7 @@ export class CashierPosComponent {
 
   setPosDrawerView(view: PosDrawerView): void {
     if (view !== this.posDrawerView()) this.error.set(null);
+    if (view === 'checkout' && this.pendingPhoneBill()) this.dismissCheckoutOutcome();
     if (view === 'menu' && this.paidTableNeedsClose(this.effectiveCheckoutTable())) {
       const tableName = this.effectiveCheckoutTable()?.name || 'This table';
       this.notice.set(`${tableName} is already paid. Close and reset the table before adding another round.`);
@@ -7500,6 +7518,7 @@ export class CashierPosComponent {
 
   checkoutIntroCopy(): string {
     const table = this.effectiveCheckoutTable();
+    if (this.pendingPhoneBill() && this.lastCheckoutOutcome()) return 'Separate staff sale';
     if (this.hasPayableLiveBill()) {
       return 'Add items or collect payment.';
     }
@@ -7561,6 +7580,7 @@ export class CashierPosComponent {
   }
 
   settlementSummaryCaption(): string {
+    if (this.separateStaffCart()) return `New items only · unpaid QR #${this.pendingPhoneBill()?.id} not included.`;
     if (this.hasPayableLiveBill() && this.cartItemCount() > 0) {
       return 'Settle the live bill with the new items together.';
     }
@@ -8221,7 +8241,7 @@ export class CashierPosComponent {
     const table = this.cartTargetTable();
     const outstandingBill = this.payableLiveBillOrder();
     return !!table && !this.paidTableNeedsClose(table) &&
-      !outstandingBill?.online_checkout_started && !outstandingBill?.payment_before_prep;
+      (!!this.pendingPhoneBill() || (!outstandingBill?.online_checkout_started && !outstandingBill?.payment_before_prep));
   }
 
   updateLineNotes(lineKey: string, notes: string): void {
@@ -8337,6 +8357,7 @@ export class CashierPosComponent {
     const liveBill = this.payableLiveBillOrder();
     const hasCartLines = this.cartLines().length > 0;
     const checkoutAmountCents = this.checkoutAmountCents();
+    const separateFrom = this.separateStaffCart() ? this.pendingPhoneBill() : null;
     const terminalFallback = mode === 'card_terminal' && !!liveBill?.staff_terminal_checkout;
     if (liveBill?.requires_hitpay && mode !== 'hitpay' && !terminalFallback) {
       this.error.set('This QR order must be paid through HitPay.');
@@ -8384,6 +8405,32 @@ export class CashierPosComponent {
           notes: handoffPrefill?.note?.trim() || undefined,
         };
 
+        if (separateFrom) {
+          if (mode !== 'cash' && mode !== 'card_terminal') {
+            hitPayCheckoutWindow?.close();
+            this.error.set('Use cash or terminal for this separate sale.');
+            return;
+          }
+          const request = this.api.checkoutSeparateStaffOrder({
+            ...payload, table_id: tableId, qr_order_id: separateFrom.id,
+            checkout_id: crypto.randomUUID(), payment_method: mode, expected_total_cents: checkoutAmountCents,
+          }).pipe(timeout(20000));
+          // Reuse the same checkout ID if the server committed but its reply was lost.
+          const sale = await firstValueFrom(request).catch(async err => {
+            if (err.status !== 0 && !(err.status >= 500) && err.name !== 'TimeoutError') throw err;
+            return firstValueFrom(request).catch(() => null);
+          });
+          this.clearCart();
+          if (!sale || sale.status !== 'paid' || !sale.order_id) {
+            this.error.set(`Check Receipts for ${table.name} before collecting again. The separate payment could not be verified.`);
+          } else if (this.isViewingTable(tableId)) {
+            this.lastCheckoutOutcome.set({ mode, tableName: table.name, orderId: sale.order_id, amountCents: checkoutAmountCents });
+          } else {
+            this.notice.set(`${table.name} · bill #${sale.order_id} paid separately.`);
+          }
+          await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+          return;
+        }
         const orderResponse = await firstValueFrom(
           this.api.createStaffOrder({
             table_id: tableId,
@@ -8988,6 +9035,11 @@ export class CashierPosComponent {
     this.restoreParkedCart(table);
     const linkedOrder = this.tableCurrentOrder(table);
 
+    if (linkedOrder && this.isPendingPhoneBill(linkedOrder)) {
+      this.notice.set(`QR #${linkedOrder.id} is unpaid. New items will be billed separately.`);
+      this.scrollToCatalog();
+      return;
+    }
     if (linkedOrder && !this.isPaid(linkedOrder) && (linkedOrder.online_checkout_started || linkedOrder.requires_hitpay)) {
       this.scrollToPaymentDock();
       return;
@@ -9023,6 +9075,10 @@ export class CashierPosComponent {
 
   continueOrderInPos(order: Order): void {
     this.tableWorkspaceOpen.set(true);
+    if (this.isPendingPhoneBill(order) && this.separateStaffCart()) {
+      this.error.set('This QR bill is separate. Finish or clear the new cart to open it.');
+      return;
+    }
     this.dismissCheckoutOutcome();
     this.selectOrder(order);
 

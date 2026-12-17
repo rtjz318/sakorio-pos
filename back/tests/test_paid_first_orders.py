@@ -532,6 +532,46 @@ class TestPaidFirstOrders(PgClientTestCase):
             create.assert_called_once()
         self.assertEqual(self._all_print_jobs(order_id), [])
 
+    def test_tablet_checkout_keeps_pending_phone_link_and_releases_each_order_once(self):
+        phone = self._draft()
+        with patch.object(main, "_hitpay_create_payment_request", return_value={"id": "req-paid-first", "url": HOSTED_URL}):
+            self.assertEqual(self._checkout(phone).status_code, 200)
+        body = dict(table_id=self.table_id, qr_order_id=phone, payment_method="card_terminal",
+                    checkout_id=str(uuid4()), expected_total_cents=1280,
+                    items=[{"product_id": self.product_id, "quantity": 1}])
+
+        def checkout(**changes):
+            return self.client.post("/orders/staff/checkout", json={**body, **changes}, headers=self.headers)
+
+        for changes in ({"expected_total_cents": 3840}, {"qr_order_id": phone + 1}):
+            self.assertEqual(checkout(**changes).status_code, 409)
+            self.session.rollback()
+            self.assertEqual(len(self.session.exec(select(models.Order).where(models.Order.table_id == self.table_id)).all()), 1)
+        for method in ("card_terminal", "cash"):
+            body.update(payment_method=method, checkout_id=str(uuid4()))
+            sale = checkout()
+            self.assertEqual(sale.status_code, 200, sale.text)
+            ticket = sale.json()["order_id"]
+            self.assertNotEqual(ticket, phone)
+            self.assertEqual(checkout().json()["order_id"], ticket)
+            self.assertEqual(checkout(expected_total_cents=100).status_code, 409)
+            self.assertEqual(len(self._prep_jobs(ticket)), 1)
+            self.assertEqual(len(self._all_print_jobs(ticket)), 3)
+            self.assertIn(ticket, self._kitchen_ids())
+        self.assertEqual(self._all_print_jobs(phone), [])
+        self.assertNotIn(phone, self._kitchen_ids())
+        current = self.client.get(f"/menu/{self.token}/order", params={"qr_access": self.qr}).json()["order"]
+        self.assertEqual(current["id"], phone)
+        self.assertEqual(current["items"][0]["quantity"], 2)
+        self.assertEqual(self._checkout(phone).json()["checkout_url"], HOSTED_URL)
+        self.assertEqual(self._take_cash(phone).status_code, 409)
+        self.assertEqual(self.client.post(f"/tables/{self.table_id}/close", headers=self.headers).status_code, 409)
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=self._provider_payment(phone)):
+            self.assertEqual(self._confirm(phone).status_code, 200)
+            self.assertEqual(self._confirm(phone).status_code, 200)
+        self.assertEqual(len(self._prep_jobs(phone)), 2)
+        self._assert_paid_copies(phone, "hitpay")
+
     def test_mor_d03_verified_capture_and_webhook_replay(self):
         order_id = self._draft()
         checkout = {"id": "req-paid-first", "url": HOSTED_URL}

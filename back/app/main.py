@@ -9570,7 +9570,10 @@ def _guard_frozen_paid_first_order(order: models.Order) -> None:
         raise HTTPException(status_code=409, detail="This order is locked for payment. Reconcile it before editing.")
 
 
-def _release_paid_first_order(session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None) -> None:
+def _release_paid_first_order(
+    session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None,
+    *, alongside_qr_id: int | None = None,
+) -> None:
     """Called under the order row lock, in the same transaction as settlement."""
     if not _awaiting_prep_release(order):
         return
@@ -9582,7 +9585,7 @@ def _release_paid_first_order(session: Session, tenant: models.Tenant, order: mo
     if (
         not order.paid_at or order.deleted_at or not table or not table.is_active
         or order.table_id != table.id or order.tenant_id != table.tenant_id
-        or table.active_order_id != order.id
+        or table.active_order_id != (alongside_qr_id if alongside_qr_id is not None else order.id)
     ):
         raise HTTPException(status_code=409, detail="Payment needs reconciliation; this table round is no longer active.")
     items = [i for i in order.items if _order_item_is_active(i)]
@@ -13953,9 +13956,11 @@ def create_order(
 
 def _create_table_order(
     table_token: str, order_data: models.OrderCreate, session: Session, *, from_staff_pos: bool,
+    separate_sale: tuple[models.SeparateStaffCheckout, models.User] | None = None,
 ) -> dict:
     table = session.exec(
         select(models.Table).where(models.Table.token == table_token).with_for_update()
+        .execution_options(populate_existing=True)
     ).first()
 
     if not table:
@@ -14021,7 +14026,28 @@ def _create_table_order(
     # Order is created when table is activated only as a slot; we create it on first item add.
     # If no active order yet, we will create one below (requires at least one item).
     idempotency_key = (order_data.idempotency_key or "").strip()[:128] or None
-    if paid_first and idempotency_key:
+    if separate_sale:
+        checkout, cashier = separate_sale
+        if not from_staff_pos or not paid_first or cashier.tenant_id != table.tenant_id:
+            raise HTTPException(409, "Separate checkout is not available for this table.")
+        # Serialize retries under the table lock. Bind the key to the exact basket and tender.
+        prefix = f"pos:{checkout.checkout_id}:"
+        digest = hashlib.sha256(checkout.model_dump_json().encode()).hexdigest()
+        idempotency_key = prefix + digest
+        previous = session.exec(select(models.Order).where(
+            models.Order.tenant_id == table.tenant_id, models.Order.table_id == table.id,
+            models.Order.last_submission_key.startswith(prefix),
+        )).first()
+        if previous:
+            if (previous.last_submission_key != idempotency_key or not previous.paid_at
+                    or previous.paid_by_user_id != cashier.id or not _is_order_in_current_table_session(previous, table)):
+                raise HTTPException(409, "Checkout changed. Check Receipts before collecting again.")
+            return {"status": "paid", "order_id": previous.id, "duplicate": True}
+        if table.active_order_id != checkout.qr_order_id:
+            raise HTTPException(409, "Table order changed. Refresh the table before continuing.")
+    elif idempotency_key and idempotency_key.startswith("pos:"):
+        raise HTTPException(400, "Invalid submission key.")
+    elif paid_first and idempotency_key:
         previous = session.exec(select(models.Order).where(
             models.Order.tenant_id == table.tenant_id,
             models.Order.table_id == table.id,
@@ -14039,6 +14065,13 @@ def _create_table_order(
     order = None
     if table.active_order_id:
         order = session.get(models.Order, table.active_order_id, with_for_update=True, populate_existing=True)
+        if separate_sale:
+            if (not order or order.table_id != table.id or order.tenant_id != table.tenant_id
+                    or not order.payment_before_prep or not order.requires_hitpay
+                    or order.staff_terminal_checkout or order.deleted_at or order.status == models.OrderStatus.cancelled):
+                raise HTTPException(409, "The QR order changed. Refresh the table before continuing.")
+            # Keep the guest's link and active order intact, even if HitPay just confirmed it.
+            order = None
         if order and idempotency_key and order.last_submission_key == idempotency_key:
             return JSONResponse(content={
                 "status": "duplicate_ignored",
@@ -14084,9 +14117,10 @@ def _create_table_order(
         snapshot_order_billing_rules(new_order, tenant)
         session.add(new_order)
         session.flush()
-        table.active_order_id = new_order.id
-        session.add(table)
-        session.flush()
+        if not separate_sale:
+            table.active_order_id = new_order.id
+            session.add(table)
+            session.flush()
         order = new_order
         is_new_order = True
     else:
@@ -14449,6 +14483,15 @@ def _create_table_order(
         order.last_submission_at = datetime.now(timezone.utc)
         session.add(order)
 
+    if separate_sale:
+        # No standalone unpaid staff draft: settlement, kitchen slips and both copies
+        # commit together or the whole new ticket rolls back.
+        session.flush()
+        session.refresh(order)
+        return _record_manual_payment(session, order, cashier, models.OrderMarkPaid(
+            payment_method=checkout.payment_method, expected_total_cents=checkout.expected_total_cents,
+        ), alongside_qr_id=checkout.qr_order_id)
+
     if not order.payment_before_prep:
         enqueue_kitchen_receipts(session, tenant=tenant, table=table, order=order, lines=print_lines)
     
@@ -14484,6 +14527,23 @@ def _create_table_order(
         "payment_request_withdrawn": payment_request_withdrawn,
         "payment_before_prep": order.payment_before_prep,
     })
+
+
+@app.post("/orders/staff/checkout")
+def checkout_separate_staff_sale(
+    checkout: models.SeparateStaffCheckout,
+    current_user: Annotated[models.User, Depends(require_permission(
+        Permission.TABLE_ACTIVATE, Permission.ORDER_READ, Permission.ORDER_MARK_PAID,
+    ))],
+    session: Session = Depends(get_session),
+) -> dict:
+    table = session.get(models.Table, checkout.table_id)
+    if not table or table.tenant_id != current_user.tenant_id:
+        raise HTTPException(404, "Table not found")
+    return _create_table_order(table.token, models.OrderCreate(
+        items=checkout.items, notes=checkout.notes, customer_name=checkout.customer_name,
+        staff_access=_sign_staff_menu_token(table.token),
+    ), session, from_staff_pos=True, separate_sale=(checkout, current_user))
 
 
 @app.post("/orders/staff")
@@ -15359,6 +15419,14 @@ def mark_order_paid(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    return _record_manual_payment(session, order, current_user, payment_data)
+
+
+def _record_manual_payment(
+    session: Session, order: models.Order, current_user: models.User, payment_data: models.OrderMarkPaid,
+    *, alongside_qr_id: int | None = None,
+) -> dict:
+    order_id = order.id
     if order.deleted_at is not None:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.status == models.OrderStatus.paid or order.paid_at:
@@ -15402,7 +15470,7 @@ def mark_order_paid(
         snapshot_refund_basis(order, tenant, order.items)
     session.add(order)
     table = session.get(models.Table, order.table_id) if order.table_id else None
-    _release_paid_first_order(session, tenant, order, table)
+    _release_paid_first_order(session, tenant, order, table, alongside_qr_id=alongside_qr_id)
     enqueue_customer_receipt(
         session,
         tenant=tenant,

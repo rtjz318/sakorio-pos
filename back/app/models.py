@@ -1470,6 +1470,13 @@ class StaffOrderCreate(SQLModel):
     longitude: float | None = None
 
 
+class SeparateStaffCheckout(StaffOrderCreate):
+    qr_order_id: int
+    checkout_id: UUID
+    payment_method: str
+    expected_total_cents: int
+
+
 class OrderStatusUpdate(SQLModel):
     status: OrderStatus
 

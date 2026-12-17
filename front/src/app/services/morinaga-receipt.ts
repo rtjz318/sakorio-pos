@@ -57,7 +57,7 @@ function loadLogo(name?: string): Promise<HTMLImageElement | null> | null {
 }
 
 type Draw = (ctx: CanvasRenderingContext2D) => void;
-type Style = { size?: number; bold?: boolean; center?: boolean; price?: string };
+type Style = { size?: number; bold?: boolean; center?: boolean; price?: string; fit?: boolean };
 
 function customizationRows(summary?: string | null): string[] {
   // Product questions are separated by middle dots. Only the toppings answer
@@ -116,22 +116,24 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
     draw.push(c => c.fillRect(MARGIN, top, INNER, 2));
     y += 15;
   }
-  function row(text: string, { size = 21, bold, center, price }: Style = {}) {
+  function row(text: string, { size = 21, bold, center, price, fit }: Style = {}) {
     const font = `${bold ? 700 : 500} ${size}px Arial, sans-serif`;
     ctx.font = font;
     const width = INNER - (price ? Math.ceil(ctx.measureText(price).width) + 14 : 0);
+    // Allow modest horizontal compression without reducing the chef's reading height.
     const lines: string[] = [];
     let line = '';
+    const wrapWidth = fit ? width * 1.35 : width;
     for (const word of text.trim().split(/\s+/)) {
       const next = line ? line + ' ' + word : word;
-      if (ctx.measureText(next).width <= width) {
+      if (ctx.measureText(next).width <= wrapWidth) {
         line = next;
         continue;
       }
       if (line) lines.push(line);
       line = '';
       for (const char of word) {
-        if (line && ctx.measureText(line + char).width > width) {
+        if (line && ctx.measureText(line + char).width > wrapWidth) {
           lines.push(line);
           line = '';
         }
@@ -144,7 +146,7 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
       draw.push(c => {
         c.font = font;
         c.textAlign = center ? 'center' : 'left';
-        c.fillText(label, center ? WIDTH / 2 : MARGIN, baseline);
+        c.fillText(label, center ? WIDTH / 2 : MARGIN, baseline, fit ? width : undefined);
         if (!i && price) {
           c.textAlign = 'right';
           c.fillText(price, WIDTH - MARGIN, baseline);
@@ -203,8 +205,13 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
       row([name, jp].filter(Boolean).join(' '), { price: money(item.line_total_cents) });
       row(`${qty} x ${money(item.unit_price_cents ?? (item.line_total_cents || 0) / qty)}`, { size: 19 });
     } else {
-      row(`${qty} x ${name}`, KITCHEN_TEXT);
-      row(jp, KITCHEN_TEXT);
+      const kotteri = jp && /^(.*\bKotteri Collagen) (Ramen)$/i.exec(name.trim());
+      if (kotteri) {
+        row(`${qty} x ${kotteri[1]}`, { ...KITCHEN_TEXT, fit: true });
+        row(`${kotteri[2]} ${jp}`, { ...KITCHEN_TEXT, fit: true });
+      } else {
+        row(`${qty} x ${name} ${jp}`, KITCHEN_TEXT);
+      }
       if (item.customization || item.modifiers || item.notes) y += 9;
     }
     for (const detail of [...customizationRows(item.customization), item.modifiers, item.notes]) {

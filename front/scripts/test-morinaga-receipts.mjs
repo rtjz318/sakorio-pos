@@ -52,7 +52,7 @@ try {
       // The renderer repeats the draw list for each clipped raster strip.
       // Capture the first pass only so duplicate receipt rows remain detectable.
       if (this.getTransform().f === 0) {
-        if (this.measureText(text).width > 494) throw Error('Receipt overflow: ' + text);
+        if (Math.min(this.measureText(text).width, args[2] ?? Infinity) > 494) throw Error('Receipt overflow: ' + text);
         if (labels[0]?.startsWith('***') && labels.includes('Table QR') && !this.font.includes('41px')) {
           throw Error('Small kitchen item or instruction: ' + text);
         }
@@ -83,9 +83,18 @@ try {
     ]) {
       labels.length = 0;
       await renderMorinagaReceipt({ ...jobs[0], items: [{ name, quantity: 1 }] });
-      if (!labels.includes('*** Ramen & Tsukemen ***') || !labels.includes(jp)) {
+      if (!labels.includes('*** Ramen & Tsukemen ***') || !labels.some(line => line.includes(jp))) {
         throw Error('Missing noodle station or translation: ' + name);
       }
+    }
+    for (const [title, jp] of [
+      ['R3 Kotteri Collagen', 'こってり拉麺'],
+      ['R6 Special KOTTERI Collagen', '特製こってり拉麺'],
+    ]) {
+      labels.length = 0;
+      await renderMorinagaReceipt({ ...jobs[0], items: [{ name: title + ' Ramen', quantity: 1 }] });
+      assertRow('1 x ' + title);
+      assertRow('Ramen ' + jp);
     }
     for (const job of jobs) {
       labels.length = 0;
@@ -130,7 +139,7 @@ try {
     assert.match(slip, /1 x /);
     assert.doesNotMatch(slip, /Subtotal|S\$/);
   });
-  assert.match(results[0], /こってり拉麺/);
+  assert.match(results[0], /^1 x R3 KOTTERI Collagen\nRamen こってり拉麺$/m);
   for (const index of [0, 1, 5, 6, 7]) {
     assert.match(results[index], /^Noodle size: Large\nAdditional toppings:\n\+ Boiled seasoned egg\n\+ Spring onion$/m);
   }

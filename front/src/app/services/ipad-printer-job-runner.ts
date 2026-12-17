@@ -28,7 +28,8 @@ export async function runIpadPrintJob(
 ): Promise<IpadPrintJobResult> {
   let byteLength = 0;
   try {
-    const bytes = job.payload?.print_profile === 'morinaga-v1'
+    const profile = job.payload?.print_profile;
+    const bytes = profile === 'morinaga-v1' || profile === 'morinaga-unpaid-v1'
       ? await (await import('./morinaga-receipt')).renderMorinagaReceipt(job.payload)
       : renderEscposReceipt(job.payload || {});
     byteLength = bytes.length;

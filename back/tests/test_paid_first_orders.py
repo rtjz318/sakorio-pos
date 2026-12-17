@@ -341,6 +341,12 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert self.client.post(lease, headers=auth[0]).json() == []
         bill, = self.client.post(lease, headers=auth[1]).json()
         assert bill["order_id"] == counter_id and bill["payload"]["receipt_type"] == "UNPAID BILL"
+        payload = bill["payload"]
+        assert payload["print_profile"] == "morinaga-unpaid-v1"
+        assert payload["order_number"] == f"#{tenant.id}-{counter_id}"
+        assert payload["order_source"] == "Table QR" and payload["payment_method"] is None
+        assert payload["total_cents"] == 2560 and payload["items"][0]["unit_price_cents"] == 1280
+        assert {"address", "registration", "phone", "logo_filename", "tax_rate_percent"} <= payload.keys()
         assert self.client.post(f"/printer-agent/jobs/{bill['id']}/complete", headers=auth[1],
                                 json={"lease_token": bill["lease_token"]}).status_code == 200
         assert self._request_counter_payment(counter_id).status_code == 200

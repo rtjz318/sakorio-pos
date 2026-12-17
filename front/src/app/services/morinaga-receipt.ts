@@ -6,6 +6,7 @@ const WIDTH = 512;
 const MARGIN = 9;
 const INNER = WIDTH - MARGIN * 2;
 const STRIP = 128;
+const KITCHEN_TEXT = { size: 41, bold: true };
 const japanese: Record<string, string> = {
   A1: 'キムチ', A2: 'たこわさ', A3: '鰊の麹漬け', A4: 'イカの塩辛',
   A5: 'チャンジャ', A6: '梅水晶', A7: 'さっぱり生姜風味きゅうり和え', A8: '柚子大根漬物',
@@ -152,18 +153,24 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
       y += Math.ceil(size * 1.29);
     });
   }
-  const bill = p.receipt_type === 'CUSTOMER RECEIPT';
+  const unpaid = p.receipt_type === 'UNPAID BILL';
+  const bill = unpaid || p.receipt_type === 'CUSTOMER RECEIPT';
   const table = (p.table_name || 'Counter').replace(/^table\s+/i, '').toUpperCase();
   const number = p.order_number || '#' + p.order_id;
   const stamp = localTime(p.submitted_at);
   const money = (cents = 0) => (p.currency_code && p.currency_code !== 'SGD' ? p.currency_code + ' ' : 'S$') +
     (cents / 100).toFixed(2);
   if (bill) {
+    if (unpaid) {
+      row('(UNPAID)', { center: true, bold: true, size: 41 });
+      rule();
+    }
     const logo = await loadLogo(p.logo_filename);
     if (logo) {
       const scale = Math.min(150 / logo.naturalWidth, 115 / logo.naturalHeight);
       const w = logo.naturalWidth * scale, h = logo.naturalHeight * scale;
-      draw.push(c => c.drawImage(logo, (WIDTH - w) / 2, 12, w, h));
+      const top = y;
+      draw.push(c => c.drawImage(logo, (WIDTH - w) / 2, top, w, h));
       y += Math.ceil(h) + 6;
     }
     row((p.tenant_name || '').toUpperCase(), { center: true, bold: true, size: 23 });
@@ -172,7 +179,7 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
     row('Quattro - 21 Pte. Ltd.', { center: true });
     row(p.registration || '202002300E', { center: true });
     y += 8;
-    row(p.station_name || 'Customer Copy', { center: true, bold: true, size: 25 });
+    if (!unpaid) row(p.station_name || 'Customer Copy', { center: true, bold: true, size: 25 });
     y += 9;
     row(`Order: TABLE ${table}    ${number}`, { bold: true });
     row(`POS: ${p.order_source || 'Sakorio'}`);
@@ -182,7 +189,7 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
       ? 'Ramen & Tsukemen' : (p.station_name || 'Kitchen').replace(/\s*[—–-]\s*Printer \d+$/i, '');
     row(`*** ${station} ***`, { center: true, bold: true, size: 24 });
     row(number, { center: true, bold: true, size: 42 });
-    row(`TABLE ${table}`, { center: true, bold: true, size: 41 });
+    row(`TABLE ${table}`, { ...KITCHEN_TEXT, center: true });
     y += 21;
     row(stamp, { size: 24 });
     row(p.order_source || 'Sakorio POS', { bold: true });
@@ -196,15 +203,16 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
       row([name, jp].filter(Boolean).join(' '), { price: money(item.line_total_cents) });
       row(`${qty} x ${money(item.unit_price_cents ?? (item.line_total_cents || 0) / qty)}`, { size: 19 });
     } else {
-      row(`${qty} x ${name}`, { bold: true, size: 28 });
-      row(jp, { bold: true, size: 26 });
+      row(`${qty} x ${name}`, KITCHEN_TEXT);
+      row(jp, KITCHEN_TEXT);
+      if (item.customization || item.modifiers || item.notes) y += 9;
     }
     for (const detail of [...customizationRows(item.customization), item.modifiers, item.notes]) {
-      if (detail) row(detail, { bold: !bill, size: bill ? 19 : 23 });
+      if (detail) row(detail, bill ? { size: 19 } : KITCHEN_TEXT);
     }
     if (bill) y += 10;
   }
-  if (!bill && p.order_notes) row('Note: ' + p.order_notes, { bold: true, size: 23 });
+  if (!bill && p.order_notes) row('Note: ' + p.order_notes, KITCHEN_TEXT);
   rule();
   if (bill) {
     row('Subtotal', { bold: true, price: money(p.subtotal_cents) });
@@ -219,8 +227,8 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
     }
     if (p.tip_cents) row('Tip', { price: money(p.tip_cents) });
     rule();
-    row('Total', { bold: true, size: 30, price: money(p.total_cents) });
-    row((p.payment_method || 'Paid').replace(/_/g, ' ').toUpperCase(), { price: money(p.total_cents) });
+    row(unpaid ? 'Amount due' : 'Total', { bold: true, size: 30, price: money(p.total_cents) });
+    if (!unpaid) row((p.payment_method || 'Paid').replace(/_/g, ' ').toUpperCase(), { price: money(p.total_cents) });
     rule();
     row(stamp, { center: true, size: 19 });
     if (p.phone) row('Tel: ' + p.phone, { center: true, size: 19 });

@@ -21,8 +21,8 @@ try {
   await page.addScriptTag({ content: stripTypeScriptTypes(source).replaceAll('export async function', 'async function') });
   const results = await page.evaluate(async (logo) => {
     const base = {
-      tenant_name: 'Morinaga Ramen Izakaya', table_name: 'T1', order_number: '#3-143',
-      order_source: 'Staff POS', submitted_at: '2026-12-14T07:02:00Z',
+      tenant_name: 'Morinaga Ramen Izakaya', table_name: 'C1', order_number: '#3-143',
+      order_source: 'Table QR', submitted_at: '2026-12-14T11:02:00Z',
       address: '150 Orchard Road, #04-21 Orchard Plaza, Singapore 238841', phone: '+65 9145 1636',
       logo_filename: logo, currency_code: 'SGD', payment_method: 'terminal',
       subtotal_cents: 4960, service_charge_percent: 10, service_charge_cents: 496,
@@ -34,15 +34,16 @@ try {
         unit_price_cents: 1780, line_total_cents: 3560 },
       { quantity: 2, name: 'C1 Deep Fried Chicken (Karaage)', customization: 'Portion: 2 pcs',
         unit_price_cents: 600, line_total_cents: 1200 },
-      { quantity: 1, name: 'Green Tea', customization: 'Cold', unit_price_cents: 200, line_total_cents: 200 },
+      { quantity: 1, name: 'Water', unit_price_cents: 200, line_total_cents: 200 },
     ];
     const jobs = [
       ...items.flatMap(item => Array.from({ length: item.quantity }, () => ({
-        ...base, receipt_type: 'KITCHEN', station_name: 'Other Food & Drinks — Printer 2',
+        ...base, receipt_type: 'KITCHEN', station_name: 'Other Food & Drinks — Printer 1',
         items: [{ ...item, quantity: 1 }],
       }))),
       ...['Restaurant Copy', 'Customer Copy'].map(station_name =>
         ({ ...base, station_name, receipt_type: 'CUSTOMER RECEIPT', items })),
+      { ...base, receipt_type: 'UNPAID BILL', station_name: 'AMOUNT DUE: SGD 59.47', items, payment_method: null },
     ];
     document.body.style.cssText = 'background:#ddd;display:grid;grid-template-columns:512px 512px;gap:12px;width:1036px';
     const labels = [];
@@ -50,7 +51,13 @@ try {
     CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
       // The renderer repeats the draw list for each clipped raster strip.
       // Capture the first pass only so duplicate receipt rows remain detectable.
-      if (this.getTransform().f === 0) labels.push(text);
+      if (this.getTransform().f === 0) {
+        if (this.measureText(text).width > 494) throw Error('Receipt overflow: ' + text);
+        if (labels[0]?.startsWith('***') && labels.includes('Table QR') && !this.font.includes('41px')) {
+          throw Error('Small kitchen item or instruction: ' + text);
+        }
+        labels.push(text);
+      }
       return original.call(this, text, ...args);
     };
     const outputs = [];
@@ -116,23 +123,27 @@ try {
     }
     return outputs;
   }, process.env.RECEIPT_LOGO || null);
-  assert.equal(results.length, 7);
+  assert.equal(results.length, 8); // Seven paid-order cuts, plus a separate unpaid preview.
   results.slice(0, 5).forEach(slip => {
-    assert.match(slip, /TABLE T1/);
+    assert.match(slip, /TABLE C1/);
     assert.match(slip, /#3-143/);
     assert.match(slip, /1 x /);
     assert.doesNotMatch(slip, /Subtotal|S\$/);
   });
   assert.match(results[0], /こってり拉麺/);
-  for (const index of [0, 1, 5, 6]) {
+  for (const index of [0, 1, 5, 6, 7]) {
     assert.match(results[index], /^Noodle size: Large\nAdditional toppings:\n\+ Boiled seasoned egg\n\+ Spring onion$/m);
   }
   assert.match(results[2], /Portion: 2 pcs/);
-  assert.match(results[4], /Cold/);
+  assert.match(results[4], /Water/);
   assert.match(results[5], /Restaurant Copy/);
   assert.match(results[6], /Customer Copy/);
   assert.equal(results[5].replace('Restaurant Copy', 'Customer Copy'), results[6]);
-  for (const bill of results.slice(5)) {
+  assert.match(results[7], /^\(UNPAID\)\nMORINAGA RAMEN IZAKAYA/);
+  assert.doesNotMatch(results[7], /Copy|TERMINAL|^PAID|AMOUNT DUE: SGD/m);
+  assert.equal(results[7].replace('(UNPAID)\n', '').replace('Amount due', 'Total'),
+    results[6].replace('Customer Copy\n', '').replace('TERMINAL\nS$59.47\n', ''));
+  for (const bill of results.slice(5, 7)) {
     assert.match(bill, /^Subtotal\nS\$49\.60\nGST \(9%\)\nS\$4\.91\nService Charge \(10%\)\nS\$4\.96\nTotal\nS\$59\.47$/m);
     assert.equal(bill.match(/^GST/gm)?.length, 1);
     assert.equal(bill.match(/^Service Charge/gim)?.length, 1);
@@ -147,7 +158,11 @@ try {
     const slip = await page.$('canvas');
     await slip.screenshot({ path: process.env.RAMEN_PREVIEW });
   }
-  console.log('PASS: 5 individual kitchen slips, 2 identical itemised bills, 7 separate cuts.');
+  if (process.env.UNPAID_PREVIEW) {
+    const bills = await page.$$('canvas');
+    await bills[7].screenshot({ path: process.env.UNPAID_PREVIEW });
+  }
+  console.log('PASS: 5 large kitchen slips + 2 paid copies; separate itemised unpaid bill.');
 } finally {
   await browser.close();
 }

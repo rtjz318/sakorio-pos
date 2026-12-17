@@ -55,7 +55,9 @@ def _apply_print_profile(payload: dict, tenant: models.Tenant, order: models.Ord
     """Only send Morinaga's stationery to its own devices. Legacy agents ignore the extra fields."""
     if not is_morinaga(tenant):
         return
-    payload["print_profile"] = "morinaga-v1"
+    # Older tablets treat any non-paid morinaga-v1 job as a kitchen slip.
+    # A distinct profile keeps their existing itemised text fallback safe.
+    payload["print_profile"] = "morinaga-unpaid-v1" if payload["receipt_type"] == "UNPAID BILL" else "morinaga-v1"
     payload["order_number"] = f"#{tenant.id}-{order.id}"
     payload["order_source"] = (
         "Table QR" if order.requires_hitpay or order.bill_requested_at or order.payment_method == "hitpay"
@@ -66,7 +68,7 @@ def _apply_print_profile(payload: dict, tenant: models.Tenant, order: models.Ord
         line for line in (order.notes or "").splitlines()
         if not line.startswith(("[PAID:", "[STAFF MOVE]"))
     ))
-    if payload["receipt_type"] == "CUSTOMER RECEIPT":
+    if payload["receipt_type"] in ("CUSTOMER RECEIPT", "UNPAID BILL"):
         payload.update(
             address=_receipt_text(tenant.address),
             phone=_receipt_text(tenant.phone, max_length=64),
@@ -338,15 +340,14 @@ def enqueue_customer_receipt(
             }
         ),
     )
-    if not unpaid_bill:
-        _apply_print_profile(job.payload, tenant, order)
-        if job.payload.get("print_profile"):
-            rates = {item.tax_rate_percent for item in active_items}
-            job.payload.update(
-                service_tax_cents=totals.service_tax_cents,
-                tax_rate_percent=next(iter(rates)) if len(rates) == 1 else None,
-                tax_included=order.prices_include_tax_applied is not False,
-            )
+    _apply_print_profile(job.payload, tenant, order)
+    if job.payload.get("print_profile"):
+        rates = {item.tax_rate_percent for item in active_items}
+        job.payload.update(
+            service_tax_cents=totals.service_tax_cents,
+            tax_rate_percent=next(iter(rates)) if len(rates) == 1 else None,
+            tax_included=order.prices_include_tax_applied is not False,
+        )
     # Both have the same timestamp; insertion order breaks the tie when leasing.
     add_restaurant_copy(job)
     session.add(job)

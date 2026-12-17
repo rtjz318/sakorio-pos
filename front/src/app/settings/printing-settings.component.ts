@@ -62,7 +62,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
         <ul>
           @if (morinaga()) {
             <li [class.done]="activeAgents().length === 2">Pair one Epson and one Xprinter</li>
-            <li [class.done]="splitReady()">Both online · paid copies on Xprinter only</li>
+            <li [class.done]="splitReady()">Both online · all bills on Xprinter only</li>
           } @else {
             <li [class.done]="activeAgents().length > 0">Pair at least one active print agent</li>
             <li [class.done]="onlineAgents() > 0">Keep one agent online in the last 90 seconds</li>
@@ -187,7 +187,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
                     <span>{{ agent.kitchen_station_id === null && agent.receives_customer_receipts
                       ? 'Bill copies only' : stationName(agent.kitchen_station_id) }}</span>
                     @if (agent.kitchen_station_id === null || agent.receives_customer_receipts) {
-                      <span class="receipt-route">{{ morinaga() ? 'Restaurant + customer copies' : 'Customer receipts enabled' }}</span>
+                      <span class="receipt-route">{{ morinaga() ? 'Unpaid bills + restaurant and customer copies' : 'Customer receipts enabled' }}</span>
                     }
                     <span>{{ agentDeviceLabel(agent) }}</span>
                     <small>{{ agentStatus(agent) }}</small>
@@ -573,7 +573,7 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
 
   printingReadinessCopy(): string {
     if (!this.splitReady()) {
-      return 'Both printers must be online. Epson: other food, drinks and unpaid bills. Xprinter: ramen, dry ramen and both paid copies.';
+      return 'Both printers must be online. Epson: other food and drinks. Xprinter: ramen, dry ramen, unpaid bills and both paid copies.';
     }
     if (this.uncoveredStations().length) {
       return 'No online printer for pending tickets: ' + this.uncoveredStations().join(', ') +

@@ -333,14 +333,19 @@ class TestPaidFirstOrders(PgClientTestCase):
                 assert self.client.post(f"/printer-agent/jobs/{job['id']}/complete", headers=auth[index],
                                         json={"lease_token": job["lease_token"]}).status_code == 200
 
-        # Counter bills are not paid copies. Poll the ramen lane first to prove
-        # it cannot consume an unpaid bill even with the receipt flag enabled.
+        # An unpaid bill must be available immediately on the ramen printer,
+        # without releasing kitchen tickets or producing a second bill.
         self._set_online_payment(False)
         counter_id = self._draft(key="after-printer-change")
         assert self._request_counter_payment(counter_id).status_code == 200
-        assert self.client.post(lease, headers=auth[1]).json() == []
-        bill, = self.client.post(lease, headers=auth[0]).json()
+        assert self.client.post(lease, headers=auth[0]).json() == []
+        bill, = self.client.post(lease, headers=auth[1]).json()
         assert bill["order_id"] == counter_id and bill["payload"]["receipt_type"] == "UNPAID BILL"
+        assert self.client.post(f"/printer-agent/jobs/{bill['id']}/complete", headers=auth[1],
+                                json={"lease_token": bill["lease_token"]}).status_code == 200
+        assert self._request_counter_payment(counter_id).status_code == 200
+        for headers in auth:
+            assert self.client.post(lease, headers=headers).json() == []
 
     def test_terminal_noodles_reach_paired_ramen_agent_before_both_copies(self):
         ramen = self.session.get(models.Product, self.product_id)

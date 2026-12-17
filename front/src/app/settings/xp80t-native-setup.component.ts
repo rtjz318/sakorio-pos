@@ -116,7 +116,7 @@ import {
           <section class="add-profile">
             <h4>Pair Morinaga printers</h4>
             <div class="form-grid">
-              <label>1 · Epson — other food, drinks and unpaid bills
+              <label>1 · Epson — other food and drinks
                 <select [(ngModel)]="epsonId" [disabled]="busy()" data-testid="epson-select">
                   <option value="">Select Epson</option>
                   @for (device of devices(); track device.id) {
@@ -126,7 +126,7 @@ import {
                   }
                 </select>
               </label>
-              <label>2 · Xprinter — ramen, dry ramen and both paid copies
+              <label>2 · Xprinter — ramen, dry ramen, unpaid bills and both paid copies
                 <select [(ngModel)]="xprinterId" [disabled]="busy()" data-testid="xprinter-select">
                   <option value="">Select Xprinter</option>
                   @for (device of devices(); track device.id) {

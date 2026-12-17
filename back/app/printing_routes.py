@@ -245,18 +245,15 @@ def lease_print_jobs(
         models.PrintJob.available_at <= now,
         models.PrintJob.attempts < 10,
     )
-    # Morinaga's unpaid counter bill and the two paid copies share a job type.
-    # Route by payload as well, including jobs waiting when the tablet was paired.
+    # In the two-printer setup only the ramen station may claim bills, even
+    # if an old agent still has a receipt flag or an unscoped profile.
     lanes = (_morinaga_lanes(session, agent.tenant_id)
              if agent.tenant_id == printing_service.MORINAGA_TENANT_ID else {})
     if lanes:
         receipt = models.PrintJob.job_type == "customer_receipt"
-        unpaid = models.PrintJob.payload["receipt_type"].as_string() == "UNPAID BILL"
         prep_for_station = (~receipt) & (models.PrintJob.kitchen_station_id == agent.kitchen_station_id)
-        if agent.kitchen_station_id == lanes[EPSON_STATION]:
-            statement = statement.where(prep_for_station | (receipt & unpaid))
-        elif agent.kitchen_station_id == lanes[XPRINTER_STATION]:
-            statement = statement.where(prep_for_station | (receipt & ~unpaid))
+        if agent.kitchen_station_id == lanes[XPRINTER_STATION]:
+            statement = statement.where(prep_for_station | receipt)
         else:
             statement = statement.where(prep_for_station if agent.kitchen_station_id else False)
     elif agent.kitchen_station_id is not None:

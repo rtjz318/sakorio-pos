@@ -11,9 +11,13 @@ import {
   finalize,
   filter,
   take,
+  shareReplay,
+  switchMap,
+  takeUntil,
 } from 'rxjs';
 import { environment } from '../../environments/environment';
 import { isCustomerPublicHost } from '../shared/host-portal.util';
+import { getNativeSakorioTenantId, isNativeShell } from '../shared/native-shell.util';
 import { LanguageService } from './language.service';
 import { IpadPrinterWorkerService } from './ipad-printer-worker.service';
 
@@ -1893,6 +1897,9 @@ export class ApiService {
 
 
   private userSubject = new BehaviorSubject<User | null>(null);
+  private readonly sessionEnded = new Subject<void>();
+  private staffCheck?: Observable<User | null>;
+  private refreshing?: Observable<unknown>;
   /** Set true after the constructor's first `checkAuth()` completes (used to avoid duplicate `/users/me` on landing). */
   private authInitialCheckDone$ = new BehaviorSubject<boolean>(false);
 
@@ -1924,7 +1931,9 @@ export class ApiService {
       return;
     }
 
-    this.checkAuth()
+    const initialCheck = isNativeShell() && typeof window !== 'undefined' && window.location.pathname === '/'
+      ? this.checkStaffSession() : this.checkAuth();
+    initialCheck
       .pipe(finalize(() => this.authInitialCheckDone$.next(true)))
       .subscribe();
   }
@@ -1938,25 +1947,47 @@ export class ApiService {
     );
   }
 
-  // Check authentication status with backend (cookies)
+  // A protected navigation can receive 200/null after the access cookie expires.
+  // Share one recovery across parallel guards, then verify identity with the server.
+  checkStaffSession(): Observable<User | null> {
+    if (isCustomerPublicHost()) return of(null);
+    if (!this.staffCheck) {
+      this.staffCheck = this.readIdentity().pipe(
+        switchMap(user => user ? of(user) : this.refreshToken().pipe(
+          switchMap(() => this.readIdentity()),
+        )),
+        catchError(() => of(null)),
+        tap(user => this.userSubject.next(user)),
+        takeUntil(this.sessionEnded),
+        finalize(() => { this.staffCheck = undefined; }),
+        shareReplay({ bufferSize: 1, refCount: false }),
+      );
+    }
+    return this.staffCheck;
+  }
+
+  private readIdentity(): Observable<User | null> {
+    return this.http.get<User | null>(`${this.apiUrl}/users/me`).pipe(
+      map(user => {
+        if (isNativeShell() && (!user?.tenant_id || user.tenant_id !== getNativeSakorioTenantId())) {
+          return null;
+        }
+        return user?.role ? { ...user, role: String(user.role).toLowerCase() as UserRole } : user;
+      }),
+    );
+  }
+
+  // Public and sign-in screens only inspect the current session.
   checkAuth(): Observable<User | null> {
     if (isCustomerPublicHost()) {
       this.userSubject.next(null);
       return of(null);
     }
 
-    return this.http.get<User | null>(`${this.apiUrl}/users/me`).pipe(
-      tap((user) => {
-        // Normalize role to lowercase so guards work regardless of API serialization
-        const normalized = user?.role
-          ? { ...user, role: String(user.role).toLowerCase() as UserRole }
-          : user;
-        this.userSubject.next(normalized ?? null);
-      }),
-      catchError(() => {
-        this.userSubject.next(null);
-        return of(null); // Return null on error
-      })
+    return this.readIdentity().pipe(
+      catchError(() => of(null)),
+      tap(user => this.userSubject.next(user)),
+      takeUntil(this.sessionEnded),
     );
   }
 
@@ -2059,6 +2090,7 @@ export class ApiService {
 
   /** Clears local state immediately and returns an Observable that completes when the server has processed logout. Callers should navigate after subscribe. */
   logout(): Observable<unknown> {
+    this.sessionEnded.next();
     this.userSubject.next(null);
     this.tenantUiModulesResolved.set(false);
     this.tenantUiModules.set({ ...DEFAULT_TENANT_UI_MODULES });
@@ -2071,13 +2103,18 @@ export class ApiService {
   }
 
   // Refresh token - exchange valid refresh token for new access token
-  refreshToken(): Observable<any> {
-    return this.http.post(`${this.apiUrl}/refresh`, {}, { withCredentials: !isCustomerPublicHost() }).pipe(
-      tap(() => {
-        // Re-check auth to update user state with new token
-        this.checkAuth().subscribe();
-      })
-    );
+  refreshToken(): Observable<unknown> {
+    if (!this.refreshing) {
+      this.refreshing = this.http.post(`${this.apiUrl}/refresh`, {}, { withCredentials: !isCustomerPublicHost() }).pipe(
+        tap({ error: error => {
+          if (error.status === 401) this.userSubject.next(null);
+        } }),
+        takeUntil(this.sessionEnded),
+        finalize(() => { this.refreshing = undefined; }),
+        shareReplay({ bufferSize: 1, refCount: false }),
+      );
+    }
+    return this.refreshing;
   }
 
   // Provider portal (provider-scoped auth)

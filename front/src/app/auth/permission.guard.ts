@@ -12,7 +12,7 @@ export function permissionGuard(...permissions: Permission[]): CanActivateFn {
     const ps = inject(PermissionService);
     let user: User | null;
     try {
-      user = await firstValueFrom(api.checkAuth());
+      user = await firstValueFrom(api.checkStaffSession());
     } catch {
       router.navigate(['/login']);
       return false;

@@ -21,7 +21,7 @@ export const ordersRouteGuard: CanActivateFn = () => {
     return router.createUrlTree(['/staff/orders']);
   }
 
-  return api.checkAuth().pipe(
+  return api.checkStaffSession().pipe(
     map((user) => (user ? router.createUrlTree(['/staff/orders']) : router.createUrlTree(['/login']))),
     catchError(() => of(router.createUrlTree(['/login']))),
   );

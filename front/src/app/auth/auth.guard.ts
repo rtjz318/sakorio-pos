@@ -24,7 +24,7 @@ export const authGuard: CanActivateFn = (route, state) => {
 
   // Always verify protected navigation with the backend so logout/session expiry cannot leave
   // stale in-memory permissions around on tablets or browser back/forward navigation.
-  return apiService.checkAuth().pipe(
+  return apiService.checkStaffSession().pipe(
     map(user => {
       if (user) {
         const roleRedirect = redirectForRole(user);

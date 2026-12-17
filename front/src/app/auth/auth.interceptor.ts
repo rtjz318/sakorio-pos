@@ -1,14 +1,9 @@
 import { HttpInterceptorFn, HttpErrorResponse } from '@angular/common/http';
 import { inject, Injector } from '@angular/core';
 import { Router } from '@angular/router';
-import { catchError, throwError, switchMap, ReplaySubject, take } from 'rxjs';
+import { catchError, throwError, switchMap } from 'rxjs';
 import { ApiService } from '../services/api.service';
 import { isCustomerPublicHost } from '../shared/host-portal.util';
-
-// Flag to prevent multiple simultaneous refresh attempts
-let isRefreshing = false;
-// Replay last refresh outcome so subscribers that attach after refresh finishes still retry or fail (avoids hang)
-let refreshResult$ = new ReplaySubject<boolean>(1);
 
 /** Routes that do not require auth; never redirect to login on 401 when on these. */
 function isPublicRoute(url: string): boolean {
@@ -83,64 +78,24 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
           return throwError(() => error);
         }
 
-        // Don't try to refresh if the failing request is the refresh or login endpoint
-        const isAuthEndpoint = req.url.includes('/refresh') ||
-          req.url.includes('/token') ||
-          req.url.includes('/logout');
-
-        if (isAuthEndpoint) {
-          // Auth endpoint itself failed - logout
-          const loginPath = loginPathForCurrentRoute(router.url);
-          apiService.logout().subscribe(() => {
-            if (!router.url.startsWith(loginPath)) {
-              router.navigate([loginPath]);
-            }
-          });
+        // The guard or the original request owns recovery. Never recurse on logout
+        // or treat a failed retry of the business operation as a failed refresh.
+        if (req.url.includes('/refresh') || req.url.includes('/token') || req.url.includes('/logout')) {
           return throwError(() => error);
         }
 
-        if (!isRefreshing) {
-          // First 401 - initiate token refresh
-          isRefreshing = true;
-          refreshResult$ = new ReplaySubject<boolean>(1);
-
-          return apiService.refreshToken().pipe(
-            switchMap(() => {
-              isRefreshing = false;
-              refreshResult$.next(true);
-              refreshResult$.complete();
-              // Retry the original request with fresh token
-              return next(req.clone({ withCredentials: sendCredentials }));
-            }),
-            catchError((refreshError) => {
-              isRefreshing = false;
-              refreshResult$.next(false);
-              refreshResult$.complete();
-              // Refresh failed - logout and redirect to login
+        return apiService.refreshToken().pipe(
+          catchError((refreshError: HttpErrorResponse) => {
+            if (refreshError.status === 401) {
               const loginPath = loginPathForCurrentRoute(router.url);
-              apiService.logout().subscribe(() => {
-                if (!router.url.startsWith(loginPath)) {
-                  router.navigate([loginPath]);
-                }
-              });
-              return throwError(() => refreshError);
-            })
-          );
-        } else {
-          // Another request got 401 while refresh is in progress - wait for it
-          return refreshResult$.pipe(
-            take(1),
-            switchMap((success) => {
-              if (success) {
-                // Refresh succeeded - retry this request
-                return next(req.clone({ withCredentials: sendCredentials }));
-              } else {
-                // Refresh failed - propagate the error
-                return throwError(() => error);
+              if (!router.url.startsWith(loginPath)) {
+                void router.navigate([loginPath]);
               }
-            })
-          );
-        }
+            }
+            return throwError(() => refreshError);
+          }),
+          switchMap(() => next(req)),
+        );
       }
       return throwError(() => error);
     })

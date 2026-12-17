@@ -63,7 +63,7 @@ def lunch_menu_active(tenant: models.Tenant | None, now: datetime) -> bool:
 def lunch_category(category: str | None, name: str | None) -> str | None:
     """Project existing products into lunch sections without copying or changing them."""
     section = (category or "").strip().casefold()
-    if section in {"ramen", "dry noodle menu", "drinks"}:
+    if section in {"ramen", "dry noodle menu", "dry ramen", "drinks"}:
         return category
     code = (name or "").strip().partition(" ")[0].upper()
     if ((section == "izakaya menu" and code in _IZAKAYA_CODES)
@@ -136,7 +136,11 @@ def lunch_menu_price(
         return None
     category = (product.category or "").strip().casefold()
     group = (product.subcategory or "").strip().casefold()
-    if category == "ramen":
+    noodle = category == "ramen" or (
+        category in {"dry noodle menu", "dry ramen"} and tenant.id == 3
+        and not tenant.is_demo and tenant.name.strip().casefold() == "morinaga ramen izakaya"
+    )
+    if noodle:
         offer = base_cents
     elif (mode == "force_dinner" and not tenant.lunch_override_until) or category != "drinks":
         return None
@@ -161,4 +165,4 @@ def lunch_menu_price(
     # Round up to prevent a client request being scheduled just before the boundary.
     remaining_ms = (remaining // timedelta(microseconds=1) + 999) // 1000
     return LunchMenuPrice(base_cents, offer if during_lunch else base_cents, remaining_ms,
-                          during_lunch if category == "ramen" else None)
+                          during_lunch if noodle else None)

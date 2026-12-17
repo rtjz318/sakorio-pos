@@ -303,7 +303,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert response.status_code == 201, response.text
         agents = response.json()
         assert [(a["kitchen_station_id"], a["receives_customer_receipts"]) for a in agents] == [
-            (old_epson.id, True), (old_xp.id, False),
+            (old_epson.id, False), (old_xp.id, True),
         ]
         assert self.client.post(pair, headers=self.headers).status_code == 409
         assert self.client.post("/printing/agents", headers=self.headers, json={"name":"All"}).status_code == 409
@@ -324,7 +324,7 @@ class TestPaidFirstOrders(PgClientTestCase):
             "payment_method": "card_terminal", "expected_total_cents": 5280,
         }).status_code == 200
         for index, expected in [(0, ["C1", "Tea", "Tea"]), (1, ["QA ramen", "T4"]),
-                                (0, ["Restaurant Copy", "Customer Copy"]), (1, []), (0, [])]:
+                                (0, []), (1, ["Restaurant Copy", "Customer Copy"]), (1, []), (0, [])]:
             jobs = self.client.post(lease, headers=auth[index]).json()
             assert sorted(j["payload"]["station_name"] if j["job_type"] == "customer_receipt"
                           else j["payload"]["items"][0]["name"] for j in jobs) == sorted(expected)
@@ -332,6 +332,15 @@ class TestPaidFirstOrders(PgClientTestCase):
                 assert job["order_id"] == order_id
                 assert self.client.post(f"/printer-agent/jobs/{job['id']}/complete", headers=auth[index],
                                         json={"lease_token": job["lease_token"]}).status_code == 200
+
+        # Counter bills are not paid copies. Poll the ramen lane first to prove
+        # it cannot consume an unpaid bill even with the receipt flag enabled.
+        self._set_online_payment(False)
+        counter_id = self._draft(key="after-printer-change")
+        assert self._request_counter_payment(counter_id).status_code == 200
+        assert self.client.post(lease, headers=auth[1]).json() == []
+        bill, = self.client.post(lease, headers=auth[0]).json()
+        assert bill["order_id"] == counter_id and bill["payload"]["receipt_type"] == "UNPAID BILL"
 
     def test_terminal_noodles_reach_paired_ramen_agent_before_both_copies(self):
         ramen = self.session.get(models.Product, self.product_id)

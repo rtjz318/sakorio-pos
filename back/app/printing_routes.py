@@ -17,6 +17,7 @@ from . import models
 from .db import get_session
 from .permissions import Permission, require_permission
 from .printing_service import EPSON_STATION, XPRINTER_STATION, is_morinaga
+from . import printing_service
 
 
 router = APIRouter()
@@ -151,7 +152,7 @@ def pair_morinaga_printers(
         agent = models.PrinterAgent(
             tenant_id=tid, name=name, kitchen_station_id=lanes[name],
             device_type="ipad_app", transport="ios_bluetooth",
-            receives_customer_receipts=name == EPSON_STATION, token_hash=_hash_agent_token(token),
+            receives_customer_receipts=name == XPRINTER_STATION, token_hash=_hash_agent_token(token),
         )
         session.add(agent)
         session.flush()
@@ -244,7 +245,21 @@ def lease_print_jobs(
         models.PrintJob.available_at <= now,
         models.PrintJob.attempts < 10,
     )
-    if agent.kitchen_station_id is not None:
+    # Morinaga's unpaid counter bill and the two paid copies share a job type.
+    # Route by payload as well, including jobs waiting when the tablet was paired.
+    lanes = (_morinaga_lanes(session, agent.tenant_id)
+             if agent.tenant_id == printing_service.MORINAGA_TENANT_ID else {})
+    if lanes:
+        receipt = models.PrintJob.job_type == "customer_receipt"
+        unpaid = models.PrintJob.payload["receipt_type"].as_string() == "UNPAID BILL"
+        prep_for_station = (~receipt) & (models.PrintJob.kitchen_station_id == agent.kitchen_station_id)
+        if agent.kitchen_station_id == lanes[EPSON_STATION]:
+            statement = statement.where(prep_for_station | (receipt & unpaid))
+        elif agent.kitchen_station_id == lanes[XPRINTER_STATION]:
+            statement = statement.where(prep_for_station | (receipt & ~unpaid))
+        else:
+            statement = statement.where(prep_for_station if agent.kitchen_station_id else False)
+    elif agent.kitchen_station_id is not None:
         station_filter = models.PrintJob.kitchen_station_id == agent.kitchen_station_id
         if agent.receives_customer_receipts:
             statement = statement.where(
@@ -258,7 +273,9 @@ def lease_print_jobs(
         pass
     else:
         statement = statement.where(models.PrintJob.job_type == "customer_receipt")
-    if agent.receives_customer_receipts or agent.kitchen_station_id is None:
+    if agent.receives_customer_receipts or agent.kitchen_station_id is None or (
+        lanes and agent.kitchen_station_id == lanes[XPRINTER_STATION]
+    ):
         # Two tablet profiles poll independently. Hold only the new paid pair until
         # both stations acknowledge prep. A disconnected kitchen must not strand
         # the customer's proof of payment indefinitely.

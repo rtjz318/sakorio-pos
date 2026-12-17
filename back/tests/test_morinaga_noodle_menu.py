@@ -5,6 +5,8 @@ from sqlmodel import select
 
 from app import models
 from app.main import _sign_public_table_qr_access
+from app.migrate import MigrationRunner
+from app.printing_service import EPSON_STATION, XPRINTER_STATION
 from pg_client_mixin import PgClientTestCase
 
 
@@ -13,6 +15,60 @@ SQL = (Path(__file__).resolve().parents[1] / "migrations" /
 
 
 class TestMorinagaNoodles(PgClientTestCase):
+    def test_tea_dry_sizes_and_existing_pair(self):
+        if self.session.get(models.Tenant, 3):
+            self.skipTest("Local fixtures already occupy the launch ID")
+        tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False,
+                               lunch_specials_enabled=True, force_lunch=True)
+        self.session.add(tenant)
+        self.session.flush()
+        epson, xp = [models.KitchenStation(tenant_id=3, name=n) for n in (EPSON_STATION, XPRINTER_STATION)]
+        table = models.Table(tenant_id=3, name="Tea QA", is_active=True)
+        self.session.add_all([table, epson, xp])
+        self.session.flush()
+        pair = [models.PrinterAgent(tenant_id=3, kitchen_station_id=st.id, name=st.name,
+                    token_hash=str(st.id), receives_customer_receipts=st == epson) for st in (epson, xp)]
+        tea = models.Product(tenant_id=3, name="Ayataka Green Tea", category="Drinks",
+                             subcategory="Soft Drinks", price_cents=280, kitchen_station_id=epson.id)
+        dry = models.Product(tenant_id=3, name="M1 Mazesoba Dry Noodles", category="Dry Noodle Menu",
+                             price_cents=1280, kitchen_station_id=xp.id)
+        self.session.add_all([*pair, tea, dry])
+        self.session.flush()
+        self.session.add(models.ProductQuestion(tenant_id=3, product_id=tea.id, label="Temperature",
+            type=models.ProductQuestionType.choice, options={"choices": ["Hot", "Cold"]}, required=True))
+        self.session.commit()
+        path = Path(__file__).resolve().parents[1] / "migrations"
+        update = (path / "20261217205000_morinaga_tea_sizes_and_paid_copies.sql").read_text(encoding="utf-8")
+        for _ in range(2):
+            for statement in MigrationRunner(path)._split_sql_statements(update):
+                self.session.execute(text(statement))
+            self.session.commit()
+        assert [a.receives_customer_receipts for a in pair] == [False, True]
+        assert all(a.active and a.token_hash == str(a.kitchen_station_id) for a in pair)
+        menu = f"/menu/{table.token}"
+        qr = _sign_public_table_qr_access(table.token)
+        for lunch in (True, False):
+            tenant.lunch_specials_enabled = tenant.force_lunch = lunch
+            self.session.commit()
+            rows = self.client.get(menu, params={"qr_access": qr}).json()["products"]
+            assert len(rows) == 3
+            items = {p["name"]: p for p in rows}
+            for name in (tea.name, "Genmaicha (Hot)"):
+                assert not items[name].get("questions")
+                assert items[name]["price_cents"] == (200 if lunch else 280)
+            size, = items[dry.name]["questions"]
+            assert size["scheduled_size"] and size["required"]
+            assert size["options"]["choices"] == (["Regular", "Free Upsize"] if lunch
+                                                   else ["Regular", "Large", "Extra Large"])
+            result = self.client.post(menu + "/order", json={"qr_access": qr, "items": [
+                {"product_id": dry.id, "quantity": 1,
+                 "customization_answers": {str(size["id"]): "Free Upsize" if lunch else "Extra Large"}},
+            ]})
+            assert result.status_code == 200, result.text
+        prices = self.session.exec(select(models.OrderItem.price_cents).where(
+            models.OrderItem.product_id == dry.id)).all()
+        assert sorted(prices) == [1280, 1480]
+
     def test_noodle_menu_is_repeatable_and_scoped(self):
         if self.session.get(models.Tenant, 3):
             self.skipTest("Local fixtures already occupy the launch ID")

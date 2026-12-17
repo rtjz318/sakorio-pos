@@ -62,7 +62,7 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
         <ul>
           @if (morinaga()) {
             <li [class.done]="activeAgents().length === 2">Pair one Epson and one Xprinter</li>
-            <li [class.done]="splitReady()">Both online · bill copies on Epson only</li>
+            <li [class.done]="splitReady()">Both online · paid copies on Xprinter only</li>
           } @else {
             <li [class.done]="activeAgents().length > 0">Pair at least one active print agent</li>
             <li [class.done]="onlineAgents() > 0">Keep one agent online in the last 90 seconds</li>
@@ -410,8 +410,8 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
     if (!this.morinaga()) return true;
     const agents = this.activeAgents();
     return agents.length === 2 && this.onlineAgents() === 2 &&
-      agents.some(a => a.receives_customer_receipts && this.stationName(a.kitchen_station_id) === 'P1 Epson - Other Food & Drinks') &&
-      agents.some(a => !a.receives_customer_receipts && this.stationName(a.kitchen_station_id) === 'P2 Xprinter - Ramen & Dry Ramen');
+      agents.some(a => !a.receives_customer_receipts && this.stationName(a.kitchen_station_id) === 'P1 Epson - Other Food & Drinks') &&
+      agents.some(a => a.receives_customer_receipts && this.stationName(a.kitchen_station_id) === 'P2 Xprinter - Ramen & Dry Ramen');
   });
   onlineAgents = computed(() => this.activeAgents().filter((agent) => this.isOnline(agent)).length);
   pendingJobs = computed(() => this.jobs().filter(job => !job.held_for_review && (job.status === 'pending' || job.status === 'leased')).length);
@@ -573,7 +573,7 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
 
   printingReadinessCopy(): string {
     if (!this.splitReady()) {
-      return 'Both printers must be online. Printer 1: Epson for other food, drinks and both bills. Printer 2: Xprinter for ramen and dry ramen only.';
+      return 'Both printers must be online. Epson: other food, drinks and unpaid bills. Xprinter: ramen, dry ramen and both paid copies.';
     }
     if (this.uncoveredStations().length) {
       return 'No online printer for pending tickets: ' + this.uncoveredStations().join(', ') +

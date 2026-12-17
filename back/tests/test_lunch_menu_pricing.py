@@ -83,7 +83,12 @@ def test_service_mode_controls_menu_drinks_and_sizes_together(clock, mode):
     assert lunch.lunch_menu_active(tenant, now) is active
     ramen = lunch.lunch_menu_price(tenant, models.Product(category="Ramen"), 1280, now)
     assert ramen.noodle_lunch is active and ramen.refresh_after_ms > 0
-    assert lunch.lunch_menu_price(tenant, models.Product(category="Dry Noodle Menu"), 1480, now) is None
+    for category in ("Dry Noodle Menu", "Dry Ramen"):
+        dry = lunch.lunch_menu_price(tenant, models.Product(category=category), 1480, now)
+        assert dry.noodle_lunch is active and dry.refresh_after_ms == ramen.refresh_after_ms
+        assert dry.options(None, "Noodle size")["prices_cents"] == (
+            {"Regular": 0, "Free Upsize": 0} if active else {"Regular": 0, "Large": 100, "Extra Large": 200}
+        )
     for group, normal, deal in [("Beer", 900, 780), ("Soft Drinks", 380, 200)]:
         drink = models.Product(category="Drinks", subcategory=group)
         price = lunch.lunch_menu_price(tenant, drink, normal, now)

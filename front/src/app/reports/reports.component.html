@@ -5,26 +5,13 @@
       <h1>{{ 'REPORTS.TITLE' | translate }}</h1>
       <p class="subtitle">{{ 'REPORTS.SUBTITLE' | translate }}</p>
     </div>
-    <div class="header-actions">
-      <div class="date-range">
-        <label>{{ 'REPORTS.FROM' | translate }}</label>
-        <input type="date" [ngModel]="fromDate()" (ngModelChange)="fromDate.set($event)" />
-      </div>
-      <div class="date-range">
-        <label>{{ 'REPORTS.TO' | translate }}</label>
-        <input type="date" [ngModel]="toDate()" (ngModelChange)="toDate.set($event)" />
-      </div>
-      <button class="btn btn-primary" (click)="loadReport()" [disabled]="loading()">
-        {{ loading() ? ('REPORTS.LOADING' | translate) : ('REPORTS.REFRESH' | translate) }}
+    <div class="export-buttons">
+      <button class="btn btn-secondary" (click)="exportCSV()" [disabled]="exportDisabled()">
+        {{ 'REPORTS.EXPORT_CSV' | translate }}
       </button>
-      <div class="export-buttons">
-        <button class="btn btn-secondary" (click)="exportCSV()" [disabled]="exporting() || !report()">
-          {{ 'REPORTS.EXPORT_CSV' | translate }}
-        </button>
-        <button class="btn btn-secondary" (click)="exportExcel()" [disabled]="exporting() || !report()">
-          {{ exporting() ? ('REPORTS.EXPORTING' | translate) : ('REPORTS.EXPORT_EXCEL' | translate) }}
-        </button>
-      </div>
+      <button class="btn btn-secondary" (click)="exportExcel()" [disabled]="exportDisabled()">
+        {{ exporting() ? ('REPORTS.EXPORTING' | translate) : ('REPORTS.EXPORT_EXCEL' | translate) }}
+      </button>
     </div>
     <div class="date-presets-bar" data-testid="reports-date-presets" role="group" [attr.aria-label]="'REPORTS.PRESETS_LABEL' | translate">
       <span class="presets-label">{{ 'REPORTS.PRESETS_LABEL' | translate }}</span>
@@ -46,6 +33,41 @@
         </button>
       </div>
     </div>
+    <div class="service-presets" role="group" aria-label="Service period">
+      @for (option of periods; track option) {
+        <button type="button" class="btn" [class.btn-primary]="period() === option"
+                [class.btn-secondary]="period() !== option" [attr.aria-pressed]="period() === option"
+                [disabled]="loading()" (click)="choosePeriod(option)">{{ option }}</button>
+      }
+      <span class="period-label">{{ hoursLabel(hours()?.from_time, hours()?.to_time) }} · {{ report()?.timezone || 'Restaurant time' }}</span>
+    </div>
+    <div class="header-actions">
+      <div class="date-range">
+        <label for="sales-from">{{ 'REPORTS.FROM' | translate }}</label>
+        <input id="sales-from" type="date" [disabled]="loading()" [ngModel]="fromDate()" (ngModelChange)="fromDate.set($event)" />
+      </div>
+      <div class="date-range">
+        <label for="sales-to">{{ 'REPORTS.TO' | translate }}</label>
+        <input id="sales-to" type="date" [disabled]="loading()" [ngModel]="toDate()" (ngModelChange)="toDate.set($event)" />
+      </div>
+      @if (period() === 'Custom') {
+        <div class="date-range">
+          <label for="sales-start">Start time</label>
+          <select id="sales-start" [disabled]="loading()" [ngModel]="fromTime()" (ngModelChange)="fromTime.set($event)">
+            @for (time of times; track time) { <option [value]="time">{{ clockLabel(time) }}</option> }
+          </select>
+        </div>
+        <div class="date-range">
+          <label for="sales-end">End time (excluded)</label>
+          <select id="sales-end" [disabled]="loading()" [ngModel]="toTime()" (ngModelChange)="toTime.set($event)">
+            @for (time of endTimes; track time) { <option [value]="time">{{ clockLabel(time) }}</option> }
+          </select>
+        </div>
+      }
+      <button class="btn btn-primary" (click)="loadReport()" [disabled]="loading() || !!filterError()">
+        {{ loading() ? ('REPORTS.LOADING' | translate) : filtersChanged() ? 'Apply filters' : ('REPORTS.REFRESH' | translate) }}
+      </button>
+    </div>
   </div>
 
   @if (error()) {
@@ -63,14 +85,18 @@
     </div>
   }
 
-  @if (loading() && !report()) {
+  @if (loading()) {
     <div class="loading-state">{{ 'REPORTS.LOADING' | translate }}</div>
+  } @else if (filterError()) {
+    <div class="error-banner" role="alert">{{ filterError() }}</div>
+  } @else if (filtersChanged() && report()) {
+    <div class="loading-state" role="status">Apply filters to see sales for the selected dates and hours.</div>
   } @else if (report(); as r) {
     <section class="manager-handover-strip" data-testid="reports-manager-handover">
       <article class="handover-card handover-card--range">
-        <span>Report range</span>
-        <strong>{{ fromDate() }} - {{ toDate() }}</strong>
-        <small>Use presets for fast daily, weekly or monthly checks.</small>
+        <span>Sales by payment time</span>
+        <strong>{{ r.from_date }}{{ r.from_date === r.to_date ? '' : ' – ' + r.to_date }}</strong>
+        <small>{{ hoursLabel(r.from_time, r.to_time) }}{{ r.from_date === r.to_date ? '' : ' each day' }}</small>
       </article>
       <article class="handover-card">
         <span>Collected</span>
@@ -210,7 +236,7 @@
                 type="button"
                 class="btn btn-secondary btn-sm"
                 (click)="exportPaymentCSV()"
-                [disabled]="exporting()"
+                [disabled]="exportDisabled()"
               >
                 Export payment CSV
               </button>

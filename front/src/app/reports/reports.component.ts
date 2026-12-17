@@ -25,6 +25,7 @@ import {
   AttendancePaySummary,
   CanvasTable,
   Order,
+  ReportHours,
   SalesReport,
   User,
   WorkSession,
@@ -36,6 +37,8 @@ import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { LanguageService } from '../services/language.service';
 import { intlLocaleFromTranslate } from '../shared/intl-locale';
 import { currencySymbolFromIsoCode } from '../shared/currency-symbol';
+
+type ServicePeriod = 'All day' | 'Lunch' | 'Dinner' | 'Custom';
 
 export type ReportsDatePreset =
   | 'today'
@@ -145,6 +148,55 @@ export class ReportsComponent implements OnInit {
   @ViewChild('attendanceStaffDropdownRoot') attendanceStaffDropdownRoot?: ElementRef<HTMLElement>;
   fromDate = signal('');
   toDate = signal('');
+  readonly periods: ServicePeriod[] = ['All day', 'Lunch', 'Dinner', 'Custom'];
+  readonly times = Array.from({ length: 96 }, (_, i) =>
+    String(Math.floor(i / 4)).padStart(2, '0') + ':' + String(i % 4 * 15).padStart(2, '0'));
+  readonly endTimes = [...this.times.slice(1), '24:00'];
+  period = signal<ServicePeriod>('All day');
+  fromTime = signal('10:30');
+  toTime = signal('17:30');
+  hours = computed<ReportHours | undefined>(() => {
+    const start = this.report()?.lunch_start ?? '10:30';
+    const end = this.report()?.lunch_end ?? '17:30';
+    switch (this.period()) {
+      case 'Lunch': return { from_time: start, to_time: end };
+      case 'Dinner': return { from_time: end, to_time: start };
+      case 'Custom': return { from_time: this.fromTime(), to_time: this.toTime() };
+      default: return undefined;
+    }
+  });
+  filterError = computed(() => {
+    if (!this.fromDate() || !this.toDate()) return 'Select both dates.';
+    if (this.fromDate() > this.toDate()) return 'End date must be on or after start date.';
+    const hours = this.hours();
+    if (hours && hours.from_time === hours.to_time) return 'Choose different times or select All day.';
+    return '';
+  });
+  filtersChanged = computed(() => {
+    const r = this.report();
+    return !r || r.from_date !== this.fromDate() || r.to_date !== this.toDate() ||
+      (r.from_time ?? undefined) !== this.hours()?.from_time ||
+      (r.to_time ?? undefined) !== this.hours()?.to_time;
+  });
+  exportDisabled = computed(() => this.exporting() || this.loading() || !!this.error() || this.filtersChanged());
+
+  clockLabel(value: string): string {
+    if (value === '24:00') return 'Midnight (end)';
+    const h = Number(value.slice(0, 2));
+    return `${h % 12 || 12}:${value.slice(3)} ${h < 12 ? 'am' : 'pm'}`;
+  }
+
+  hoursLabel(from?: string | null, to?: string | null): string {
+    if (!from || !to) return 'All day';
+    return from > to
+      ? `Before ${this.clockLabel(to)} or from ${this.clockLabel(from)}`
+      : `${this.clockLabel(from)} – ${this.clockLabel(to)}`;
+  }
+
+  choosePeriod(period: ServicePeriod): void {
+    this.period.set(period);
+    if (period !== 'Custom') this.loadReport();
+  }
   currency = signal('$');
   currencyCode = signal<string | null>(null);
   activeReportSection = signal('reports-summary');
@@ -184,11 +236,10 @@ export class ReportsComponent implements OnInit {
 
   ngOnInit() {
     const today = this.startOfLocalDay(new Date());
-    const from = this.addLocalDays(today, -30);
-    this.fromDate.set(this.fmtDate(from));
+    this.fromDate.set(this.fmtDate(today));
     this.toDate.set(this.fmtDate(today));
     this.loadTenantCurrency();
-    this.loadReport();
+    this.loadReport(true);
     const now = new Date();
     this.attendanceExcelMonth.set(
       `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`,
@@ -267,8 +318,18 @@ export class ReportsComponent implements OnInit {
     return this.addLocalDays(s, delta);
   }
 
+  private restaurantToday(): Date {
+    const timeZone = this.report()?.timezone;
+    if (!timeZone) return this.startOfLocalDay(new Date());
+    const local = new Intl.DateTimeFormat('en-CA', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).formatToParts(new Date());
+    const part = (name: string) => Number(local.find(p => p.type === name)?.value);
+    return new Date(part('year'), part('month') - 1, part('day'));
+  }
+
   applyDatePreset(preset: ReportsDatePreset): void {
-    const today = this.startOfLocalDay(new Date());
+    const today = this.restaurantToday();
     let from: Date;
     let to: Date;
     switch (preset) {
@@ -319,20 +380,34 @@ export class ReportsComponent implements OnInit {
     });
   }
 
-  loadReport() {
+  loadReport(initial = false) {
     const from = this.fromDate();
     const to = this.toDate();
-    if (!from || !to) return;
+    if (this.filterError()) return;
+    const hours = this.hours();
     this.loading.set(true);
     this.error.set(null);
-    this.api.getSalesReports(from, to).subscribe({
+    this.exportFeedback.set(null);
+    this.api.getSalesReports(from, to, hours).subscribe({
       next: (data) => {
+        if (hours && (data.from_time !== hours.from_time || data.to_time !== hours.to_time)) {
+          this.report.set(null);
+          this.error.set('Time filtering is unavailable on this server. Select All day or update the server.');
+          this.loading.set(false);
+          return;
+        }
         this.report.set(data);
+        // A staff device can be in a different calendar day from the restaurant.
+        if (initial && this.fmtDate(this.restaurantToday()) !== from) {
+          this.applyDatePreset('today');
+          return;
+        }
         this.loading.set(false);
         this.loadCloseoutSnapshot();
         this.loadWorkSessions();
       },
       error: (err) => {
+        this.report.set(null);
         this.error.set(err?.message || 'Failed to load report');
         this.loading.set(false);
         this.loadCloseoutSnapshot();
@@ -806,7 +881,7 @@ export class ReportsComponent implements OnInit {
 
   formatShortDate(iso: string): string {
     void this.reportIntlRevision();
-    const d = new Date(iso);
+    const d = new Date(iso.length === 10 ? iso + 'T00:00:00' : iso);
     return d.toLocaleDateString(intlLocaleFromTranslate(this.translate), {
       month: 'short',
       day: 'numeric',
@@ -1023,16 +1098,18 @@ export class ReportsComponent implements OnInit {
   }
 
   exportExcel() {
+    if (this.exportDisabled()) return;
     this.exporting.set(true);
     this.exportFeedback.set(null);
     const from = this.fromDate();
     const to = this.toDate();
-    this.api.getReportsExport(from, to, 'xlsx', 'summary', this.languageService.getLanguage()).subscribe({
+    const file = `pos2-sales-${from}-${to}${this.exportHoursSuffix()}.xlsx`;
+    this.api.getReportsExport(from, to, 'xlsx', 'summary', this.languageService.getLanguage(), this.hours()).subscribe({
       next: (blob) => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `pos2-sales-${from}-${to}.xlsx`;
+        a.download = file;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -1040,7 +1117,7 @@ export class ReportsComponent implements OnInit {
         this.exporting.set(false);
         this.exportFeedback.set({
           type: 'success',
-          message: `Excel export started: pos2-sales-${from}-${to}.xlsx`,
+          message: `Excel export started: ${file}`,
         });
       },
       error: (err) => {
@@ -1053,7 +1130,13 @@ export class ReportsComponent implements OnInit {
     });
   }
 
+  private exportHoursSuffix(): string {
+    const hours = this.hours();
+    return hours ? `-${hours.from_time}-${hours.to_time}`.replaceAll(':', '') : '';
+  }
+
   private export(format: 'csv' | 'xlsx', report: string) {
+    if (this.exportDisabled()) return;
     if (format === 'xlsx') {
       this.exportExcel();
       return;
@@ -1062,12 +1145,13 @@ export class ReportsComponent implements OnInit {
     this.exportFeedback.set(null);
     const from = this.fromDate();
     const to = this.toDate();
-    this.api.getReportsExport(from, to, 'csv', report, this.languageService.getLanguage()).subscribe({
+    const file = `pos2-sales-${report}-${from}-${to}${this.exportHoursSuffix()}.csv`;
+    this.api.getReportsExport(from, to, 'csv', report, this.languageService.getLanguage(), this.hours()).subscribe({
       next: (blob) => {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `pos2-sales-${report}-${from}-${to}.csv`;
+        a.download = file;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -1075,7 +1159,7 @@ export class ReportsComponent implements OnInit {
         this.exporting.set(false);
         this.exportFeedback.set({
           type: 'success',
-          message: `CSV export started: pos2-sales-${report}-${from}-${to}.csv`,
+          message: `CSV export started: ${file}`,
         });
       },
       error: (err) => {

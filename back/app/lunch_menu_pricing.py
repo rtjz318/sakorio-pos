@@ -9,8 +9,8 @@ from . import models
 from .settings import settings
 
 _SINGAPORE = ZoneInfo("Asia/Singapore")
-_START = time(10, 30)
-_END = time(16)
+LUNCH_START = time(10, 30)
+LUNCH_END = time(17, 30)
 _IZAKAYA_CODES = {"D1", "D2", "D3", "D4", "D6", "D7"}
 _ALCOHOL = {"beer", "whisky", "shochu", "shochu cocktail", "plum wine", "sake", "fruit liquor & wine"}
 
@@ -32,7 +32,7 @@ def override_deadline(now: datetime) -> datetime:
     """A short manual preview never survives a change of service."""
     local = now.astimezone(_SINGAPORE)
     boundary = next((datetime.combine(local.date(), t, _SINGAPORE)
-                     for t in (_START, _END) if local.time() < t), None)
+                     for t in (LUNCH_START, LUNCH_END) if local.time() < t), None)
     return min(now + timedelta(minutes=15), boundary) if boundary else now + timedelta(minutes=15)
 
 
@@ -49,7 +49,7 @@ def lunch_mode(tenant: models.Tenant | None, now: datetime | None = None) -> Lun
 
 def lunch_active(mode: LunchMode | None, now: datetime) -> bool:
     return mode == "force_lunch" or (
-        mode == "auto" and _START <= now.astimezone(_SINGAPORE).time() < _END
+        mode == "auto" and LUNCH_START <= now.astimezone(_SINGAPORE).time() < LUNCH_END
     )
 
 
@@ -153,12 +153,12 @@ def lunch_menu_price(
 
     local = now.astimezone(_SINGAPORE)
     during_lunch = lunch_active(mode, now)
-    if local.time() < _START:
-        boundary = datetime.combine(local.date(), _START, _SINGAPORE)
-    elif local.time() < _END:
-        boundary = datetime.combine(local.date(), _END, _SINGAPORE)
+    if local.time() < LUNCH_START:
+        boundary = datetime.combine(local.date(), LUNCH_START, _SINGAPORE)
+    elif local.time() < LUNCH_END:
+        boundary = datetime.combine(local.date(), LUNCH_END, _SINGAPORE)
     else:
-        boundary = datetime.combine(local.date() + timedelta(days=1), _START, _SINGAPORE)
+        boundary = datetime.combine(local.date() + timedelta(days=1), LUNCH_START, _SINGAPORE)
     if mode != "auto" and tenant.lunch_override_until:
         boundary = min(boundary, tenant.lunch_override_until)
     remaining = boundary.astimezone(timezone.utc) - now

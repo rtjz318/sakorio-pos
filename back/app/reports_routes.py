@@ -6,6 +6,7 @@ excludes removed and cancelled items. For restaurant owner revenue analysis.
 """
 
 from collections import defaultdict
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from io import BytesIO, StringIO
 from typing import Annotated
@@ -24,6 +25,7 @@ from .report_export_i18n import report_export_labels
 from .security import get_current_user
 from .work_session_serialization import serialize_work_session
 from .order_pricing import calculate_order_totals
+from .lunch_menu_pricing import LUNCH_START, LUNCH_END
 
 router = APIRouter()
 
@@ -93,16 +95,40 @@ def _local_report_date(value: datetime | date | None, report_timezone) -> date |
     return value
 
 
+def _report_window(from_time: str | None, to_time: str | None) -> tuple[int, int] | None:
+    """Recurring local clock range, inclusive start and exclusive end on each selected date."""
+    if from_time is None and to_time is None:
+        return None
+    pattern = r"(?:[01]\d|2[0-3]):(?:00|15|30|45)"
+    if (not re.fullmatch(pattern, from_time or "") or
+            (to_time != "24:00" and not re.fullmatch(pattern, to_time or "")) or from_time == to_time):
+        raise HTTPException(422, "Choose two different quarter-hour times (HH:MM).")
+    def minutes(value: str) -> int:
+        return int(value[:2]) * 60 + int(value[3:])
+    return minutes(from_time), minutes(to_time)
+
+
+def _in_window(clock: time, window: tuple[int, int] | None) -> bool:
+    if not window:
+        return True
+    start, end = window
+    minute = clock.hour * 60 + clock.minute
+    if start > end:  # Dinner: both sides of lunch on the same local calendar date.
+        return minute >= start or minute < end
+    return start <= minute < end
+
+
 def _in_range(
     value: datetime | date | None,
     from_date: date,
     to_date: date,
     report_timezone,
+    window: tuple[int, int] | None = None,
 ) -> bool:
-    local_date = _local_report_date(value, report_timezone)
-    if local_date is None:
-        return False
-    return from_date <= local_date <= to_date
+    if isinstance(value, datetime):
+        local = _as_utc(value).astimezone(report_timezone)
+        return from_date <= local.date() <= to_date and _in_window(local.time(), window)
+    return value is not None and from_date <= value <= to_date
 
 
 def _queue_entry_was_seated(entry: models.GuestQueueEntry) -> bool:
@@ -144,33 +170,17 @@ def _normalize_payment_method(raw: str | None) -> str:
 
 def _get_revenue_items(
     session: Session,
-    tenant_id: int,
-    from_date: date,
-    to_date: date,
-    report_timezone,
-    voided_receipt_order_ids: set[int],
+    orders: list[models.Order],
 ):
-    """Load orders and items that count toward revenue in the date range."""
-    orders = session.exec(
-        select(models.Order)
-        .where(models.Order.tenant_id == tenant_id)
-        .where(models.Order.deleted_at.is_(None))
-        .order_by(models.Order.created_at.asc())
-    ).all()
-
+    """Use the same paid orders as the payment and tip breakdowns."""
     result = []
     for order in orders:
-        if not _order_counts_as_revenue(order):
-            continue
-        if order.id in voided_receipt_order_ids:
-            continue
         rev_date = _revenue_date(order)
-        if not _in_range(rev_date, from_date, to_date, report_timezone):
-            continue
         items = session.exec(
             select(models.OrderItem)
             .where(models.OrderItem.order_id == order.id)
             .where(models.OrderItem.removed_by_customer == False)
+            .where(models.OrderItem.removed_by_user_id.is_(None))
             .where(models.OrderItem.status != models.OrderItemStatus.cancelled)
         ).all()
         table = session.get(models.Table, order.table_id) if order.table_id is not None else None
@@ -219,21 +229,26 @@ def _get_revenue_items(
     return result
 
 
-def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_date: date) -> dict:
+def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_date: date,
+                          from_time: str | None = None, to_time: str | None = None) -> dict:
     """Build full report dict for a tenant and date range."""
     if from_date > to_date:
         from_date, to_date = to_date, from_date
     report_timezone = _tenant_report_timezone(session, tenant_id)
+    window = _report_window(from_time, to_time)
     voided_receipt_order_ids = _voided_receipt_order_ids(session, tenant_id)
-    rows = _get_revenue_items(
-        session,
-        tenant_id,
-        from_date,
-        to_date,
-        report_timezone,
-        voided_receipt_order_ids,
-    )
+    orders = [
+        order for order in session.exec(
+            select(models.Order)
+            .where(models.Order.tenant_id == tenant_id, models.Order.deleted_at.is_(None))
+            .order_by(models.Order.created_at.asc())
+        )
+        if _order_counts_as_revenue(order) and order.id not in voided_receipt_order_ids
+        and _in_range(_revenue_date(order), from_date, to_date, report_timezone, window)
+    ]
+    rows = _get_revenue_items(session, orders)
 
+    collected_by_day: dict[str, int] = defaultdict(int)
     tips_by_day: dict[str, int] = defaultdict(int)
     tips_by_waiter: dict[str, int] = defaultdict(int)
     total_tips_cents = 0
@@ -246,22 +261,11 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
     refunds_by_date = defaultdict(int)
     for refund in confirmed_refunds:
         refunds_by_order[refund.order_id].append(refund)
-        if _in_range(refund.resolved_at, from_date, to_date, report_timezone):
+        if _in_range(refund.resolved_at, from_date, to_date, report_timezone, window):
             refund_day = _local_report_date(refund.resolved_at, report_timezone).isoformat()
             refunds_by_date[refund_day] += refund.amount_cents
-    orders_for_tips = session.exec(
-        select(models.Order)
-        .where(models.Order.tenant_id == tenant_id)
-        .where(models.Order.deleted_at.is_(None))
-    ).all()
-    for order in orders_for_tips:
-        if not _order_counts_as_revenue(order):
-            continue
-        if order.id in voided_receipt_order_ids:
-            continue
+    for order in orders:
         rev_date = _revenue_date(order)
-        if not _in_range(rev_date, from_date, to_date, report_timezone):
-            continue
         order_items = session.exec(
             select(models.OrderItem)
             .where(models.OrderItem.order_id == order.id)
@@ -321,10 +325,11 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
                 "collected_cents": net_collected_cents,
             }
         )
+        day = _local_report_date(rev_date, report_timezone).isoformat()
+        collected_by_day[day] += net_collected_cents
         if effective_tip <= 0:
             continue
         total_tips_cents += effective_tip
-        day = _local_report_date(rev_date, report_timezone).isoformat()
         tips_by_day[day] += effective_tip
         wn = _waiter_name_for_order_tips(session, order)
         tips_by_waiter[wn] += effective_tip
@@ -347,6 +352,7 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
             "profit_cents": data["profit_cents"],
             "order_count": len(data["order_count"]),
             "tips_cents": tips_by_day.get(d, 0),
+            "collected_cents": collected_by_day[d],
         }
         for d, data in sorted(by_day_agg.items())
     ]
@@ -485,6 +491,7 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
         .where(models.Reservation.reservation_date >= from_date)
         .where(models.Reservation.reservation_date <= to_date)
     ).all()
+    reservations = [r for r in reservations if _in_window(r.reservation_time, window)]
     total_reservations = len(reservations)
     by_source: dict[str, int] = defaultdict(int)
     by_status: dict[str, int] = defaultdict(int)
@@ -527,7 +534,7 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
     queue_entries = [
         entry
         for entry in queue_entries
-        if _in_range(entry.requested_at, from_date, to_date, report_timezone)
+        if _in_range(entry.requested_at, from_date, to_date, report_timezone, window)
     ]
     queue_total = len(queue_entries)
     queue_by_source: dict[str, int] = defaultdict(int)
@@ -626,6 +633,11 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
     return {
         "from_date": from_date.isoformat(),
         "to_date": to_date.isoformat(),
+        "from_time": from_time,
+        "to_time": to_time,
+        "timezone": str(report_timezone),
+        "lunch_start": LUNCH_START.strftime("%H:%M"),
+        "lunch_end": LUNCH_END.strftime("%H:%M"),
         "summary": {
             "total_revenue_cents": total_revenue_cents,
             "total_cost_cents": total_cost_cents,
@@ -659,9 +671,11 @@ def get_sales_reports(
     session: Session = Depends(get_session),
     from_date: date = Query(..., description="Start date (YYYY-MM-DD)"),
     to_date: date = Query(..., description="End date (YYYY-MM-DD)"),
+    from_time: str | None = None,
+    to_time: str | None = None,
 ) -> dict:
     """Combined sales report for the given date range. Uses paid/completed orders only."""
-    return _build_report_payload(current_user.tenant_id, session, from_date, to_date)
+    return _build_report_payload(current_user.tenant_id, session, from_date, to_date, from_time, to_time)
 
 
 def _csv_stream(rows: list[dict], keys: list[str], header_row: list[str]) -> bytes:
@@ -689,11 +703,14 @@ def export_report(
     format: str = Query("csv", description="csv or xlsx"),
     report: str = Query("summary", description="summary, products, category, table, waiter, payment"),
     lang: str | None = Query(None, description="UI language for headers (e.g. en, es, de)"),
+    from_time: str | None = None,
+    to_time: str | None = None,
 ) -> StreamingResponse:
     """Export report as CSV or Excel. Same date range as reports."""
     if from_date > to_date:
         from_date, to_date = to_date, from_date
-    data = _build_report_payload(current_user.tenant_id, session, from_date, to_date)
+    data = _build_report_payload(current_user.tenant_id, session, from_date, to_date, from_time, to_time)
+    hours = f"-{from_time}-{to_time}".replace(":", "") if from_time else ""
     L = report_export_labels(lang)
 
     if format.lower() == "xlsx":
@@ -725,7 +742,7 @@ def export_report(
                 row.get("cost_cents", 0),
                 row.get("profit_cents", 0),
                 row.get("tips_cents", 0),
-                row["revenue_cents"] + row.get("tips_cents", 0),
+                row["collected_cents"],
                 row["order_count"],
             ])
         ws.append([])
@@ -868,7 +885,7 @@ def export_report(
         return StreamingResponse(
             buf,
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": f"attachment; filename=pos2-sales-{from_date}-{to_date}.xlsx"},
+            headers={"Content-Disposition": f"attachment; filename=pos2-sales-{from_date}-{to_date}{hours}.xlsx"},
         )
 
     # CSV: single report type
@@ -880,17 +897,19 @@ def export_report(
                 "cost_cents": r.get("cost_cents", 0),
                 "profit_cents": r.get("profit_cents", 0),
                 "tips_cents": r.get("tips_cents", 0),
+                "collected_cents": r["collected_cents"],
                 "order_count": r["order_count"],
             }
             for r in data["summary"]["daily"]
         ]
-        keys = ["date", "revenue_cents", "cost_cents", "profit_cents", "tips_cents", "order_count"]
+        keys = ["date", "revenue_cents", "cost_cents", "profit_cents", "tips_cents", "collected_cents", "order_count"]
         header_row = [
             L["date"],
             L["revenue_cents"],
             L["cost_cents"],
             L["profit_cents"],
             L["tips_cents"],
+            L["collected_cents"],
             L["orders"],
         ]
     elif report == "products":
@@ -972,7 +991,7 @@ def export_report(
     return StreamingResponse(
         iter([content]),
         media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=pos2-sales-{report}-{from_date}-{to_date}.csv"},
+        headers={"Content-Disposition": f"attachment; filename=pos2-sales-{report}-{from_date}-{to_date}{hours}.csv"},
     )
 
 

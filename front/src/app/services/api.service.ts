@@ -1699,9 +1699,19 @@ export interface StaffOrderCreate {
 }
 
 /** Sales report payload from GET /reports/sales */
+export interface ReportHours {
+  from_time: string;
+  to_time: string;
+}
+
 export interface SalesReport {
   from_date: string;
   to_date: string;
+  from_time?: string | null;
+  to_time?: string | null;
+  timezone?: string;
+  lunch_start?: string;
+  lunch_end?: string;
   summary: {
     total_revenue_cents: number;
     total_cost_cents?: number;
@@ -2863,8 +2873,8 @@ export class ApiService {
   }
 
   // Reports (sales / revenue analysis)
-  getSalesReports(fromDate: string, toDate: string): Observable<SalesReport> {
-    const params = { from_date: fromDate, to_date: toDate };
+  getSalesReports(fromDate: string, toDate: string, hours?: ReportHours): Observable<SalesReport> {
+    const params: Record<string, string> = { from_date: fromDate, to_date: toDate, ...hours };
     return this.http.get<SalesReport>(`${this.apiUrl}/reports/sales`, { params });
   }
 
@@ -2874,8 +2884,9 @@ export class ApiService {
     format: 'csv' | 'xlsx',
     report: string,
     lang?: string | null,
+    hours?: ReportHours,
   ): Observable<Blob> {
-    const params: Record<string, string> = { from_date: fromDate, to_date: toDate, format, report };
+    const params: Record<string, string> = { from_date: fromDate, to_date: toDate, format, report, ...hours };
     if (lang && lang.trim()) {
       params['lang'] = lang.trim();
     }

@@ -17,8 +17,8 @@ SGT = ZoneInfo("Asia/Singapore")
 
 @pytest.mark.parametrize(
     ("hour", "minute", "second", "price", "refresh_ms"),
-    [(10, 29, 59, 280, 1000), (10, 30, 0, 200, 19800000),
-     (15, 59, 59, 200, 1000), (16, 0, 0, 280, 66600000)],
+    [(10, 29, 59, 280, 1000), (10, 30, 0, 200, 25200000),
+     (16, 0, 0, 200, 5400000), (17, 29, 59, 200, 1000), (17, 30, 0, 280, 61200000)],
 )
 def test_lunch_boundaries(hour, minute, second, price, refresh_ms):
     now = datetime(2026, 12, 13, hour, minute, second, tzinfo=SGT).astimezone(timezone.utc)
@@ -38,7 +38,7 @@ def test_lunch_boundaries(hour, minute, second, price, refresh_ms):
 
 
 @pytest.mark.parametrize("clock,active", [
-    ("10:29:59", False), ("10:30:00", True), ("15:59:59", True), ("16:00:00", False),
+    ("10:29:59", False), ("10:30:00", True), ("17:29:59", True), ("17:30:00", False),
 ])
 def test_noodle_schedule(clock, active):
     tenant = models.Tenant(lunch_specials_enabled=True)
@@ -56,7 +56,7 @@ def test_noodle_schedule(clock, active):
 
 def test_lunch_menu_scope_and_selection():
     tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False, lunch_specials_enabled=True)
-    for clock, active in [("10:29:59", False), ("10:30:00", True), ("15:59:59", True), ("16:00:00", False)]:
+    for clock, active in [("10:29:59", False), ("10:30:00", True), ("17:29:59", True), ("17:30:00", False)]:
         now = datetime.fromisoformat(f"2026-12-16T{clock}+08:00").astimezone(timezone.utc)
         assert lunch.lunch_menu_active(tenant, now) is active
     noon = datetime(2026, 12, 16, 12, tzinfo=SGT)
@@ -72,13 +72,13 @@ def test_lunch_menu_scope_and_selection():
     assert selected == {"D1", "D2", "D3", "D4", "D6", "D7", "C1", "C3"}
 
 
-@pytest.mark.parametrize("clock", ["00:01", "10:29", "10:30", "15:59", "16:00", "22:00"])
+@pytest.mark.parametrize("clock", ["00:01", "10:29", "10:30", "16:00", "17:29", "17:30", "22:00"])
 @pytest.mark.parametrize("mode", ["auto", "force_lunch", "force_dinner"])
 def test_service_mode_controls_menu_drinks_and_sizes_together(clock, mode):
     tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False,
                            lunch_specials_enabled=mode != "force_dinner", force_lunch=mode == "force_lunch")
     now = datetime.fromisoformat(f"2026-12-16T{clock}:00+08:00").astimezone(timezone.utc)
-    active = mode == "force_lunch" or (mode == "auto" and "10:30" <= clock < "16:00")
+    active = mode == "force_lunch" or (mode == "auto" and "10:30" <= clock < "17:30")
     assert lunch.lunch_mode(tenant) == mode
     assert lunch.lunch_menu_active(tenant, now) is active
     ramen = lunch.lunch_menu_price(tenant, models.Product(category="Ramen"), 1280, now)
@@ -96,7 +96,7 @@ def test_service_mode_controls_menu_drinks_and_sizes_together(clock, mode):
 
 
 @pytest.mark.parametrize("clock,expiry", [
-    ("10:29", "10:30"), ("12:00", "12:15"), ("15:59", "16:00"), ("19:00", "19:15"),
+    ("10:29", "10:30"), ("12:00", "12:15"), ("15:59", "16:14"), ("17:29", "17:30"), ("19:00", "19:15"),
 ])
 def test_override_returns_to_schedule_without_another_write(clock, expiry):
     now = datetime.fromisoformat(f"2026-12-16T{clock}:00+08:00")
@@ -109,14 +109,14 @@ def test_override_returns_to_schedule_without_another_write(clock, expiry):
         drink = models.Product(category="Drinks", subcategory="Soft Drinks")
         assert lunch.lunch_menu_price(tenant, drink, 280, now).refresh_after_ms == (until - now).total_seconds() * 1000
         assert lunch.lunch_menu_price(tenant, drink, 280, until).effective_cents == (
-            200 if "10:30" <= expiry < "16:00" else 280
+            200 if "10:30" <= expiry < "17:30" else 280
         )
 
 
 class TestLunchOrders(PgClientTestCase):
     def setUp(self):
         super().setUp()
-        self.now = datetime(2026, 12, 13, 15, 59, 59, tzinfo=SGT)
+        self.now = datetime(2026, 12, 13, 17, 29, 59, tzinfo=SGT)
         tenant = models.Tenant(name="Lunch QA Tenant", timezone="Asia/Singapore", lunch_specials_enabled=True)
         self.session.add(tenant)
         self.session.flush()

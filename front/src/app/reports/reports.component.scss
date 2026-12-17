@@ -32,12 +32,25 @@
     color: var(--color-text-muted);
   }
 
-  .header-actions {
+  .header-actions, .service-presets {
+    flex: 1 1 100%;
     display: flex;
     flex-wrap: wrap;
     align-items: flex-end;
     gap: var(--space-3);
   }
+
+  .service-presets {
+    align-items: center;
+    gap: var(--space-2);
+  }
+
+  .period-label {
+    color: var(--color-text-muted);
+    font-size: 0.875rem;
+  }
+
+  .btn { min-height: 40px; }
 
   .date-range {
     display: flex;
@@ -50,7 +63,10 @@
       color: var(--color-text-muted);
     }
 
-    input[type="date"] {
+    input[type="date"], select {
+      min-width: 0;
+      min-height: 40px;
+      box-sizing: border-box;
       padding: var(--space-2) var(--space-3);
       border: 1px solid var(--color-border);
       border-radius: var(--radius-md);
@@ -62,6 +78,7 @@
 
   .export-buttons {
     display: flex;
+    flex-wrap: wrap;
     gap: var(--space-2);
   }
 
@@ -87,6 +104,15 @@
     display: flex;
     flex-wrap: wrap;
     gap: var(--space-2);
+  }
+
+  @media (max-width: 580px) {
+    .header-actions, .service-presets {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .period-label, .header-actions .btn { grid-column: 1 / -1; }
+    .date-range { min-width: 0; }
   }
 }
 

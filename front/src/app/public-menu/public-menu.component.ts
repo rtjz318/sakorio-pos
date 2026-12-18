@@ -23,6 +23,7 @@ import { LanguagePickerComponent } from '../shared/language-picker.component';
 import { LanguageService } from '../services/language.service';
 import { LegalLinksComponent } from '../shared/legal-links.component';
 import { MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
+import { publicMenuSections } from '../shared/drink-menu-order.util';
 
 @Component({
   selector: 'app-public-menu',
@@ -137,7 +138,7 @@ export class PublicMenuComponent implements OnInit, OnDestroy {
   }
 
   private setMenu(data: PublicTenantMenuResponse): void {
-    this.menu.set(data);
+    this.menu.set({ ...data, categories: publicMenuSections(data.tenant_id, data.categories) });
     this.priceBoundary.schedule(data.categories.flatMap(category => category.products), () => this.reloadMenu());
   }
 

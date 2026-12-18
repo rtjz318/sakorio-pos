@@ -52,6 +52,60 @@ async function pageFor(browser, viewport, pendingOrder = false, onlinePayment = 
   return page;
 }
 
+async function verifyDrinkOrder(browser, lunch) {
+  const page = await pageFor(browser, { width: 1024, height: 700 });
+  try {
+    const drinks = [
+      ['Chita Highball', 'Whisky', 1300],
+      ['Calpis', 'Soft Drinks', 380],
+      ['Asahi', 'Beer', 900],
+      ['Oolong Tea', 'Soft Drinks', 280],
+      ['Ayataka', 'Soft Drinks', 280],
+    ].map(([name, subcategory, price_cents], index) => ({
+      id: 40 + index, name, subcategory, category: 'Drinks', tenant_id: 3, price_cents,
+      effective_price_cents: lunch && price_cents <= 1100 ? (price_cents < 900 ? 200 : 780) : price_cents,
+      regular_price_cents: price_cents,
+    }));
+    const expected = lunch ? ['Ayataka', 'Calpis', 'Oolong Tea', 'Asahi', 'Chita Highball']
+      : ['Ayataka', 'Oolong Tea', 'Calpis', 'Asahi', 'Chita Highball'];
+    const customer = drinks.map(p => ({ ...p, price_cents: p.effective_price_cents,
+      price_formatted: (p.effective_price_cents / 100).toFixed(2) }));
+    await page.route('**/api/products', r => r.fulfill({ json: [ramen, ...drinks, chicken] }));
+    await page.route('**/api/menu/qa-table?*', r => r.fulfill({ json: {
+      tenant_id: 3, tenant_name: settings.name, table_name: table.name, table_is_active: true,
+      products: [ramen, ...customer, chicken], tenant_currency_code: 'SGD',
+    } }));
+    await page.route('**/api/public/tenants/3', r => r.fulfill({ json: settings }));
+    await page.route('**/api/public/tenants/3/menu*', r => r.fulfill({ json: {
+      tenant_id: 3, tenant_name: settings.name, currency: 'SGD', categories: [
+        { id: 'beer', name: 'Beer', products: [customer[2]] },
+        { id: 'ramen', name: 'Ramen', products: [ramen] },
+        { id: 'soft-drinks', name: 'Soft Drinks', products: customer.filter(p => p.subcategory === 'Soft Drinks') },
+        { id: 'whisky', name: 'Whisky', products: [customer[0]] },
+      ],
+    } }));
+    const checkList = async selector => {
+      const names = page.locator(selector);
+      await names.nth(expected.length - 1).waitFor();
+      assert.deepEqual(await names.allTextContents(), expected, selector);
+    };
+    await page.goto(new URL('/pos', base).href);
+    await page.locator('.table-card-main').filter({ hasText: 'T09' }).click();
+    await page.locator('.pos-service-categories button').filter({ hasText: 'Drinks' }).click();
+    await checkList('.pos-service-product-copy strong');
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
+    await checkList('.menu-category-section[aria-label="Drinks"] .product-name');
+    await page.locator('button.category-chip').filter({ hasText: 'Drinks' }).click();
+    await page.locator('.menu-category-section[aria-label="Ramen"]').waitFor({ state: 'detached' });
+    await checkList('.product-card .product-name');
+    await page.goto(new URL('/public-menu/3', base).href);
+    await checkList('#public-menu-cat-panel-drinks .public-menu-product-name');
+    assert.deepEqual(await page.locator('#public-menu-cat-panel-ramen .public-menu-product-name').allTextContents(), [ramen.name]);
+    console.log('PASS cheapest drinks first: POS, QR, public menu, ' + (lunch ? 'lunch' : 'dinner'));
+  } finally { await page.close(); }
+}
+
 async function verifyStaff(browser, viewport) {
   const page = await pageFor(browser, viewport);
   await page.goto(new URL('/pos', base).href);
@@ -586,6 +640,9 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offl
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
+    await verifyDrinkOrder(browser, false);
+    await verifyDrinkOrder(browser, true);
+    if (process.env.DRINKS_ONLY === '1') return;
     for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 450 }, { width: 1024, height: 600 }]) {
       await verifyStaff(browser, viewport);
       await verifyCustomer(browser, viewport);

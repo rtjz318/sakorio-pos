@@ -111,6 +111,9 @@
                           {{ formatPrice(product) }}
                         </span>
                       </div>
+                      @if (cat.id === 'drinks' && tenantId() === 3 && product.subcategory) {
+                        <small class="public-menu-product-desc">{{ product.subcategory }}</small>
+                      }
                       @if (product.description?.trim()) {
                         <p class="public-menu-product-desc">{{ product.description }}</p>
                       }

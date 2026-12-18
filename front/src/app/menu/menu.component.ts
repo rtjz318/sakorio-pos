@@ -12,6 +12,7 @@ import { LanguagePickerComponent } from '../shared/language-picker.component';
 import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { getSubcategoryLabel as resolveSubcategoryLabel } from '../shared/product-subcategory-label.util';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
+import { cheapestDrinksFirst } from '../shared/drink-menu-order.util';
 import { SizeReviewComponent } from '../shared/size-review.component';
 import {
   effectiveProductPriceCents,
@@ -789,7 +790,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       _source: p._source || 'unknown'
     }));
 
-    this.filteredProducts.set(filtered);
+    this.filteredProducts.set(cheapestDrinksFirst(this.tenantId, filtered, p => p.price_cents));
   }
 
   getSubcategoryLabel(subcategoryCode: string): string {

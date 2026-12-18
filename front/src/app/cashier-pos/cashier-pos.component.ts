@@ -23,6 +23,7 @@ import { StaffLayoutService } from '../services/staff-layout.service';
 import { SidebarComponent } from '../shared/sidebar.component';
 import { StaffPosToolbarComponent } from '../shared/staff-pos-toolbar.component';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
+import { cheapestDrinksFirst } from '../shared/drink-menu-order.util';
 import { SizeReviewComponent } from '../shared/size-review.component';
 import {
   effectiveProductPriceCents,
@@ -6437,12 +6438,13 @@ export class CashierPosComponent {
         questions: product.questions || [],
       }));
 
-    return [...tenantItems, ...legacyItems].sort((a, b) => {
+    const items = [...tenantItems, ...legacyItems].sort((a, b) => {
       if (a.source !== b.source) {
         return a.source === 'tenant_product' ? -1 : 1;
       }
       return a.name.localeCompare(b.name);
     });
+    return cheapestDrinksFirst(this.settings()?.id, items, p => p.priceCents);
   });
   activeProducts = computed(() => this.sellableProducts());
   productCategories = computed(() => {

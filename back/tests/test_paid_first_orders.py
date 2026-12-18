@@ -991,15 +991,14 @@ class TestPaidFirstOrders(PgClientTestCase):
 
     def _assert_late_hitpay_needs_review(self, order_id, provider):
         payload = json.dumps(provider).encode()
-        with (patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider),
-              self.assertLogs(main.logger, level="ERROR") as logged):
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider):
             result = self.client.post("/payments/hitpay/webhook", content=payload, headers={
                 "Hitpay-Signature": hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest(),
                 "Hitpay-Event-Type": "payment_request.completed",
             })
         self.assertEqual(result.status_code, 200, result.text)
         self.assertEqual(result.json(), {"status": "manual_review", "order_id": order_id})
-        self.assertIn("HitPay payment after terminal switch", logged.output[0])
+        self.assertIsNotNone(self.session.get(models.RetiredHitPayCheckout, provider["reference_number"]).verified_paid_at)
 
     def test_terminal_override_without_provider_and_late_capture_before_recording(self):
         order_id = self._draft()
@@ -1090,7 +1089,8 @@ class TestPaidFirstOrders(PgClientTestCase):
                 "Hitpay-Signature": hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest(),
                 "Hitpay-Event-Type": "payment_request.completed",
             })
-            self.assertEqual(result.status_code, 409, result.text)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["status"], "manual_review")
         order = self.session.get(models.Order, order_id, populate_existing=True)
         self.assertEqual(order.status, models.OrderStatus.cancelled)
         self.assertIsNone(order.paid_at)
@@ -1169,6 +1169,129 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(response.json()["items_remaining"], 0)
         self.assertEqual(self._all_print_jobs(order_id), [])
         self.assertNotEqual(self._draft(key="new-after-remove"), order_id)
+
+    def test_last_item_cancel_late_capture_then_separate_sale(self):
+        # C8: order disappears from the active table before the original bank return.
+        product = self.session.get(models.Product, self.product_id)
+        product.price_cents = 1127
+        self.session.commit()
+        order_id = self._draft()
+        item = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).one()
+        item.added_by_session = "original-phone"
+        self.session.commit()
+        provider = self._provider_payment(order_id) | {"amount": "22.54"}
+        provider["payments"][0].update(amount="22.54", created_at="2026-12-18T12:26:51+08:00")
+        path = f"/menu/{self.token}/order/{order_id}/items/{item.id}"
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
+              patch.object(main, "_close_cancelled_hitpay_link")):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            for phone in ("second-phone", ""):
+                params = {"qr_access": self.qr, "session_id": phone}
+                self.assertEqual(self.client.delete(path, params=params).status_code, 409)
+                self.assertEqual(self.client.delete(path.split("/items")[0], params=params).status_code, 409)
+                self.assertEqual(self.client.put(path, params=params, json={"quantity": 3}).status_code, 409)
+                view = self.client.get(f"/menu/{self.token}/order", params=params).json()["order"]
+                self.assertFalse(view["can_edit_checkout"])
+                self.assertNotIn("original-phone", json.dumps(view))
+            self.assertEqual(self.client.delete(path, params={"qr_access": self.qr, "session_id": "original-phone"}).status_code, 200)
+        replacement = self._draft(key="other-guest")
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider) as get:
+            for _ in range(2):
+                response = self._confirm(order_id)
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()["detail"]["code"], "HITPAY_CAPTURED_FOR_REVIEW")
+            self._assert_late_hitpay_needs_review(order_id, provider)
+            get.assert_called_once()
+        self.assertEqual(self.session.get(models.Table, self.table_id).active_order_id, replacement)
+        self.assertEqual(self._all_print_jobs(order_id), [])
+        self.assertEqual(self._all_print_jobs(replacement), [])
+        self.assertIsNone(self.session.get(models.Order, order_id).paid_at)
+        url = "/reports/hitpay-reviews"
+        self.assertIn(self.client.get(url).status_code, (401, 403))
+        reviews = self.client.get(url, headers=self.headers).json()
+        self.assertEqual(len(reviews), 1)
+        self.assertEqual(reviews[0]["amount_cents"], 2254)
+        self.assertEqual(reviews[0]["table_name"], "QA table")
+        self.assertEqual(reviews[0]["reference"], provider["reference_number"])
+        self.assertNotIn(provider["id"], json.dumps(reviews))
+        tenant = self.session.get(models.Tenant, product.tenant_id)
+        tenant.timezone = "Asia/Singapore"
+        self.session.commit()
+        def report(start, end):
+            return self.client.get("/reports/sales", headers=self.headers, params={
+                "from_date": "2026-12-18", "to_date": "2026-12-18", "from_time": start, "to_time": end,
+            }).json()
+        data = report("12:15", "12:30")
+        self.assertEqual(data["hitpay_reviews"][0]["local_time"], "2026-12-18 12:26:51")
+        self.assertEqual(data["summary"]["total_collected_cents"], 0)
+        self.assertEqual(report("12:30", "13:00")["hitpay_reviews"], [])
+
+    def test_upgrade_recovers_old_cancelled_checkout_only_for_its_tenant(self):
+        order_id = self._draft()
+        provider = self._provider_payment(order_id)
+        with patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+        order = self.session.get(models.Order, order_id)
+        order.status = models.OrderStatus.cancelled
+        self.session.get(models.Table, self.table_id).active_order_id = None
+        self.session.commit()
+        ref = provider["reference_number"]
+        self.assertIsNone(self.session.get(models.RetiredHitPayCheckout, ref))
+        path = Path(__file__).resolve().parents[1] / "migrations"
+        sql = (path / "20261218050000_track_late_hitpay.sql").read_text(encoding="utf-8")
+        for _ in range(2):
+            for statement in MigrationRunner(path)._split_sql_statements(sql):
+                self.session.execute(text(statement))
+            self.session.commit()
+        row = self.session.get(models.RetiredHitPayCheckout, ref)
+        self.assertIsNotNone(row.next_check_at)
+        self.assertIsNone(row.verified_paid_at)
+        row.next_check_at = datetime.now(timezone.utc) - timedelta(days=90)
+        self.session.commit()
+        with (patch.object(main, "Session", side_effect=lambda *_: self._test_cleanup_session()),
+              patch.object(main, "_hitpay_retrieve_payment_request", return_value=provider)):
+            self.assertTrue(main._check_next_retired_checkout())
+        url = "/reports/hitpay-reviews"
+        self.assertEqual([r["reference"] for r in self.client.get(url, headers=self.headers).json()], [ref])
+        self.assertEqual(self._all_print_jobs(order_id), [])
+        self.assertIsNone(self.session.get(models.Order, order_id).paid_at)
+        other = models.Tenant(name="Other review QA tenant")
+        self.session.add(other)
+        self.session.flush()
+        owner = models.User(email=f"other-review-{uuid4().hex}@sakorio.sg", hashed_password="unused",
+                            full_name="Other owner", tenant_id=other.id, role=models.UserRole.owner)
+        self.session.add(owner)
+        self.session.commit()
+        token = security.create_access_token({"sub": owner.email, "tenant_id": other.id,
+            "token_version": owner.token_version}, expires_delta=timedelta(minutes=5))
+        response = self.client.get(url, headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), [])
+
+    def test_late_capture_worker_recovers_without_browser_or_webhook(self):
+        order_id = self._draft()
+        provider = self._provider_payment(order_id)
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
+              patch.object(main, "_close_cancelled_hitpay_link")):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+            self.assertEqual(self.client.delete(f"/menu/{self.token}/order/{order_id}", params={"qr_access": self.qr}).status_code, 200)
+        ref = provider["reference_number"]
+        with (patch.object(main, "Session", side_effect=lambda *_: self._test_cleanup_session()),
+              patch.object(main, "_hitpay_retrieve_payment_request", side_effect=[
+                  requests.Timeout, provider | {"currency": "USD"}, provider | {"amount": "0.10"},
+                  provider | {"reference_number": "other"}, provider | {"id": "unrelated"}, provider,
+              ]) as get):
+            for attempt in range(6):
+                row = self.session.get(models.RetiredHitPayCheckout, ref, populate_existing=True)
+                self.assertIsNone(row.verified_paid_at)
+                row.next_check_at = datetime.now(timezone.utc) - timedelta(days=90)
+                self.session.commit()
+                self.assertTrue(main._check_next_retired_checkout())
+            self.assertEqual(get.call_count, 6)
+            row = self.session.get(models.RetiredHitPayCheckout, ref, populate_existing=True)
+            self.assertIsNotNone(row.verified_paid_at)
+            self.assertIsNone(row.next_check_at)
+        self.assertEqual(self._all_print_jobs(order_id), [])
 
     def test_mor_d02_confirmed_terminal_payment_and_served_then_close(self):
         order_id = self._draft(staff=True)

@@ -49,6 +49,7 @@ interface PlacedOrder {
   paymentBeforePrep?: boolean;
   counterPaymentRequested?: boolean;
   onlineCheckoutStarted?: boolean;
+  canEditCheckout?: boolean;
   staffTerminalCheckout?: boolean;
 }
 
@@ -1458,6 +1459,7 @@ export class MenuComponent implements OnInit, OnDestroy {
             paymentBeforePrep: !!response.order.payment_before_prep,
             counterPaymentRequested: !!response.order.counter_payment_requested,
             onlineCheckoutStarted: !!response.order.online_checkout_started,
+            canEditCheckout: response.order.can_edit_checkout !== false,
             staffTerminalCheckout: !!response.order.staff_terminal_checkout,
           };
           this.placedOrders.set([order]);
@@ -1495,7 +1497,7 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   canCancelOrder(order: PlacedOrder): boolean {
     // Can cancel if order is pending and has no items in preparing/ready/delivered status
-    if (order.staffTerminalCheckout || order.status === 'paid' || order.status === 'completed' || order.status === 'cancelled') {
+    if (order.canEditCheckout === false || order.staffTerminalCheckout || order.status === 'paid' || order.status === 'completed' || order.status === 'cancelled') {
       return false;
     }
     // Check if any items are being prepared, ready, or delivered

@@ -1,4 +1,12 @@
 {
+  "HITPAY_REVIEW": {
+    "TITLE": "HitPay-Zahlungen zur Prüfung",
+    "GUIDANCE": "Zahlung für eine geänderte Bestellung erhalten. Nicht im Umsatz enthalten. Vor erneutem Kassieren Bestellung und Zahlung bei HitPay prüfen.",
+    "VERIFIED": "Geprüft",
+    "UNAVAILABLE": "HitPay-Prüfungen konnten nicht geladen werden. Belege vor dem Abgleich aktualisieren.",
+    "RETURN": "HitPay hat die Zahlung erhalten, aber die Bestellung wurde geändert. Nicht erneut zahlen. Bitte dem Personal die Bestellnummer zeigen.",
+    "OTHER_DEVICE": "Zahlung auf einem anderen Gerät läuft. Änderungen dort vornehmen oder das Personal fragen."
+  },
   "VERIFIED_REFUNDS": {
     "NO_RETURN": "Abbrechen – kein Geld zurückgegeben",
     "NO_RETURN_CONFIRM": "Diese manuelle Rückzahlung nur abbrechen, wenn kein Geld zurückgegeben wurde. Fortfahren?",

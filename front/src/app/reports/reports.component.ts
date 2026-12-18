@@ -20,6 +20,7 @@ import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { forkJoin } from 'rxjs';
 import { SidebarComponent } from '../shared/sidebar.component';
+import { HitPayReviewsComponent } from '../shared/hitpay-reviews.component';
 import {
   ApiService,
   AttendancePaySummary,
@@ -50,7 +51,7 @@ export type ReportsDatePreset =
 @Component({
   selector: 'app-reports',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, TranslateModule],
+  imports: [CommonModule, FormsModule, RouterLink, SidebarComponent, TranslateModule, HitPayReviewsComponent],
   templateUrl: './reports.component.html',
   styleUrl: './reports.component.scss',
 })

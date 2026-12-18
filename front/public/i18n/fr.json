@@ -1,4 +1,12 @@
 {
+  "HITPAY_REVIEW": {
+    "TITLE": "Paiements HitPay à vérifier",
+    "GUIDANCE": "Paiement reçu pour une commande modifiée. Hors ventes. Vérifiez les plats servis et le paiement dans HitPay avant tout nouvel encaissement.",
+    "VERIFIED": "Vérifié",
+    "UNAVAILABLE": "Vérifications HitPay indisponibles. Actualisez les reçus avant le rapprochement.",
+    "RETURN": "HitPay a reçu votre paiement, mais la commande a changé. Ne payez pas à nouveau. Montrez ce numéro au personnel.",
+    "OTHER_DEVICE": "Paiement en cours sur un autre appareil. Modifiez la commande sur celui-ci ou contactez le personnel."
+  },
   "VERIFIED_REFUNDS": {
     "NO_RETURN": "Annuler — aucun fonds restitué",
     "NO_RETURN_CONFIRM": "Annulez ce remboursement manuel uniquement si aucun fonds n’a été restitué. Continuer ?",

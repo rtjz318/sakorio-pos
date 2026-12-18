@@ -1708,7 +1708,18 @@ export interface ReportHours {
   to_time: string;
 }
 
+export interface HitPayReview {
+  order_id: number;
+  table_name: string | null;
+  reference: string;
+  amount_cents: number;
+  currency: string;
+  local_time: string;
+  time_is_verification: boolean;
+}
+
 export interface SalesReport {
+  hitpay_reviews?: HitPayReview[];
   from_date: string;
   to_date: string;
   from_time?: string | null;
@@ -2910,6 +2921,10 @@ export class ApiService {
   }
 
   // Reports (sales / revenue analysis)
+  getHitPayReviews(): Observable<HitPayReview[]> {
+    return this.http.get<HitPayReview[]>(`${this.apiUrl}/reports/hitpay-reviews`);
+  }
+
   getSalesReports(fromDate: string, toDate: string, hours?: ReportHours): Observable<SalesReport> {
     const params: Record<string, string> = { from_date: fromDate, to_date: toDate, ...hours };
     return this.http.get<SalesReport>(`${this.apiUrl}/reports/sales`, { params });

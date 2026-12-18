@@ -1,4 +1,12 @@
 {
+  "HITPAY_REVIEW": {
+    "TITLE": "Pagaments de HitPay per revisar",
+    "GUIDANCE": "Pagament rebut per una comanda modificada. No inclòs en les vendes. Comprova què s’ha servit i verifica-ho a HitPay abans de tornar a cobrar.",
+    "VERIFIED": "Verificat",
+    "UNAVAILABLE": "No s’han pogut carregar les revisions de HitPay. Actualitza els rebuts abans de conciliar.",
+    "RETURN": "HitPay ha rebut el pagament, però la comanda ha canviat. No tornis a pagar. Mostra aquest número al personal.",
+    "OTHER_DEVICE": "S’està pagant en un altre dispositiu. Fes-hi els canvis o demana ajuda al personal."
+  },
   "VERIFIED_REFUNDS": {
     "NO_RETURN": "Cancel·lar: no s’han retornat diners",
     "NO_RETURN_CONFIRM": "Cancel·la aquest reemborsament manual només si no s’han retornat diners. Vols continuar?",

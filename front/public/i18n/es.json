@@ -1,4 +1,12 @@
 {
+  "HITPAY_REVIEW": {
+    "TITLE": "Pagos de HitPay para revisar",
+    "GUIDANCE": "Pago recibido por un pedido modificado. No incluido en ventas. Comprueba qué se sirvió y verifica en HitPay antes de volver a cobrar.",
+    "VERIFIED": "Verificado",
+    "UNAVAILABLE": "No se pudo cargar la revisión de HitPay. Actualiza los recibos antes de conciliar.",
+    "RETURN": "HitPay recibió tu pago, pero el pedido cambió. No vuelvas a pagar. Muestra este número al personal.",
+    "OTHER_DEVICE": "El pago está en curso en otro dispositivo. Haz los cambios allí o consulta al personal."
+  },
   "VERIFIED_REFUNDS": {
     "NO_RETURN": "Cancelar: no se devolvió dinero",
     "NO_RETURN_CONFIRM": "Cancela este reembolso manual solo si no se devolvió dinero. ¿Continuar?",

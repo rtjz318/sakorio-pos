@@ -131,6 +131,41 @@ def _in_range(
     return value is not None and from_date <= value <= to_date
 
 
+def _hitpay_reviews(session: Session, tenant_id: int, tz, dates=None, window=None) -> list[dict]:
+    """Exception ledger only. Do not join these rows to revenue, item or refund totals."""
+    attempt, order, table = models.RetiredHitPayCheckout, models.Order, models.Table
+    rows = session.exec(
+        select(attempt, order.id, table.name)
+        .join(order, order.id == attempt.order_id)
+        .outerjoin(table, (table.id == order.table_id) & (table.tenant_id == tenant_id))
+        .where(order.tenant_id == tenant_id, attempt.verified_paid_at.is_not(None))
+        .order_by(attempt.verified_paid_at.desc())
+    )
+    reviews = []
+    for payment, order_id, table_name in rows:
+        timestamp = payment.captured_at or payment.verified_paid_at
+        if dates and not _in_range(timestamp, *dates, tz, window):
+            continue
+        reviews.append({
+            "order_id": order_id, "table_name": table_name, "reference": payment.reference,
+            "amount_cents": payment.expected_cents, "currency": payment.expected_currency,
+            "local_time": _as_utc(timestamp).astimezone(tz).strftime("%Y-%m-%d %H:%M:%S"),
+            "time_is_verification": payment.captured_at is None,
+        })
+    return reviews
+
+
+@router.get("/hitpay-reviews")
+@admin_user_limit()
+def get_hitpay_reviews(
+    request: Request, response: Response,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_READ))],
+    session: Session = Depends(get_session),
+) -> list[dict]:
+    tenant_id = current_user.tenant_id
+    return _hitpay_reviews(session, tenant_id, _tenant_report_timezone(session, tenant_id))
+
+
 def _queue_entry_was_seated(entry: models.GuestQueueEntry) -> bool:
     """Return the durable seating outcome even after the live status is completed."""
     status = entry.status.value if hasattr(entry.status, "value") else str(entry.status or "")
@@ -636,6 +671,7 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
         "from_time": from_time,
         "to_time": to_time,
         "timezone": str(report_timezone),
+        "hitpay_reviews": _hitpay_reviews(session, tenant_id, report_timezone, (from_date, to_date), window),
         "lunch_start": LUNCH_START.strftime("%H:%M"),
         "lunch_end": LUNCH_END.strftime("%H:%M"),
         "summary": {

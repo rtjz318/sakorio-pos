@@ -92,6 +92,7 @@
   } @else if (filtersChanged() && report()) {
     <div class="loading-state" role="status">Apply filters to see sales for the selected dates and hours.</div>
   } @else if (report(); as r) {
+    <app-hitpay-reviews [reviews]="r.hitpay_reviews ?? []" />
     <section class="manager-handover-strip" data-testid="reports-manager-handover">
       <article class="handover-card handover-card--range">
         <span>Sales by payment time</span>

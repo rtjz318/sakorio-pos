@@ -1030,6 +1030,10 @@ class RetiredHitPayCheckout(SQLModel, table=True):
     expected_cents: int | None = None
     expected_currency: str | None = None
     verified_paid_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+    captured_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True)))
+    retired_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc),
+                                 sa_column=Column(DateTime(timezone=True), nullable=False))
+    next_check_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), index=True))
 
 
 class ReceiptAdjustmentType(str, Enum):

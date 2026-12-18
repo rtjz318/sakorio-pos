@@ -1,4 +1,12 @@
 {
+  "HITPAY_REVIEW": {
+    "TITLE": "HitPay payments for review",
+    "GUIDANCE": "Payment received for a changed order. Not included in sales. Check what was served and verify in HitPay before collecting again.",
+    "VERIFIED": "Verified",
+    "UNAVAILABLE": "Could not load HitPay reviews. Refresh receipts before reconciling.",
+    "RETURN": "HitPay received your payment, but the order changed. Do not pay again. Show this order number to staff.",
+    "OTHER_DEVICE": "Checkout is in progress on another device. Make changes there or ask staff."
+  },
   "VERIFIED_REFUNDS": {
     "NO_RETURN": "Cancel — no money returned",
     "NO_RETURN_CONFIRM": "Cancel this manual refund only if no money was returned. Continue?",

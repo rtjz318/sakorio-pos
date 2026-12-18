@@ -1,4 +1,12 @@
 {
+  "HITPAY_REVIEW": {
+    "TITLE": "待核对的 HitPay 付款",
+    "GUIDANCE": "订单变更后已收到付款，未计入销售额。再次收款前，请核对已上菜品及 HitPay 交易。",
+    "VERIFIED": "核实时间",
+    "UNAVAILABLE": "无法加载 HitPay 待核对款项。请刷新收据后再对账。",
+    "RETURN": "HitPay 已收到您的付款，但订单已更改。请勿重复付款，请向店员出示此订单号。",
+    "OTHER_DEVICE": "另一台设备正在结账。请在该设备上修改订单或联系店员。"
+  },
   "VERIFIED_REFUNDS": {
     "NO_RETURN": "取消 — 未退回款项",
     "NO_RETURN_CONFIRM": "只有尚未退回款项时才能取消手动退款。继续吗？",

@@ -3,7 +3,7 @@ import { Component, DestroyRef, HostListener, computed, inject, signal } from '@
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
-import { TranslatePipe } from '@ngx-translate/core';
+import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import { auditTime, catchError, filter, forkJoin, firstValueFrom, of, timeout } from 'rxjs';
 import {
   ApiService,
@@ -6213,6 +6213,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 })
 export class CashierPosComponent {
   private api = inject(ApiService);
+  private readonly checkoutTranslation = inject(TranslateService);
   staffLayout = inject(StaffLayoutService);
   private route = inject(ActivatedRoute);
   private router = inject(Router);
@@ -9881,8 +9882,10 @@ export class CashierPosComponent {
         });
       }
       await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
-    } catch {
-      // Leave the order unpaid in the UI. The same link can be reopened later.
+    } catch (err: any) {
+      if (err?.error?.detail?.code === 'HITPAY_CAPTURED_FOR_REVIEW') {
+        this.error.set(`#${normalizedOrderId} · ${this.checkoutTranslation.instant('HITPAY_REVIEW.GUIDANCE')}`);
+      }
     }
   }
 

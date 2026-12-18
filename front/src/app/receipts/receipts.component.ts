@@ -1,12 +1,15 @@
 import { CommonModule } from '@angular/common';
-import { Component, OnInit, computed, inject, signal } from '@angular/core';
+import { Component, OnInit, computed, inject, signal, DestroyRef } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
-import { finalize, forkJoin } from 'rxjs';
+import { catchError, exhaustMap, finalize, forkJoin, of, Subject, timer, merge } from 'rxjs';
+import { HitPayReviewsComponent } from '../shared/hitpay-reviews.component';
 
 import {
   ApiService,
+  HitPayReview,
   Order,
   OrderItem,
   ReceiptRefund,
@@ -23,7 +26,7 @@ type AdjustmentMode = 'refund' | 'refund_all' | 'resolve_refund' | 'void' | 'rem
 @Component({
   selector: 'app-receipts',
   standalone: true,
-  imports: [CommonModule, FormsModule, RouterLink, TranslatePipe, SidebarComponent, StaffPosToolbarComponent],
+  imports: [CommonModule, FormsModule, RouterLink, TranslatePipe, SidebarComponent, StaffPosToolbarComponent, HitPayReviewsComponent],
   template: `
     <app-sidebar>
       <div class="page-shell">
@@ -47,6 +50,10 @@ type AdjustmentMode = 'refund' | 'refund_all' | 'resolve_refund' | 'void' | 'rem
           </div>
         }
 
+        @if (reviewUnavailable()) {
+          <p role="alert">{{ 'HITPAY_REVIEW.UNAVAILABLE' | translate }}</p>
+        }
+        <app-hitpay-reviews [reviews]="reviews()" />
         <section class="summary-grid" aria-label="Receipt totals">
           <article><span>Receipts</span><strong>{{ filteredReceipts().length }}</strong></article>
           <article><span>Gross collected</span><strong>{{ money(summary().gross) }}</strong></article>
@@ -531,11 +538,24 @@ export class ReceiptsComponent implements OnInit {
     ),
   );
 
+  readonly reviews = signal<HitPayReview[]>([]);
+  readonly reviewUnavailable = signal(false);
+  private readonly refreshReviews = new Subject<void>();
+  private readonly destroyRef = inject(DestroyRef);
+
   ngOnInit(): void {
+    merge(this.refreshReviews, timer(30000, 30000)).pipe(
+      exhaustMap(() => this.api.getHitPayReviews().pipe(catchError(() => of(null)))),
+      takeUntilDestroyed(this.destroyRef),
+    ).subscribe(rows => {
+      this.reviewUnavailable.set(rows === null);
+      if (rows) this.reviews.set(rows);
+    });
     this.loadReceipts();
   }
 
   loadReceipts(): void {
+    this.refreshReviews.next();
     this.loading.set(true);
     this.error.set('');
     forkJoin({ receipts: this.api.getOrders(true, false, true), tenant: this.api.getTenantServiceSettings() })

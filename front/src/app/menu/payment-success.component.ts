@@ -11,6 +11,10 @@ import { TranslateModule } from '@ngx-translate/core';
     <div class="payment-success-page">
       @if (loading()) {
         <p>{{ 'PAYMENTS.PROCESSING' | translate }}</p>
+      } @else if (reviewOrder()) {
+        <h1>HitPay · #{{ reviewOrder() }}</h1>
+        <p role="alert">{{ 'HITPAY_REVIEW.RETURN' | translate }}</p>
+        <a [routerLink]="['/menu', tableToken()]" [queryParams]="menuQuery()">{{ 'MENU.BACK_TO_MENU' | translate }}</a>
       } @else if (error()) {
         <p class="error">{{ errorMessage() }}</p>
         <a [routerLink]="['/menu', tableToken()]" [queryParams]="menuQuery()">{{ 'COMMON.BACK' | translate }}</a>
@@ -53,6 +57,7 @@ export class PaymentSuccessComponent implements OnInit {
 
   loading = signal(true);
   error = signal(false);
+  reviewOrder = signal<number | null>(null);
   errorMessage = signal('');
   tableToken = signal('');
   menuQuery = signal<{ qr_access?: string; staff_access?: string }>({});
@@ -101,6 +106,7 @@ export class PaymentSuccessComponent implements OnInit {
       error: (err) => {
         this.error.set(true);
         const detail = err.error?.detail;
+        if (detail?.code === 'HITPAY_CAPTURED_FOR_REVIEW') this.reviewOrder.set(orderIdNum);
         this.errorMessage.set(typeof detail === 'string' ? detail : detail?.message || 'Payment confirmation failed.');
         this.loading.set(false);
       },

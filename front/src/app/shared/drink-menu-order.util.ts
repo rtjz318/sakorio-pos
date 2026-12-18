@@ -1,6 +1,11 @@
 import type { PublicTenantMenuCategory, PublicTenantMenuProduct } from '../services/api.service';
 
-type MenuItem = { category?: string | null; name: string };
+type MenuItem = {
+  category?: string | null;
+  name: string;
+  regular_price_cents?: number;
+  regularPriceCents?: number;
+};
 
 function isDrink(item: MenuItem): boolean {
   return item.category?.trim().toLowerCase() === 'drinks';
@@ -15,7 +20,10 @@ export function cheapestDrinksFirst<T extends MenuItem>(
   if (tenantId !== 3) return items;
   const drinks = items.filter(isDrink);
   if (drinks.length < 2) return items;
-  drinks.sort((a, b) => displayedCents(a) - displayedCents(b) || a.name.localeCompare(b.name));
+  // Lunch can make several different crossed-out prices equal. Keep those ascending too.
+  const regular = (item: T) => item.regular_price_cents ?? item.regularPriceCents ?? displayedCents(item);
+  drinks.sort((a, b) =>
+    displayedCents(a) - displayedCents(b) || regular(a) - regular(b) || a.name.localeCompare(b.name));
   let next = 0;
   return items.map(item => isDrink(item) ? drinks[next++] : item);
 }

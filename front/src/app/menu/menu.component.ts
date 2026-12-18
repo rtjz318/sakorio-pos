@@ -431,7 +431,7 @@ export class MenuComponent implements OnInit, OnDestroy {
           ...product,
           _source: product._source || 'unknown'
         }));
-        this.products.set(productsWithSource);
+        this.products.set(cheapestDrinksFirst(data.tenant_id, productsWithSource, p => p.price_cents));
         this.priceBoundary.schedule(productsWithSource, () => this.loadMenu());
         const refreshed = (old: Product) => productsWithSource.find(product =>
           product.id === old.id && product._source === old._source);
@@ -790,7 +790,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       _source: p._source || 'unknown'
     }));
 
-    this.filteredProducts.set(cheapestDrinksFirst(this.tenantId, filtered, p => p.price_cents));
+    this.filteredProducts.set(filtered);
   }
 
   getSubcategoryLabel(subcategoryCode: string): string {

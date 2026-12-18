@@ -11,6 +11,7 @@ from app.public_tenant_menu import (
     assert_no_sensitive_product_fields,
     format_public_price,
     group_products_into_categories,
+    sort_menu_drinks,
 )
 
 
@@ -281,6 +282,22 @@ class TestPublicTenantMenu(PgClientTestCase):
 
 
 class TestGroupProductsIntoCategories(unittest.TestCase):
+    def test_morinaga_drinks_use_current_then_regular_price_across_types(self):
+        beer = dict(name="Beer", category="Drinks", subcategory="Beer", price_cents=780)
+        tea = dict(name="Tea", category="Drinks", subcategory="Soft Drinks",
+                   price_cents=200, regular_price_cents=280)
+        calpis = dict(tea, name="Calpis", regular_price_cents=380)
+        food = dict(name="Ramen", category="Ramen", price_cents=100)
+        rows = [beer, food, calpis, tea]
+        sort_menu_drinks(rows, 4)
+        self.assertEqual(rows, [beer, food, calpis, tea])
+        self.assertEqual(len(group_products_into_categories(rows, tenant_id=4)), 3)
+        sections = group_products_into_categories(rows, tenant_id=3)
+        self.assertEqual([s["name"] for s in sections], ["Drinks", "Ramen"])
+        self.assertEqual(sections[0]["products"], [tea, calpis, beer])
+        sort_menu_drinks(rows, 3)
+        self.assertEqual(rows, [tea, food, calpis, beer])
+
     def test_unit_grouping_prefers_subcategory(self):
         products = [
             {

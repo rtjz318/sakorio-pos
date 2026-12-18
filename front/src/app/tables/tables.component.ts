@@ -17,6 +17,7 @@ import { findNonOverlappingDefaultPosition } from './table-floor-layout.util';
 import { tableMenuUrl } from '../shared/host-portal.util';
 import { TableQrPrintComponent } from '../shared/table-qr-print.component';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh, withEffectiveMenuPrice } from '../shared/scheduled-menu-price.util';
+import { cheapestDrinksFirst } from '../shared/drink-menu-order.util';
 import { SizeReviewComponent } from '../shared/size-review.component';
 import {
   effectiveProductPriceCents,
@@ -3215,7 +3216,7 @@ export class TablesComponent implements OnInit {
         if (this.quickOrderTable()?.id === tableId) {
           const available = products.filter(p => p.id != null && p.ordering_category !== null)
             .map(p => withEffectiveMenuPrice({ ...p, category: p.ordering_category ?? p.category }));
-          this.quickOrderProducts.set(available);
+          this.quickOrderProducts.set(cheapestDrinksFirst(products[0]?.tenant_id, available, p => p.price_cents));
           if (!this.quickOrderCategories().includes(this.quickOrderCategory())) this.quickOrderCategory.set('All items');
           this.priceBoundary.schedule(products, () => this.refreshQuickMenu(tableId, true));
           if (repriceCart) {

@@ -326,7 +326,28 @@ def _section_sort_key(display_name: str) -> tuple[int, str]:
     return (rank, display_name.lower())
 
 
-def group_products_into_categories(products: list[dict], lang: str = "en") -> list[dict]:
+def _is_drink(product: dict) -> bool:
+    return (product.get("category") or "").strip().casefold() == "drinks"
+
+
+def sort_menu_drinks(products: list[dict], tenant_id: int | None) -> None:
+    """Serve Morinaga's current drink prices in order even to cached menu clients."""
+    if tenant_id != 3:
+        return
+    slots = [i for i, product in enumerate(products) if _is_drink(product)]
+    drinks = sorted(
+        (products[i] for i in slots),
+        key=lambda p: (
+            p["price_cents"], p.get("regular_price_cents") or p["price_cents"], p["name"].casefold()
+        ),
+    )
+    for i, drink in zip(slots, drinks):
+        products[i] = drink
+
+
+def group_products_into_categories(
+    products: list[dict], lang: str = "en", *, tenant_id: int | None = None
+) -> list[dict]:
     """
     Group flat product dicts into menu sections for public/marketing UIs.
 
@@ -337,7 +358,7 @@ def group_products_into_categories(products: list[dict], lang: str = "en") -> li
     section_titles: dict[str, str] = {}
 
     for product in products:
-        title = _public_menu_section_title(product, lang)
+        title = "Drinks" if tenant_id == 3 and _is_drink(product) else _public_menu_section_title(product, lang)
         section_id = _category_slug(title)
         section_titles.setdefault(section_id, title)
         by_section.setdefault(section_id, []).append(product)
@@ -349,6 +370,7 @@ def group_products_into_categories(products: list[dict], lang: str = "en") -> li
     ):
         title = section_titles[section_id]
         items = sorted(by_section[section_id], key=lambda p: (p.get("name") or "").lower())
+        sort_menu_drinks(items, tenant_id)
         categories.append(
             {
                 "id": section_id,
@@ -381,7 +403,7 @@ def build_public_tenant_menu(
             tenant_name = translated
 
     products = _load_flat_products(session, tenant_id, lang, currency_code)
-    categories = group_products_into_categories(products, lang)
+    categories = group_products_into_categories(products, lang, tenant_id=tenant_id)
 
     return {
         "tenant_id": tenant_id,

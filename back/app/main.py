@@ -56,6 +56,7 @@ from .delivery_integration_routes import (
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
 from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts
+from .public_tenant_menu import sort_menu_drinks
 from .lunch_menu_pricing import (
     LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting, override_deadline,
 )
@@ -13536,6 +13537,7 @@ def get_menu(
 
         products_list.append(product_data)
 
+    sort_menu_drinks(products_list, table.tenant_id)
     # Build tenant response data
     table_session_started_at = table.activated_at
     if table_session_started_at and table_session_started_at.tzinfo is None:

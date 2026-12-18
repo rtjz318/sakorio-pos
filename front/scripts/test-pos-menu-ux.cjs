@@ -66,11 +66,10 @@ async function verifyDrinkOrder(browser, lunch) {
       effective_price_cents: lunch && price_cents <= 1100 ? (price_cents < 900 ? 200 : 780) : price_cents,
       regular_price_cents: price_cents,
     }));
-    const expected = lunch ? ['Ayataka', 'Calpis', 'Oolong Tea', 'Asahi', 'Chita Highball']
-      : ['Ayataka', 'Oolong Tea', 'Calpis', 'Asahi', 'Chita Highball'];
+    const expected = ['Ayataka', 'Oolong Tea', 'Calpis', 'Asahi', 'Chita Highball'];
     const customer = drinks.map(p => ({ ...p, price_cents: p.effective_price_cents,
       price_formatted: (p.effective_price_cents / 100).toFixed(2) }));
-    await page.route('**/api/products', r => r.fulfill({ json: [ramen, ...drinks, chicken] }));
+    await page.route('**/api/products', r => r.fulfill({ json: [ramen, ...drinks, chicken].map(p => ({ ...p, tenant_id: 3 })) }));
     await page.route('**/api/menu/qa-table?*', r => r.fulfill({ json: {
       tenant_id: 3, tenant_name: settings.name, table_name: table.name, table_is_active: true,
       products: [ramen, ...customer, chicken], tenant_currency_code: 'SGD',
@@ -93,6 +92,17 @@ async function verifyDrinkOrder(browser, lunch) {
     await page.locator('.table-card-main').filter({ hasText: 'T09' }).click();
     await page.locator('.pos-service-categories button').filter({ hasText: 'Drinks' }).click();
     await checkList('.pos-service-product-copy strong');
+    await page.goto(new URL('/products', base).href);
+    await page.getByRole('button', { name: 'Drinks', exact: true }).click();
+    await page.locator('tbody tr').filter({ hasText: ramen.name }).waitFor({ state: 'detached' });
+    await checkList('tbody tr td:nth-child(2) > div');
+    await page.route('**/api/floors', r => r.fulfill({ json: [{ id: 1, name: 'Main' }] }));
+    await page.route('**/api/tables/with-status', r => r.fulfill({ json: [{ ...table, floor_id: 1 }] }));
+    await page.goto(new URL('/tables', base).href);
+    await page.getByRole('button', { name: 'Start order', exact: true }).click();
+    await page.locator('.quick-categories button').filter({ hasText: 'Drinks' }).click();
+    await page.locator('.quick-product-copy strong').filter({ hasText: ramen.name }).waitFor({ state: 'detached' });
+    await checkList('.quick-product-copy strong');
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
     await checkList('.menu-category-section[aria-label="Drinks"] .product-name');
@@ -102,7 +112,7 @@ async function verifyDrinkOrder(browser, lunch) {
     await page.goto(new URL('/public-menu/3', base).href);
     await checkList('#public-menu-cat-panel-drinks .public-menu-product-name');
     assert.deepEqual(await page.locator('#public-menu-cat-panel-ramen .public-menu-product-name').allTextContents(), [ramen.name]);
-    console.log('PASS cheapest drinks first: POS, QR, public menu, ' + (lunch ? 'lunch' : 'dinner'));
+    console.log('PASS cheapest drinks first: POS, Products, Tables, QR, public menu, ' + (lunch ? 'lunch' : 'dinner'));
   } finally { await page.close(); }
 }
 

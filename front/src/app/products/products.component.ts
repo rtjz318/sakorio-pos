@@ -10,6 +10,7 @@ import { intlLocaleFromTranslate } from '../shared/intl-locale';
 import { currencySymbolFromIsoCode } from '../shared/currency-symbol';
 import { getSubcategoryLabel as resolveSubcategoryLabel } from '../shared/product-subcategory-label.util';
 import { MAX_IMAGE_UPLOAD_BYTES, MAX_IMAGE_UPLOAD_MB } from '../shared/image-upload-limits';
+import { cheapestDrinksFirst } from '../shared/drink-menu-order.util';
 import { CategoriesComponent } from './categories.component';
 import { PricingHelperComponent } from './pricing-helper.component';
 import { ProductBulkImportComponent } from './product-bulk-import.component';
@@ -918,7 +919,7 @@ export class ProductsComponent implements OnInit {
     this.loading.set(true);
     this.api.getProducts().subscribe({
       next: (products) => {
-        this.products.set(products);
+        this.products.set(cheapestDrinksFirst(products[0]?.tenant_id, products, p => p.price_cents));
         this.updateAvailableCategories();
         this.applyFilters();
         this.loading.set(false);

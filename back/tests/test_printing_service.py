@@ -57,6 +57,26 @@ def test_morinaga_noodle_lane_preserves_other_products_custom_stations_and_tenan
         }
 
 
+def test_morinaga_groups_only_new_lines_and_keeps_distinct_bowl_instructions():
+    tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False)
+    order = models.Order(id=55, tenant_id=3, table_id=7)
+    table = models.Table(id=7, tenant_id=3, name="C1")
+    def send(lines):
+        return enqueue_kitchen_receipts(_Session([], []), tenant=tenant, table=table, order=order, lines=lines)
+
+    bowl = {"name": "M1 Mazesoba Dry Noodles", "quantity": 2, "customization": "Noodle size: Regular"}
+    first, = send([bowl, {**bowl, "quantity": 1, "notes": "No oil", "customization": "Noodle size: Large"}])
+    assert [(i["quantity"], i["customization"], i["notes"]) for i in first.payload["items"]] == [
+        (2, "Noodle size: Regular", None), (1, "Noodle size: Large", "No oil"),
+    ]
+    extra, = send([bowl])
+    assert first.dedupe_key != extra.dedupe_key
+    assert len(extra.payload["items"]) == 1
+    assert len(first.payload["items"]) == 2
+    oversized = send([bowl] * (MAX_RECEIPT_ITEMS + 1))
+    assert [len(j.payload["items"]) for j in oversized] == [MAX_RECEIPT_ITEMS, 1]
+
+
 def test_new_round_creates_one_preparation_receipt_per_ordered_unit():
     kitchen = models.KitchenStation(
         id=10, tenant_id=1, name="Main Kitchen", sort_order=1, display_route="kitchen"

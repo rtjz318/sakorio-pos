@@ -216,11 +216,15 @@ export class MenuComponent implements OnInit, OnDestroy {
     return orders[0].status === 'paid';
   });
 
-  // Featured products (first 5 with images, for now)
   featuredProducts = computed(() => {
-    return this.products()
-      .filter(p => p.image_filename)
-      .slice(0, 6);
+    const products = this.products();
+    if (this.tenantId === 3 && this.tenantName().trim().toLowerCase() === 'morinaga ramen izakaya') {
+      // Use only dishes returned for this service. Never substitute a spicy or special variant.
+      return ['M1', 'R7', 'R3', 'T1']
+        .map(code => products.find(p => p.name.trim().toUpperCase().startsWith(code + ' ')))
+        .filter((p): p is Product => !!p);
+    }
+    return products.filter(p => p.image_filename).slice(0, 6);
   });
 
   groupedFilteredProducts = computed<MenuCategoryGroup[]>(() => {
@@ -432,6 +436,7 @@ export class MenuComponent implements OnInit, OnDestroy {
           ...product,
           _source: product._source || 'unknown'
         }));
+        this.tenantId = data.tenant_id;
         this.products.set(cheapestDrinksFirst(data.tenant_id, productsWithSource, p => p.price_cents));
         this.priceBoundary.schedule(productsWithSource, () => this.loadMenu());
         const refreshed = (old: Product) => productsWithSource.find(product =>
@@ -450,7 +455,6 @@ export class MenuComponent implements OnInit, OnDestroy {
         if (repriceCart) this.openCartReview();
         this.tenantName.set(data.tenant_name);
         this.tableName.set(data.table_name);
-        this.tenantId = data.tenant_id;
 
         this.connectWebSocket();
 

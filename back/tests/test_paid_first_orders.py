@@ -323,11 +323,15 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers, json={
             "payment_method": "card_terminal", "expected_total_cents": 5280,
         }).status_code == 200
-        for index, expected in [(0, ["C1", "Tea", "Tea"]), (1, ["QA ramen", "T4"]),
+        for index, expected in [(0, [("C1", 1), ("Tea", 2)]), (1, [("QA ramen", 1), ("T4", 1)]),
                                 (0, []), (1, ["Restaurant Copy", "Customer Copy"]), (1, []), (0, [])]:
             jobs = self.client.post(lease, headers=auth[index]).json()
-            assert sorted(j["payload"]["station_name"] if j["job_type"] == "customer_receipt"
-                          else j["payload"]["items"][0]["name"] for j in jobs) == sorted(expected)
+            if expected and isinstance(expected[0], tuple):
+                slip, = jobs
+                assert slip["job_type"] == "kitchen_receipt"
+                assert [(i["name"], i["quantity"]) for i in slip["payload"]["items"]] == expected
+            else:
+                assert [j["payload"]["station_name"] for j in jobs] == expected
             for job in jobs:
                 assert job["order_id"] == order_id
                 assert self.client.post(f"/printer-agent/jobs/{job['id']}/complete", headers=auth[index],
@@ -376,7 +380,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         # A staged agent that has never connected must not divert kitchen traffic.
         old = self._draft(key="before-pairing", staff=True)
         self.assertEqual(self._take_cash(old).status_code, 200)
-        self.assertEqual([j.kitchen_station_id for j in self._prep_jobs(old)], [kitchen.id] * 2)
+        self.assertEqual([j.kitchen_station_id for j in self._prep_jobs(old)], [kitchen.id])
         agent.last_seen_at = datetime.now(timezone.utc)
         self.session.commit()
         result = self.client.post("/orders/staff", headers=self.headers, json={
@@ -391,7 +395,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         })
         self.assertEqual(result.status_code, 200, result.text)
         headers = {"X-Printer-Agent-Token": token}
-        for expected in ([station.name, station.name], ["Restaurant Copy", "Customer Copy"], []):
+        for expected in ([station.name], ["Restaurant Copy", "Customer Copy"], []):
             result = self.client.post("/printer-agent/jobs/lease?limit=5", headers=headers)
             self.assertEqual(result.status_code, 200, result.text)
             self.assertEqual([j["payload"]["station_name"] for j in result.json()], expected)
@@ -400,7 +404,7 @@ class TestPaidFirstOrders(PgClientTestCase):
                 done = self.client.post(f"/printer-agent/jobs/{job['id']}/complete",
                                         headers=headers, json={"lease_token": job["lease_token"]})
                 self.assertEqual(done.status_code, 200, done.text)
-        self.assertEqual([j.attempts for j in self._prep_jobs(old)], [0, 0])
+        self.assertEqual([j.attempts for j in self._prep_jobs(old)], [0])
 
     def test_five_units_two_printers_then_restaurant_and_customer_copies(self):
         tenant = self.session.get(models.Tenant, self.session.get(models.Table, self.table_id).tenant_id)
@@ -433,7 +437,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         order_id = response.json()["order_id"]
         self.assertEqual(self._all_print_jobs(order_id), [])
         self.assertEqual(self._take_cash(order_id, 4360).status_code, 200)
-        self.assertEqual(len(self._all_print_jobs(order_id)), 7)
+        self.assertEqual(len(self._all_print_jobs(order_id)), 4)
 
         def lease(index):
             result = self.client.post("/printer-agent/jobs/lease?limit=5",
@@ -449,13 +453,13 @@ class TestPaidFirstOrders(PgClientTestCase):
 
         for index, count in ((1, 3), (0, 2)):
             jobs = lease(index)
-            self.assertEqual(len(jobs), count)
+            self.assertEqual(len(jobs), 1)
             for job in jobs:
                 payload = job["payload"]
                 self.assertEqual(payload["print_profile"], "morinaga-v1")
                 self.assertEqual(payload["order_number"], f"#{tenant.id}-{order_id}")
                 self.assertEqual(len(payload["items"]), 1)
-                self.assertEqual(payload["items"][0]["quantity"], 1)
+                self.assertEqual(payload["items"][0]["quantity"], count)
                 if index == 0:
                     self.assertEqual(payload["items"][0]["notes"], "No onions")
                 self.assertEqual(lease(1), [])

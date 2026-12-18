@@ -104,6 +104,35 @@ class TestMorinagaNoodles(PgClientTestCase):
         assert not products["T4"].get("questions")
         assert [q["label"] for q in products["R9"]["questions"]] == ["Noodle size", "Additional toppings"]
         assert products["R9"]["questions"][0]["scheduled_size"]
+        path = Path(__file__).resolve().parents[1] / "migrations"
+        for filename in ("20261217205000_morinaga_tea_sizes_and_paid_copies.sql",
+                         "20261218070000_morinaga_dry_toppings.sql",
+                         "20261218070000_morinaga_dry_toppings.sql"):
+            for statement in MigrationRunner(path)._split_sql_statements((path / filename).read_text(encoding="utf-8")):
+                self.session.execute(text(statement))
+            self.session.commit()
+        for lunch in (True, False):
+            tenant = self.session.get(models.Tenant, 3)
+            tenant.lunch_specials_enabled = tenant.force_lunch = lunch
+            self.session.commit()
+            params = {"qr_access": _sign_public_table_qr_access(token)}
+            rows = self.client.get(f"/menu/{token}", params=params).json()["products"]
+            current = {p["name"].split()[0]: p for p in rows}
+            assert any(q["label"] == "Seasoning" for q in current["T1"]["questions"])
+            for code in ("T1", "T4"):
+                extras, = [q for q in current[code]["questions"] if q["label"] == "Additional toppings"]
+                assert not extras["required"] and extras["options"] == products["R9"]["questions"][1]["options"]
+            size, extras = current["T4"]["questions"]
+            choices = ["Boiled seasoned egg", "Spring onion", "Kimchi"]
+            result = self.client.post(f"/menu/{token}/order", json={**params, "items": [
+                {"product_id": current["T4"]["id"], "quantity": 1, "customization_answers": {
+                    str(size["id"]): "Free Upsize" if lunch else "Extra Large", str(extras["id"]): choices}},
+            ]})
+            assert result.status_code == 200, result.text
+            line = self.session.exec(select(models.OrderItem).where(
+                models.OrderItem.product_id == current["T4"]["id"]).order_by(models.OrderItem.id.desc())).first()
+            assert line.price_cents == (1980 if lunch else 2180)
+            assert "Additional toppings: " + ", ".join(sorted(choices)) in line.customization_summary
         for code in ("R9", "T4"):
             assert items[code]["price_cents"] == products[code]["price_cents"] == 1480
             photo = self.client.get(items[code]["image_url"])

@@ -29,18 +29,19 @@ try {
       tax_rate_percent: 9, tax_cents: 491, service_tax_cents: 45, total_cents: 5947,
     };
     const items = [
-      { quantity: 2, name: 'R3 KOTTERI Collagen Ramen',
+      { quantity: 1, name: 'R3 KOTTERI Collagen Ramen',
         customization: 'Noodle size: Large · Additional toppings: Boiled seasoned egg, Spring onion',
-        unit_price_cents: 1780, line_total_cents: 3560 },
+        unit_price_cents: 1780, line_total_cents: 1780 },
+      { quantity: 1, name: 'M1 Mazesoba Dry Noodles',
+        customization: 'Noodle size: Extra Large · Additional toppings: Kimchi, Spring onion',
+        unit_price_cents: 1780, line_total_cents: 1780 },
       { quantity: 2, name: 'C1 Deep Fried Chicken (Karaage)', customization: 'Portion: 2 pcs',
         unit_price_cents: 600, line_total_cents: 1200 },
       { quantity: 1, name: 'Water', unit_price_cents: 200, line_total_cents: 200 },
     ];
     const jobs = [
-      ...items.flatMap(item => Array.from({ length: item.quantity }, () => ({
-        ...base, receipt_type: 'KITCHEN', station_name: 'Other Food & Drinks — Printer 1',
-        items: [{ ...item, quantity: 1 }],
-      }))),
+      { ...base, receipt_type: 'KITCHEN', station_name: 'P2 Xprinter - Ramen & Dry Ramen', items: items.slice(0, 2) },
+      { ...base, receipt_type: 'KITCHEN', station_name: 'P1 Epson - Other Food & Drinks', items: items.slice(2) },
       ...['Restaurant Copy', 'Customer Copy'].map(station_name =>
         ({ ...base, station_name, receipt_type: 'CUSTOMER RECEIPT', items })),
       { ...base, receipt_type: 'UNPAID BILL', station_name: 'AMOUNT DUE: SGD 59.47', items, payment_method: null },
@@ -126,39 +127,40 @@ try {
           if (byte & (128 >> b)) ctx.fillRect(n % 64 * 8 + b, n >> 6, 1, 1);
         }
       });
-      if (outputs.length === 5) document.body.append(document.createElement('div'));
       document.body.append(canvas);
       outputs.push(labels.join('\n'));
     }
     return outputs;
   }, process.env.RECEIPT_LOGO || null);
-  assert.equal(results.length, 8); // Seven paid-order cuts, plus a separate unpaid preview.
-  results.slice(0, 5).forEach(slip => {
+  assert.equal(results.length, 5); // Two station slips, two paid copies, separate unpaid preview.
+  results.slice(0, 2).forEach(slip => {
     assert.match(slip, /TABLE C1/);
     assert.match(slip, /#3-143/);
     assert.match(slip, /1 x /);
     assert.doesNotMatch(slip, /Subtotal|S\$/);
   });
   assert.match(results[0], /^1 x R3 KOTTERI Collagen\nRamen こってり拉麺$/m);
-  for (const index of [0, 1, 5, 6, 7]) {
+  for (const index of [0, 2, 3, 4]) {
     assert.match(results[index], /^Noodle size: Large\nAdditional toppings:\n\+ Boiled seasoned egg\n\+ Spring onion$/m);
   }
-  assert.match(results[2], /Portion: 2 pcs/);
-  assert.match(results[4], /Water/);
-  assert.match(results[5], /Restaurant Copy/);
-  assert.match(results[6], /Customer Copy/);
-  assert.equal(results[5].replace('Restaurant Copy', 'Customer Copy'), results[6]);
-  assert.match(results[7], /^\(UNPAID\)\nMORINAGA RAMEN IZAKAYA/);
-  assert.doesNotMatch(results[7], /Copy|TERMINAL|^PAID|AMOUNT DUE: SGD/m);
-  assert.equal(results[7].replace('(UNPAID)\n', '').replace('Amount due', 'Total'),
-    results[6].replace('Customer Copy\n', '').replace('TERMINAL\nS$59.47\n', ''));
-  for (const bill of results.slice(5, 7)) {
+  assert.match(results[0], /1 x M1 Mazesoba[\s\S]*Noodle size: Extra Large\nAdditional toppings:\n\+ Kimchi\n\+ Spring onion/);
+  assert.doesNotMatch(results[0], /Water|Chicken/);
+  assert.match(results[1], /2 x C1 Deep Fried[\s\S]*Portion: 2 pcs\n1 x Water/);
+  assert.doesNotMatch(results[1], /Mazesoba|KOTTERI/);
+  assert.match(results[2], /Restaurant Copy/);
+  assert.match(results[3], /Customer Copy/);
+  assert.equal(results[2].replace('Restaurant Copy', 'Customer Copy'), results[3]);
+  assert.match(results[4], /^\(UNPAID\)\nMORINAGA RAMEN IZAKAYA/);
+  assert.doesNotMatch(results[4], /Copy|TERMINAL|^PAID|AMOUNT DUE: SGD/m);
+  assert.equal(results[4].replace('(UNPAID)\n', '').replace('Amount due', 'Total'),
+    results[3].replace('Customer Copy\n', '').replace('TERMINAL\nS$59.47\n', ''));
+  for (const bill of results.slice(2, 4)) {
     assert.match(bill, /^Subtotal\nS\$49\.60\nGST \(9%\)\nS\$4\.91\nService Charge \(10%\)\nS\$4\.96\nTotal\nS\$59\.47$/m);
     assert.equal(bill.match(/^GST/gm)?.length, 1);
     assert.equal(bill.match(/^Service Charge/gim)?.length, 1);
   }
-  for (const expected of ['2 x S$17.80', 'TERMINAL']) {
-    assert.ok(results[6].includes(expected), expected);
+  for (const expected of ['1 x S$17.80', '2 x S$6.00', 'TERMINAL']) {
+    assert.ok(results[3].includes(expected), expected);
   }
   if (process.env.RECEIPT_PREVIEW) {
     await page.screenshot({ path: process.env.RECEIPT_PREVIEW, fullPage: true });
@@ -169,9 +171,16 @@ try {
   }
   if (process.env.UNPAID_PREVIEW) {
     const bills = await page.$$('canvas');
-    await bills[7].screenshot({ path: process.env.UNPAID_PREVIEW });
+    await bills[4].screenshot({ path: process.env.UNPAID_PREVIEW });
   }
-  console.log('PASS: 5 large kitchen slips + 2 paid copies; separate itemised unpaid bill.');
+  if (process.env.KITCHEN_PREVIEW) {
+    await page.evaluate(() => {
+      document.querySelectorAll('canvas').forEach((c, i) => { if (i > 1) c.remove(); });
+      document.body.style.cssText += ';align-items:start;margin:0;padding:24px;gap:24px;width:1048px;background:#eceae5';
+    });
+    await page.screenshot({ path: process.env.KITCHEN_PREVIEW, fullPage: true });
+  }
+  console.log('PASS: 2 grouped kitchen slips + 2 paid copies; separate itemised unpaid bill.');
 } finally {
   await browser.close();
 }

@@ -147,6 +147,19 @@ def validate_receipt_payload(payload: dict) -> dict:
     return cleaned
 
 
+def _prep_slips(lines: list[dict], *, grouped: bool):
+    """Keep different options on their own rows, even for the same dish."""
+    if grouped:
+        active = [line for line in lines if int(line["quantity"]) > 0]
+        # Never let payload validation silently truncate an oversized round.
+        for start in range(0, len(active), MAX_RECEIPT_ITEMS):
+            yield active[start:start + MAX_RECEIPT_ITEMS]
+    else:
+        for line in lines:
+            for _ in range(int(line["quantity"])):
+                yield [{**line, "quantity": 1}]
+
+
 def enqueue_kitchen_receipts(
     session: Session,
     *,
@@ -155,7 +168,7 @@ def enqueue_kitchen_receipts(
     order: models.Order,
     lines: list[dict],
 ) -> list[models.PrintJob]:
-    """Create one durable prep receipt per newly submitted item unit."""
+    """Print only this submission, grouped by station for Morinaga and per unit elsewhere."""
     if not lines or order.id is None:
         return []
 
@@ -203,43 +216,32 @@ def enqueue_kitchen_receipts(
     jobs: list[models.PrintJob] = []
     sequence = 0
     for (station_id, station_name, route), station_lines in grouped.items():
-        for line in station_lines:
-            for _ in range(max(0, int(line["quantity"]))):
-                sequence += 1
-                job = models.PrintJob(
-                    tenant_id=tenant.id,
-                    order_id=order.id,
-                    kitchen_station_id=station_id,
-                    job_type="bar_receipt" if route == "bar" else "kitchen_receipt",
-                    dedupe_key=(
-                        f"order:{order.id}:batch:{batch_id}:"
-                        f"station:{station_id or route}:item:{sequence}"
-                    ),
-                    payload=validate_receipt_payload(
-                        {
-                            "receipt_type": "BAR" if route == "bar" else "KITCHEN",
-                            "tenant_name": tenant.name,
-                            "station_name": station_name,
-                            "order_id": order.id,
-                            "table_name": table.name,
-                            "customer_name": order.customer_name,
-                            "order_notes": order.notes,
-                            "submitted_at": created_at.isoformat(),
-                            "items": [
-                                {
-                                    "quantity": 1,
-                                    "name": str(line["name"]),
-                                    "notes": line.get("notes"),
-                                    "customization": line.get("customization"),
-                                    "modifiers": line.get("modifiers"),
-                                }
-                            ],
-                        }
-                    ),
-                )
-                _apply_print_profile(job.payload, tenant, order)
-                session.add(job)
-                jobs.append(job)
+        for items in _prep_slips(station_lines, grouped=is_morinaga(tenant)):
+            sequence += 1
+            job = models.PrintJob(
+                tenant_id=tenant.id,
+                order_id=order.id,
+                kitchen_station_id=station_id,
+                job_type="bar_receipt" if route == "bar" else "kitchen_receipt",
+                dedupe_key=(
+                    f"order:{order.id}:batch:{batch_id}:"
+                    f"station:{station_id or route}:item:{sequence}"
+                ),
+                payload=validate_receipt_payload({
+                    "receipt_type": "BAR" if route == "bar" else "KITCHEN",
+                    "tenant_name": tenant.name,
+                    "station_name": station_name,
+                    "order_id": order.id,
+                    "table_name": table.name,
+                    "customer_name": order.customer_name,
+                    "order_notes": order.notes,
+                    "submitted_at": created_at.isoformat(),
+                    "items": items,
+                }),
+            )
+            _apply_print_profile(job.payload, tenant, order)
+            session.add(job)
+            jobs.append(job)
     return jobs
 
 

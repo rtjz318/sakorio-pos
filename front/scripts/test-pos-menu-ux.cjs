@@ -52,6 +52,34 @@ async function pageFor(browser, viewport, pendingOrder = false, onlinePayment = 
   return page;
 }
 
+async function verifyNoodleFeatures(browser, lunch) {
+  const page = await pageFor(browser, { width: 390, height: 844 });
+  try {
+    const names = ['T4 Spicy Mapo Style Tsukemen', 'R6 Special KOTTERI Collagen Ramen',
+      'R7 Tonkotsu Shoyu Ramen', 'T1 Tsukemen', 'M1 Mazesoba Dry Noodles', 'R3 KOTTERI Collagen Ramen'];
+    const questions = [
+      choice(1, 'Noodle size', true, lunch ? { Regular: 0, 'Free Upsize': 0 } : { Regular: 0, Large: 100, 'Extra Large': 200 }),
+      choice(2, 'Additional toppings', false, { 'Boiled seasoned egg': 200, 'Spring onion': 100, Kimchi: 200 }, true),
+    ];
+    await page.route('**/api/menu/qa-table?*', r => r.fulfill({ json: {
+      tenant_id: 3, tenant_name: 'Morinaga Ramen Izakaya', table_name: 'QA', table_is_active: true,
+      products: names.map((name, id) => ({ ...ramen, name, id: id + 1, tenant_id: 3, questions,
+        category: name.startsWith('R') ? 'Ramen' : 'Dry Noodle Menu' })),
+    } }));
+    await page.goto(new URL('/menu/qa-table?qr_access=local-fixture', base).href);
+    await page.locator('.featured-name').first().waitFor();
+    assert.deepEqual(await page.locator('.featured-name').allTextContents(), [names[4], names[2], names[5], names[3]]);
+    await page.locator('.featured-card .quick-add-btn').first().click();
+    const dialog = page.locator('dialog.modifier-dialog');
+    for (const option of [lunch ? 'Free Upsize' : 'Extra Large', 'Boiled seasoned egg', 'Spring onion', 'Kimchi']) {
+      await dialog.locator('label').filter({ hasText: option }).click();
+    }
+    await dialog.locator('.modifier-add').filter({ hasText: lunch ? '17.80' : '19.80' }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    console.log('PASS featured noodle order and dry toppings:', lunch ? 'lunch' : 'dinner');
+  } finally { await page.close(); }
+}
+
 async function verifyDrinkOrder(browser, lunch) {
   const page = await pageFor(browser, { width: 1024, height: 700 });
   try {
@@ -533,6 +561,8 @@ async function verifyStaffPaymentReturn(browser) {
   await drawer.getByRole('button', { name: 'Back to tables' }).click();
   await drawer.waitFor({ state: 'detached' });
   await page.locator('.table-card-main').filter({ hasText: 'T09' }).click();
+  // Reopening a table with a pending phone order starts on the separate staff cart.
+  await drawer.getByRole('button', { name: /^Bill \/ Pay/ }).click();
   await retry.waitFor();
   assert.equal(await drawer.getByRole('button', { name: /^Cart 1$/ }).count(), 0);
   const popup = page.waitForEvent('popup');
@@ -653,6 +683,8 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offl
     await verifyDrinkOrder(browser, false);
     await verifyDrinkOrder(browser, true);
     if (process.env.DRINKS_ONLY === '1') return;
+    await verifyNoodleFeatures(browser, true);
+    await verifyNoodleFeatures(browser, false);
     for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 450 }, { width: 1024, height: 600 }]) {
       await verifyStaff(browser, viewport);
       await verifyCustomer(browser, viewport);

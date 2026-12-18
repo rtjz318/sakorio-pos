@@ -197,7 +197,8 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
     row(p.order_source || 'Sakorio POS', { bold: true });
   }
   rule();
-  for (const item of p.items || []) {
+  for (const [index, item] of (p.items || []).entries()) {
+    if (!bill && index > 0) rule();
     const name = item.name || '';
     const jp = /[ぁ-鿿]/u.test(name) ? '' : japanese[name.split(' ')[0]] || japanese[name] || '';
     const qty = item.quantity || 1;

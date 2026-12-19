@@ -1,0 +1,470 @@
+{
+  "dateSGT": "2026-12-20",
+  "tenantProfile": "Morinaga (synthetic)",
+  "scope": "Local Chrome, customer phone and staff POS viewports; intercepted HTTP via FastAPI TestClient and isolated PostgreSQL. Production rate-limit defaults with in-memory storage. Simulated HitPay, cash, terminal and printer agents. No real transfers, restaurant hardware, production transactions or production throughput test.",
+  "results": {
+    "passed": 260,
+    "qrToStaff": 200,
+    "staffOriginated": 60,
+    "simulatedCollectedCents": 922268,
+    "totals": {
+      "hitpay": {
+        "count": 140,
+        "cents": 478016,
+        "p1": 140,
+        "p2": 420
+      },
+      "terminal": {
+        "count": 70,
+        "cents": 239008,
+        "p1": 70,
+        "p2": 250
+      },
+      "cash": {
+        "count": 50,
+        "cents": 205244,
+        "p1": 50,
+        "p2": 170
+      }
+    },
+    "activeTables": 0,
+    "outstandingJobs": 0
+  },
+  "concurrency": "Five browser workers for 1-200, three for 201-260. Separate 200-cart load runs with 20 workers, ten guests per table.",
+  "additionalChecks": {
+    "customerRemoval": {
+      "limits": "production defaults",
+      "orders": 200,
+      "requestsOK": 2200,
+      "links": 400,
+      "callbacks": 400,
+      "jobs": 800,
+      "collectedCents": 949600,
+      "p95LocalMs": {
+        "remove": 2771,
+        "relink": 1596
+      }
+    },
+    "staffRemoval": {
+      "limits": "disabled to isolate database contention",
+      "orders": 200,
+      "requestsOK": 2200,
+      "links": 400,
+      "callbacks": 400,
+      "jobs": 800,
+      "collectedCents": 949600
+    },
+    "rush": {
+      "orders": 135,
+      "uniqueCharges": 135,
+      "printerJobsCompleted": 540,
+      "collectedCents": 705645,
+      "activeTables": 0,
+      "printerOfflineDuringLastOrders": 20
+    },
+    "packagedTabletScreens": {
+      "browserJourneys": 7,
+      "version": "2.1.34",
+      "nativeDevice": false
+    },
+    "backend": "527 passed (15 subtests, 2 warnings); subsequent targeted run 87 passed (2 subtests, 1 warning), includes new reader-key test. Overlapping suites."
+  },
+  "findings": [
+    "Concurrent removals could exhaust the database connection pool during old-link cleanup.",
+    "Reopening one hosted link consumed the hourly link-creation limit.",
+    "Shared-table reads from customers behind one IP competed for the same 30-read allowance."
+  ],
+  "caseKey": "Runs grouped by workflow. Each row is [id, method, totalSGDCents, otherStationJobs, noodleAndBillStationJobs]. First five rows lunch, next five dinner. All rows passed line, modifier, settlement, station, receipt, table and report checks.",
+  "workflows": [
+    {
+      "flow": "QR online",
+      "rows": [
+        [1, "hitpay", 2254, 1, 3],
+        [2, "hitpay", 3429, 1, 3],
+        [3, "hitpay", 2374, 1, 3],
+        [4, "hitpay", 4028, 1, 3],
+        [5, "hitpay", 3573, 1, 3],
+        [6, "hitpay", 4004, 1, 3],
+        [7, "hitpay", 4004, 1, 3],
+        [8, "hitpay", 2709, 1, 3],
+        [9, "hitpay", 3429, 1, 3],
+        [10, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR online remove before checkout",
+      "rows": [
+        [11, "hitpay", 2254, 1, 3],
+        [12, "hitpay", 3429, 1, 3],
+        [13, "hitpay", 2374, 1, 3],
+        [14, "hitpay", 4028, 1, 3],
+        [15, "hitpay", 3573, 1, 3],
+        [16, "hitpay", 4004, 1, 3],
+        [17, "hitpay", 4004, 1, 3],
+        [18, "hitpay", 2709, 1, 3],
+        [19, "hitpay", 3429, 1, 3],
+        [20, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR online remove after Back",
+      "rows": [
+        [21, "hitpay", 2254, 1, 3],
+        [22, "hitpay", 3429, 1, 3],
+        [23, "hitpay", 2374, 1, 3],
+        [24, "hitpay", 4028, 1, 3],
+        [25, "hitpay", 3573, 1, 3],
+        [26, "hitpay", 4004, 1, 3],
+        [27, "hitpay", 4004, 1, 3],
+        [28, "hitpay", 2709, 1, 3],
+        [29, "hitpay", 3429, 1, 3],
+        [30, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR cancel entire unpaid order and replace",
+      "rows": [
+        [31, "hitpay", 2254, 1, 3],
+        [32, "hitpay", 3429, 1, 3],
+        [33, "hitpay", 2374, 1, 3],
+        [34, "hitpay", 4028, 1, 3],
+        [35, "hitpay", 3573, 1, 3],
+        [36, "hitpay", 4004, 1, 3],
+        [37, "hitpay", 4004, 1, 3],
+        [38, "hitpay", 2709, 1, 3],
+        [39, "hitpay", 3429, 1, 3],
+        [40, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR reopen unchanged link",
+      "rows": [
+        [41, "hitpay", 2254, 1, 3],
+        [42, "hitpay", 3429, 1, 3],
+        [43, "hitpay", 2374, 1, 3],
+        [44, "hitpay", 4028, 1, 3],
+        [45, "hitpay", 3573, 1, 3],
+        [46, "hitpay", 4004, 1, 3],
+        [47, "hitpay", 4004, 1, 3],
+        [48, "hitpay", 2709, 1, 3],
+        [49, "hitpay", 3429, 1, 3],
+        [50, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR duplicate payment callbacks",
+      "rows": [
+        [51, "hitpay", 2254, 1, 3],
+        [52, "hitpay", 3429, 1, 3],
+        [53, "hitpay", 2374, 1, 3],
+        [54, "hitpay", 4028, 1, 3],
+        [55, "hitpay", 3573, 1, 3],
+        [56, "hitpay", 4004, 1, 3],
+        [57, "hitpay", 4004, 1, 3],
+        [58, "hitpay", 2709, 1, 3],
+        [59, "hitpay", 3429, 1, 3],
+        [60, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR online lost save response",
+      "rows": [
+        [61, "hitpay", 2254, 1, 3],
+        [62, "hitpay", 3429, 1, 3],
+        [63, "hitpay", 2374, 1, 3],
+        [64, "hitpay", 4028, 1, 3],
+        [65, "hitpay", 3573, 1, 3],
+        [66, "hitpay", 4004, 1, 3],
+        [67, "hitpay", 4004, 1, 3],
+        [68, "hitpay", 2709, 1, 3],
+        [69, "hitpay", 3429, 1, 3],
+        [70, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR remove after provider timeout",
+      "rows": [
+        [71, "hitpay", 2254, 1, 3],
+        [72, "hitpay", 3429, 1, 3],
+        [73, "hitpay", 2374, 1, 3],
+        [74, "hitpay", 4028, 1, 3],
+        [75, "hitpay", 3573, 1, 3],
+        [76, "hitpay", 4004, 1, 3],
+        [77, "hitpay", 4004, 1, 3],
+        [78, "hitpay", 2709, 1, 3],
+        [79, "hitpay", 3429, 1, 3],
+        [80, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "QR counter terminal",
+      "rows": [
+        [81, "terminal", 2254, 1, 4],
+        [82, "terminal", 3429, 1, 4],
+        [83, "terminal", 2374, 1, 4],
+        [84, "terminal", 4028, 1, 4],
+        [85, "terminal", 3573, 1, 4],
+        [86, "terminal", 4004, 1, 4],
+        [87, "terminal", 4004, 1, 4],
+        [88, "terminal", 2709, 1, 4],
+        [89, "terminal", 3429, 1, 4],
+        [90, "terminal", 4340, 1, 4]
+      ]
+    },
+    {
+      "flow": "QR counter cash",
+      "rows": [
+        [91, "cash", 2254, 1, 4],
+        [92, "cash", 3429, 1, 4],
+        [93, "cash", 2374, 1, 4],
+        [94, "cash", 4028, 1, 4],
+        [95, "cash", 3573, 1, 4],
+        [96, "cash", 4004, 1, 4],
+        [97, "cash", 4004, 1, 4],
+        [98, "cash", 2709, 1, 4],
+        [99, "cash", 3429, 1, 4],
+        [100, "cash", 4340, 1, 4]
+      ]
+    },
+    {
+      "flow": "QR counter remove then terminal",
+      "rows": [
+        [101, "terminal", 2254, 1, 4],
+        [102, "terminal", 3429, 1, 4],
+        [103, "terminal", 2374, 1, 4],
+        [104, "terminal", 4028, 1, 4],
+        [105, "terminal", 3573, 1, 4],
+        [106, "terminal", 4004, 1, 4],
+        [107, "terminal", 4004, 1, 4],
+        [108, "terminal", 2709, 1, 4],
+        [109, "terminal", 3429, 1, 4],
+        [110, "terminal", 4340, 1, 4]
+      ]
+    },
+    {
+      "flow": "QR counter double quantity cash",
+      "rows": [
+        [111, "cash", 4028, 1, 4],
+        [112, "cash", 4963, 1, 4],
+        [113, "cash", 4028, 1, 4],
+        [114, "cash", 5563, 1, 4],
+        [115, "cash", 5347, 1, 4],
+        [116, "cash", 5898, 1, 4],
+        [117, "cash", 5778, 1, 4],
+        [118, "cash", 4364, 1, 4],
+        [119, "cash", 5203, 1, 4],
+        [120, "cash", 6234, 1, 4]
+      ]
+    },
+    {
+      "flow": "QR counter lost save terminal",
+      "rows": [
+        [121, "terminal", 2254, 1, 4],
+        [122, "terminal", 3429, 1, 4],
+        [123, "terminal", 2374, 1, 4],
+        [124, "terminal", 4028, 1, 4],
+        [125, "terminal", 3573, 1, 4],
+        [126, "terminal", 4004, 1, 4],
+        [127, "terminal", 4004, 1, 4],
+        [128, "terminal", 2709, 1, 4],
+        [129, "terminal", 3429, 1, 4],
+        [130, "terminal", 4340, 1, 4]
+      ]
+    },
+    {
+      "flow": "QR counter terminal lost reply",
+      "rows": [
+        [131, "terminal", 2254, 1, 4],
+        [132, "terminal", 3429, 1, 4],
+        [133, "terminal", 2374, 1, 4],
+        [134, "terminal", 4028, 1, 4],
+        [135, "terminal", 3573, 1, 4],
+        [136, "terminal", 4004, 1, 4],
+        [137, "terminal", 4004, 1, 4],
+        [138, "terminal", 2709, 1, 4],
+        [139, "terminal", 3429, 1, 4],
+        [140, "terminal", 4340, 1, 4]
+      ]
+    },
+    {
+      "flow": "Staff terminal",
+      "rows": [
+        [141, "terminal", 2254, 1, 3],
+        [142, "terminal", 3429, 1, 3],
+        [143, "terminal", 2374, 1, 3],
+        [144, "terminal", 4028, 1, 3],
+        [145, "terminal", 3573, 1, 3],
+        [146, "terminal", 4004, 1, 3],
+        [147, "terminal", 4004, 1, 3],
+        [148, "terminal", 2709, 1, 3],
+        [149, "terminal", 3429, 1, 3],
+        [150, "terminal", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Staff cash",
+      "rows": [
+        [151, "cash", 2254, 1, 3],
+        [152, "cash", 3429, 1, 3],
+        [153, "cash", 2374, 1, 3],
+        [154, "cash", 4028, 1, 3],
+        [155, "cash", 3573, 1, 3],
+        [156, "cash", 4004, 1, 3],
+        [157, "cash", 4004, 1, 3],
+        [158, "cash", 2709, 1, 3],
+        [159, "cash", 3429, 1, 3],
+        [160, "cash", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Staff remove then terminal",
+      "rows": [
+        [161, "terminal", 2254, 1, 3],
+        [162, "terminal", 3429, 1, 3],
+        [163, "terminal", 2374, 1, 3],
+        [164, "terminal", 4028, 1, 3],
+        [165, "terminal", 3573, 1, 3],
+        [166, "terminal", 4004, 1, 3],
+        [167, "terminal", 4004, 1, 3],
+        [168, "terminal", 2709, 1, 3],
+        [169, "terminal", 3429, 1, 3],
+        [170, "terminal", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Staff increase quantity then cash",
+      "rows": [
+        [171, "cash", 4028, 1, 3],
+        [172, "cash", 4963, 1, 3],
+        [173, "cash", 4028, 1, 3],
+        [174, "cash", 5563, 1, 3],
+        [175, "cash", 5347, 1, 3],
+        [176, "cash", 5898, 1, 3],
+        [177, "cash", 5778, 1, 3],
+        [178, "cash", 4364, 1, 3],
+        [179, "cash", 5203, 1, 3],
+        [180, "cash", 6234, 1, 3]
+      ]
+    },
+    {
+      "flow": "Staff kitchen note then terminal",
+      "rows": [
+        [181, "terminal", 2254, 1, 3],
+        [182, "terminal", 3429, 1, 3],
+        [183, "terminal", 2374, 1, 3],
+        [184, "terminal", 4028, 1, 3],
+        [185, "terminal", 3573, 1, 3],
+        [186, "terminal", 4004, 1, 3],
+        [187, "terminal", 4004, 1, 3],
+        [188, "terminal", 2709, 1, 3],
+        [189, "terminal", 3429, 1, 3],
+        [190, "terminal", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Staff lost cash reply",
+      "rows": [
+        [191, "cash", 2254, 1, 3],
+        [192, "cash", 3429, 1, 3],
+        [193, "cash", 2374, 1, 3],
+        [194, "cash", 4028, 1, 3],
+        [195, "cash", 3573, 1, 3],
+        [196, "cash", 4004, 1, 3],
+        [197, "cash", 4004, 1, 3],
+        [198, "cash", 2709, 1, 3],
+        [199, "cash", 3429, 1, 3],
+        [200, "cash", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Back then edit and add or remove",
+      "rows": [
+        [201, "hitpay", 2254, 1, 3],
+        [202, "hitpay", 3429, 1, 3],
+        [203, "hitpay", 2374, 1, 3],
+        [204, "hitpay", 4028, 1, 3],
+        [205, "hitpay", 3573, 1, 3],
+        [206, "hitpay", 4004, 1, 3],
+        [207, "hitpay", 4004, 1, 3],
+        [208, "hitpay", 2709, 1, 3],
+        [209, "hitpay", 3429, 1, 3],
+        [210, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Reload then edit and retry during provider timeout",
+      "rows": [
+        [211, "hitpay", 2254, 1, 3],
+        [212, "hitpay", 3429, 1, 3],
+        [213, "hitpay", 2374, 1, 3],
+        [214, "hitpay", 4028, 1, 3],
+        [215, "hitpay", 3573, 1, 3],
+        [216, "hitpay", 4004, 1, 3],
+        [217, "hitpay", 4004, 1, 3],
+        [218, "hitpay", 2709, 1, 3],
+        [219, "hitpay", 3429, 1, 3],
+        [220, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Back then remove first item",
+      "rows": [
+        [221, "hitpay", 2254, 1, 3],
+        [222, "hitpay", 3429, 1, 3],
+        [223, "hitpay", 2374, 1, 3],
+        [224, "hitpay", 4028, 1, 3],
+        [225, "hitpay", 3573, 1, 3],
+        [226, "hitpay", 4004, 1, 3],
+        [227, "hitpay", 4004, 1, 3],
+        [228, "hitpay", 2709, 1, 3],
+        [229, "hitpay", 3429, 1, 3],
+        [230, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Reload then remove middle item during provider timeout",
+      "rows": [
+        [231, "hitpay", 2254, 1, 3],
+        [232, "hitpay", 3429, 1, 3],
+        [233, "hitpay", 2374, 1, 3],
+        [234, "hitpay", 4028, 1, 3],
+        [235, "hitpay", 3573, 1, 3],
+        [236, "hitpay", 4004, 1, 3],
+        [237, "hitpay", 4004, 1, 3],
+        [238, "hitpay", 2709, 1, 3],
+        [239, "hitpay", 3429, 1, 3],
+        [240, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Back then decrease saved quantity",
+      "rows": [
+        [241, "hitpay", 2254, 1, 3],
+        [242, "hitpay", 3429, 1, 3],
+        [243, "hitpay", 2374, 1, 3],
+        [244, "hitpay", 4028, 1, 3],
+        [245, "hitpay", 3573, 1, 3],
+        [246, "hitpay", 4004, 1, 3],
+        [247, "hitpay", 4004, 1, 3],
+        [248, "hitpay", 2709, 1, 3],
+        [249, "hitpay", 3429, 1, 3],
+        [250, "hitpay", 4340, 1, 3]
+      ]
+    },
+    {
+      "flow": "Reload then remove two items during provider timeout",
+      "rows": [
+        [251, "hitpay", 2254, 1, 3],
+        [252, "hitpay", 3429, 1, 3],
+        [253, "hitpay", 2374, 1, 3],
+        [254, "hitpay", 4028, 1, 3],
+        [255, "hitpay", 3573, 1, 3],
+        [256, "hitpay", 4004, 1, 3],
+        [257, "hitpay", 4004, 1, 3],
+        [258, "hitpay", 2709, 1, 3],
+        [259, "hitpay", 3429, 1, 3],
+        [260, "hitpay", 4340, 1, 3]
+      ]
+    }
+  ]
+}

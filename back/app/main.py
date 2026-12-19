@@ -123,10 +123,12 @@ from .rate_limits import (
     _rate_limit_key,
     _rate_limit_key_payment_order,
     _rate_limit_key_user,
+    current_order_reader_key,
     limiter,
     public_menu_ip_limit,
     rate_limit_redis_url,
     register_rate_limit_exception_handler,
+    throttle_checkout_creation,
     throttle_password_login,
 )
 
@@ -13846,8 +13848,11 @@ def get_menu(
 
 
 @app.get("/menu/{table_token}/order")
+# This URL is shared by every phone at the table. Bound both individual
+# polling and aggregate traffic, even if a client rotates its session ID.
+@limiter.limit(f"{max(settings.rate_limit_global_per_minute, settings.rate_limit_public_menu_per_minute)}/minute")
 @limiter.limit(
-    f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
+    f"{settings.rate_limit_public_menu_per_minute}/minute", key_func=current_order_reader_key,
 )
 def get_current_order(
     request: Request,
@@ -13857,7 +13862,10 @@ def get_current_order(
     qr_access: str | None = Query(None),
     session: Session = Depends(get_session),
 ) -> dict:
-    """Public endpoint - get current active order for a table (if any)."""
+    """Get the current order. Permanent QR tables return only this guest's draft.
+
+    Order reads are limited per guest and IP, with a shared cap per table and IP.
+    """
     table = session.exec(
         select(models.Table).where(models.Table.token == table_token)
     ).first()
@@ -14166,6 +14174,8 @@ def _tax_amount_cents_exclusive(price_cents: int, quantity: int, rate_percent: i
     return percentage_cents(price_cents * quantity, rate_percent)
 
 
+# Public draft mutations use function-scoped sessions: release the connection
+# before background link cleanup opens its own session, even after post-commit reads.
 @app.post("/menu/{table_token}/order")
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
@@ -14175,7 +14185,7 @@ def create_order(
     table_token: str,
     order_data: models.OrderCreate,
     request: Request,
-    session: Session = Depends(get_session),
+    session: Session = Depends(get_session, scope="function"),
 ) -> dict:
     """Public endpoint - add items to the table's shared order."""
     return _create_table_order(table_token, order_data, session, from_staff_pos=False, background_tasks=background_tasks)
@@ -15667,11 +15677,12 @@ def prepare_terminal_payment(
             _track_retired_checkout(session, order)
         order.staff_terminal_checkout = True
         session.add(order)
+        tenant_id, table_id, staff_id = order.tenant_id, order.table_id, current_user.id
         session.commit()
         if cleanup:
             background_tasks.add_task(_close_cancelled_hitpay_link, order_id)
-        logger.info("Staff switched order to terminal: tenant=%s order=%s staff=%s", current_user.tenant_id, order_id, current_user.id)
-        publish_order_update(order.tenant_id, {"type": "payment_method_changed", "order_id": order_id}, table_id=order.table_id)
+        logger.info("Staff switched order to terminal: tenant=%s order=%s staff=%s", tenant_id, order_id, staff_id)
+        publish_order_update(tenant_id, {"type": "payment_method_changed", "order_id": order_id}, table_id=table_id)
     return {"order_id": order_id, "total_cents": total_cents, "status": "terminal_ready"}
 
 
@@ -16638,6 +16649,22 @@ def _lock_paid_first_table_for_staff_edit(session: Session, order_id: int, tenan
     ).with_for_update(of=models.Table)).first()
 
 
+def _commit_staff_item_edit(session: Session, order: models.Order, items: list[models.OrderItem],
+                            event: dict) -> int:
+    # Staff auth shares this session. Snapshot the event under the order lock:
+    # reading expired ORM fields after commit would hold another connection
+    # throughout the background task that retires the old checkout.
+    active = [i for i in items if not i.removed_by_customer and i.removed_by_user_id is None]
+    total = _order_total_cents_for_items(session, order, active)
+    tenant_id, table_id = order.tenant_id, order.table_id
+    table = session.get(models.Table, table_id) if table_id else None
+    event.update(order_id=order.id, table_name=table.name if table else "Unknown", new_total_cents=total)
+    session.add(order)
+    session.commit()
+    publish_order_update(tenant_id, event, table_id=table_id)
+    return total
+
+
 @app.put("/orders/{order_id}/items/{item_id}/cancel")
 def cancel_order_item_staff(
     background_tasks: BackgroundTasks,
@@ -16699,28 +16726,14 @@ def cancel_order_item_staff(
         order.status = compute_order_status_from_items(all_items)
     _release_empty_paid_first_draft(session, order, table, all_items)
     
-    session.add(order)
-    session.commit()
-    
-    # Calculate new total
-    active_items = [i for i in all_items if not i.removed_by_customer and i.removed_by_user_id is None]
-    new_total = _order_total_cents_for_items(session, order, active_items)
-    
-    # Publish update
-    table = session.exec(select(models.Table).where(models.Table.id == order.table_id)).first()
-    publish_order_update(current_user.tenant_id, {
-        "type": "item_cancelled",
-        "order_id": order.id,
-        "item_id": item.id,
-        "cancelled_by": "staff",
-        "table_name": table.name if table else "Unknown",
-        "new_total_cents": new_total
-    }, table_id=order.table_id)
+    new_total = _commit_staff_item_edit(session, order, all_items, {
+        "type": "item_cancelled", "item_id": item_id, "cancelled_by": "staff",
+    })
     
     return {
         "status": "item_cancelled",
-        "order_id": order.id,
-        "item_id": item.id,
+        "order_id": order_id,
+        "item_id": item_id,
         "new_total_cents": new_total
     }
 
@@ -16804,29 +16817,16 @@ def update_order_item_staff(
         order.status = compute_order_status_from_items(all_items)
     _release_empty_paid_first_draft(session, order, table, all_items)
     
-    session.add(order)
-    session.commit()
-    
-    # Calculate new total
-    active_items = [i for i in all_items if not i.removed_by_customer and i.removed_by_user_id is None]
-    new_total = _order_total_cents_for_items(session, order, active_items)
-    
-    # Publish update
-    table = session.exec(select(models.Table).where(models.Table.id == order.table_id)).first()
-    publish_order_update(current_user.tenant_id, {
-        "type": "item_updated",
-        "order_id": order.id,
-        "item_id": item.id,
-        "new_quantity": item.quantity,
-        "table_name": table.name if table else "Unknown",
-        "new_total_cents": new_total
-    }, table_id=order.table_id)
+    quantity = item.quantity
+    new_total = _commit_staff_item_edit(session, order, all_items, {
+        "type": "item_updated", "item_id": item_id, "new_quantity": quantity,
+    })
     
     return {
         "status": "item_updated",
-        "order_id": order.id,
-        "item_id": item.id,
-        "new_quantity": item.quantity,
+        "order_id": order_id,
+        "item_id": item_id,
+        "new_quantity": quantity,
         "new_total_cents": new_total
     }
 
@@ -16895,28 +16895,14 @@ def remove_order_item_staff(
         order.status = compute_order_status_from_items(all_items)
     _release_empty_paid_first_draft(session, order, table, all_items)
     
-    session.add(order)
-    session.commit()
-    
-    # Calculate new total
-    active_items = [i for i in all_items if not i.removed_by_customer and i.removed_by_user_id is None]
-    new_total = _order_total_cents_for_items(session, order, active_items)
-    
-    # Publish update
-    table = session.exec(select(models.Table).where(models.Table.id == order.table_id)).first()
-    publish_order_update(current_user.tenant_id, {
-        "type": "item_removed",
-        "order_id": order.id,
-        "item_id": item.id,
-        "removed_by": "staff",
-        "table_name": table.name if table else "Unknown",
-        "new_total_cents": new_total
-    }, table_id=order.table_id)
+    new_total = _commit_staff_item_edit(session, order, all_items, {
+        "type": "item_removed", "item_id": item_id, "removed_by": "staff",
+    })
     
     return {
         "status": "item_removed",
-        "order_id": order.id,
-        "removed_item_id": item.id,
+        "order_id": order_id,
+        "removed_item_id": item_id,
         "new_total_cents": new_total
     }
 
@@ -16939,7 +16925,7 @@ def remove_order_item(
     reason: str | None = Query(None, description="Optional reason for removal"),
     qr_access: str | None = None,
     staff_access: str | None = None,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_session, scope="function")
 ) -> dict:
     """Remove item from order (soft delete - customer)."""
     table = session.exec(select(models.Table).where(models.Table.token == table_token).with_for_update()).first()
@@ -17053,7 +17039,7 @@ def update_order_item_quantity(
     session_id: str | None = Query(None, description="Session identifier for order validation"),
     qr_access: str | None = None,
     staff_access: str | None = None,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_session, scope="function")
 ) -> dict:
     """Update order item quantity (customer)."""
     table = session.exec(select(models.Table).where(models.Table.token == table_token).with_for_update()).first()
@@ -17159,7 +17145,7 @@ def cancel_order(
     session_id: str | None = Query(None, description="Session identifier for order validation"),
     qr_access: str | None = None,
     staff_access: str | None = None,
-    session: Session = Depends(get_session)
+    session: Session = Depends(get_session, scope="function")
 ) -> dict:
     """Cancel entire order (soft delete - customer)."""
     table = session.exec(select(models.Table).where(models.Table.token == table_token).with_for_update()).first()
@@ -17653,6 +17639,12 @@ def _close_archived_hitpay_link(reference: str) -> None:
         if not attempt or not api_key or attempt.verified_paid_at:
             return
         mode = _hitpay_mode(tenant)
+        # The request releases its connection before this task starts. Also
+        # release the lookup connection while waiting for the provider; writes
+        # below lock and re-read the attempt in case a webhook arrived first.
+        tenant_id = tenant.id
+        session.expunge(attempt)
+        session.rollback()
         try:
             request_id = attempt.request_id or _hitpay_find_payment_request(api_key=api_key, mode=mode, reference=reference)
             if not request_id:
@@ -17661,7 +17653,7 @@ def _close_archived_hitpay_link(reference: str) -> None:
             if not isinstance(payment, dict) or not _archived_hitpay_payment_matches(payment, attempt, request_id):
                 return
             if _hitpay_status_is_paid(payment):
-                _record_archived_hitpay_payment(session, attempt, payment, request_id, tenant.id)
+                _record_archived_hitpay_payment(session, attempt, payment, request_id, tenant_id)
             elif _hitpay_closed_unpaid(payment) or (
                 str(payment.get("status") or "").lower() in {"pending", "failed"}
                 and ("payments" not in payment or _hitpay_no_unresolved_attempts(payment))
@@ -18006,10 +17998,6 @@ def _recover_paid_first_checkout(session: Session, tenant: models.Tenant, order:
     200: {"description": "Checkout uses the revised bill without waiting for the retired payment link."},
 })
 @limiter.limit(f"{getattr(settings, 'rate_limit_payment_per_minute', 10)}/minute")
-@limiter.limit(
-    f"{getattr(settings, 'rate_limit_payment_per_order_per_hour', 3)}/hour",
-    key_func=_rate_limit_key_payment_order,
-)
 def create_hitpay_payment_request(
     request: Request,
     response: Response,
@@ -18129,6 +18117,9 @@ def create_hitpay_payment_request(
             else None
         )
     currency = _resolve_tenant_payment_currency(tenant)
+    # Only a fresh provider call consumes the hourly allowance. The route's
+    # minute limit still applies to every request, including retries.
+    throttle_checkout_creation(request, order_id, _draft_revision(order) if order.payment_before_prep else "legacy")
     retired_reference = None
     if order.payment_before_prep:
         # Also recover previously edited bills that were left on the old hold.
@@ -18233,7 +18224,7 @@ def create_hitpay_payment_request(
     return {
         "checkout_url": checkout_url,
         "hitpay_payment_request_id": str(hitpay_id),
-        "order_id": order.id,
+        "order_id": order_id,
     }
 
 

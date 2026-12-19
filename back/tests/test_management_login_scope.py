@@ -102,7 +102,7 @@ class TestManagementLoginScope(PgClientTestCase):
         with (
             patch.object(rate_limits.settings, "rate_limit_enabled", True),
             patch.object(rate_limits.settings, "rate_limit_login_per_15min", 5),
-            patch.object(rate_limits, "_password_login_store", return_value=store),
+            patch.object(rate_limits, "_window_store", return_value=store),
         ):
             self._verify_failed_login_isolation()
 
@@ -111,7 +111,7 @@ class TestManagementLoginScope(PgClientTestCase):
         with (
             patch.object(rate_limits.settings, "rate_limit_enabled", True),
             patch.object(rate_limits.settings, "rate_limit_login_per_15min", 5),
-            patch.object(rate_limits, "_password_login_store", side_effect=StorageError("unavailable")),
-            patch.object(rate_limits, "_password_login_fallback", store),
+            patch.object(rate_limits, "_window_store", side_effect=StorageError("unavailable")),
+            patch.object(rate_limits, "_window_fallback", store),
         ):
             self._verify_failed_login_isolation()

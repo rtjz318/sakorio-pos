@@ -8,11 +8,14 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import requests
+from fastapi import Request
+from limits.storage import MemoryStorage
+from limits.strategies import FixedWindowRateLimiter
 from sqlalchemy import text
 from pg_client_mixin import PgClientTestCase
 from sqlmodel import select
 
-from app import main, models, security
+from app import main, models, rate_limits, security
 from app.migrate import MigrationRunner
 
 HOSTED_URL = "https://checkout.sandbox.hit-pay.com/payment-request/qa/checkout"
@@ -211,6 +214,19 @@ class TestPaidFirstOrders(PgClientTestCase):
         table.activated_at = datetime.now(timezone.utc) - timedelta(days=3)
         self.session.commit()
         return f"/menu/{self.token}"
+
+    def test_current_order_readers_on_shared_wifi_have_separate_private_keys(self):
+        def reader(query):
+            return rate_limits.current_order_reader_key(Request({
+                "type": "http", "path": "/menu/shared/order", "headers": [],
+                "client": ("192.0.2.1", 1234), "query_string": query,
+            }))
+
+        first = reader(b"session_id=first-phone")
+        self.assertNotIn("first-phone", first)
+        self.assertNotEqual(first, reader(b"session_id=second-phone"))
+        self.assertEqual(first, reader(b"session_id=first-phone&other=1"))
+        self.assertEqual(reader(b""), reader(b"session_id="))
 
     def test_always_open_two_phones_same_table_no_shared_checkout_or_manual_close(self):
         menu = self._permanent_qr()
@@ -1030,6 +1046,31 @@ class TestPaidFirstOrders(PgClientTestCase):
         )).one()
         return order_id, f"/menu/{self.token}/order/{order_id}/items/{tea.id}"
 
+    def test_link_limit_counts_only_new_links_for_the_current_basket(self):
+        order_id, path = self._two_line_draft()
+        expired = self._provider_payment(order_id) | {"amount": "15.60", "status": "expired", "payments": []}
+        store = FixedWindowRateLimiter(MemoryStorage())
+        with (patch.object(main.settings, "rate_limit_enabled", True),
+              patch.object(main.settings, "rate_limit_payment_per_order_per_hour", 1),
+              patch.object(rate_limits, "_window_store", return_value=store),
+              patch.object(main, "_hitpay_create_payment_request", side_effect=[
+                  {"id": expired["id"], "url": HOSTED_URL}, {"id": "edited", "url": HOSTED_URL + "/edited"},
+              ]) as create, patch.object(main, "_hitpay_retrieve_payment_request", return_value=expired)):
+            for _ in range(5):
+                result = self._checkout(order_id)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json()["hitpay_payment_request_id"], expired["id"])
+            blocked = self._checkout(order_id, refresh=True)
+            self.assertEqual(blocked.status_code, 429)
+            self.assertGreater(int(blocked.headers["Retry-After"]), 0)
+            create.assert_called_once()
+            self.assertEqual(self.client.delete(path, params={"qr_access": self.qr}).status_code, 200)
+            result = self._checkout(order_id)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["hitpay_payment_request_id"], "edited")
+            self.assertEqual(create.call_args.kwargs["amount_cents"], 1280)
+            self.assertEqual(create.call_count, 2)
+
     def test_remove_one_after_hitting_back_even_if_hitpay_is_unavailable(self):
         order_id, path = self._two_line_draft()
         provider = self._provider_payment(order_id) | {"amount": "15.60"}
@@ -1078,6 +1119,36 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(self.client.post(confirm, params={"table_token": self.token, "checkout": new_reference}).status_code, 200)
             self.assertEqual(self.client.post(confirm, params={"table_token": self.token, "checkout": archived.reference}).status_code, 409)
         self.assertEqual(len(self._prep_jobs(order_id)), 1)
+
+    def test_removal_releases_request_and_cleanup_connections_before_hitpay_io(self):
+        order_id, path = self._two_line_draft()
+        with patch.object(main, "_hitpay_create_payment_request",
+                          return_value={"id": "first", "url": HOSTED_URL}):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+
+        # Keep the rollback-bound fixture but track dependency teardown separately
+        # from the cleanup lookup. Neither should occupy the pool during HTTP.
+        released = []
+
+        def request_session():
+            try:
+                yield self.session
+            finally:
+                released.append(True)
+
+        def unavailable(**kwargs):
+            self.assertEqual(released, [True])
+            self.assertFalse(self.session.in_transaction())
+            raise requests.Timeout()
+
+        with (patch.dict(main.app.dependency_overrides, {main.get_session: request_session}),
+              patch.object(main, "Session", side_effect=lambda *_: self._test_cleanup_session()),
+              patch.object(main, "_hitpay_retrieve_payment_request", side_effect=unavailable) as lookup):
+            result = self.client.delete(path, params={"qr_access": self.qr})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["new_total_cents"], 1280)
+            lookup.assert_called_once()
+        self.assertFalse(self._all_print_jobs(order_id))
 
     def test_remove_one_closes_old_link_in_background(self):
         order_id, path = self._two_line_draft()

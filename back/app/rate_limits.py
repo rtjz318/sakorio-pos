@@ -14,7 +14,7 @@ from math import ceil
 from time import time
 
 from fastapi import HTTPException, Request
-from limits import RateLimitItemPerMinute
+from limits import RateLimitItemPerHour, RateLimitItemPerMinute
 from limits.errors import StorageError
 from limits.storage import MemoryStorage, storage_from_string
 from limits.strategies import FixedWindowRateLimiter
@@ -60,14 +60,36 @@ def rate_limit_key_user(request: Request) -> str:
 
 
 @lru_cache(maxsize=1)
-def _password_login_store() -> FixedWindowRateLimiter:
+def _window_store() -> FixedWindowRateLimiter:
     return FixedWindowRateLimiter(storage_from_string(
         rate_limit_redis_url(), wrap_exceptions=True,
         socket_connect_timeout=1.0, socket_timeout=1.0,
     ))
 
 
-_password_login_fallback = FixedWindowRateLimiter(MemoryStorage())
+_window_fallback = FixedWindowRateLimiter(MemoryStorage())
+
+
+def throttle_checkout_creation(request: Request, order_id: int, revision: str) -> None:
+    """Count actual link creations for the server-priced basket, not saved-link reads."""
+    limit = settings.rate_limit_payment_per_order_per_hour
+    if not settings.rate_limit_enabled or limit <= 0:
+        return
+    window = RateLimitItemPerHour(limit, namespace="sakorio-checkout-create")
+    key = (rate_limit_key(request), str(order_id), revision)
+
+    def check(store: FixedWindowRateLimiter) -> int | None:
+        if store.hit(window, *key):
+            return None
+        return max(1, ceil(store.get_window_stats(window, *key).reset_time - time()))
+
+    try:
+        retry_after = check(_window_store())
+    except StorageError:
+        retry_after = check(_window_fallback)
+    if retry_after is not None:
+        raise HTTPException(429, "Too many new payment links for this bill. Please try again later.",
+                            headers={"Retry-After": str(retry_after)})
 
 
 def throttle_password_login(request: Request, username: str, *, failed: bool = False) -> None:
@@ -88,9 +110,9 @@ def throttle_password_login(request: Request, username: str, *, failed: bool = F
         return None
 
     try:
-        retry_after = check(_password_login_store())
+        retry_after = check(_window_store())
     except StorageError:
-        retry_after = check(_password_login_fallback)
+        retry_after = check(_window_fallback)
     if retry_after is not None:
         logger.warning("Password login failure limit exceeded for client=%s", key[0])
         raise HTTPException(
@@ -98,6 +120,12 @@ def throttle_password_login(request: Request, username: str, *, failed: bool = F
             detail="Too many login attempts. Please try again later.",
             headers={"Retry-After": str(retry_after)},
         )
+
+
+def current_order_reader_key(request: Request) -> str:
+    """Separate diners on a shared QR and Wi-Fi without storing guest tokens."""
+    guest = request.query_params.get("session_id", "")
+    return f"reader:{rate_limit_key(request)}:{sha256(guest.encode()).hexdigest()}"
 
 
 def rate_limit_key_payment_order(request: Request) -> str:

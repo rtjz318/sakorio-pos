@@ -240,6 +240,104 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertFalse(self.session.get(models.Table, self.table_id, populate_existing=True).is_active)
         self.assertTrue(self.client.get(menu, params={"qr_access": self.qr}).json()["table_is_active"])
 
+    def _printed_round(self):
+        self._permanent_qr()
+        self.enterContext(patch("app.printing_service.is_morinaga", return_value=True))
+        oid = self._draft(staff=True)
+        result = self._take_cash(oid)
+        self.assertEqual(result.status_code, 200, result.text)
+        slip, = self._prep_jobs(oid)
+        slip.status = models.PrintJobStatus.completed
+        slip.completed_at = datetime.now(timezone.utc)
+        self.session.commit()
+        return oid, slip, slip.completed_at + timedelta(minutes=30)
+
+    def _sweep(self, now):
+        ids = main._auto_serve_table(self.session, self.table_id, main.settings.paid_first_tenant_id, now)
+        self.session.commit()
+        return ids
+
+    def test_auto_serve_waits_for_print_and_preserves_receipts_and_next_visit(self):
+        oid, slip, due = self._printed_round()
+        before = {j.id: j.payload for j in self._all_print_jobs(oid)}
+        self.assertEqual(self._sweep(due - timedelta(seconds=1)), [])
+        self.assertIn(oid, self._kitchen_ids())
+        self.assertEqual(self._sweep(due), [oid])
+        self.assertEqual(self._sweep(due + timedelta(days=1)), [])
+        self.assertNotIn(oid, self._kitchen_ids())
+        order = self.session.get(models.Order, oid)
+        self.assertIsNotNone(order.paid_at)
+        self.assertEqual(order.status, models.OrderStatus.paid)
+        self.assertIsNone(order.items[0].delivered_by_user_id)
+        self.assertEqual(before, {j.id: j.payload for j in self._all_print_jobs(oid)})
+        self.assertFalse(self.session.get(models.Table, self.table_id).is_active)
+        self.assertNotEqual(oid, self._draft("next", owner="next-phone"))
+
+    def test_auto_serve_protects_missing_failed_held_and_slow_second_printer(self):
+        oid, slip, due = self._printed_round()
+        slip.job_type = "customer_receipt"
+        self.session.commit()
+        self.assertEqual(self._sweep(due), [])
+        slip.job_type = "kitchen_receipt"
+        other = models.PrintJob(tenant_id=slip.tenant_id, order_id=oid, job_type="bar_receipt",
+                                dedupe_key=str(uuid4()), payload=slip.payload)
+        self.session.add(other)
+        for state in models.PrintJobStatus:
+            other.status = state
+            self.session.commit()
+            self.assertEqual(self._sweep(due), [])
+        other.status = models.PrintJobStatus.completed
+        other.completed_at = slip.completed_at + timedelta(minutes=10)
+        self.session.commit()
+        self.assertEqual(self._sweep(due), [])
+        other.held_for_review = True
+        self.session.commit()
+        self.assertEqual(self._sweep(due + timedelta(minutes=10)), [])
+        other.held_for_review = False
+        self.session.commit()
+        self.assertEqual(self._sweep(due + timedelta(minutes=10)), [oid])
+
+    def test_auto_serve_keeps_concurrent_unpaid_phone_and_hides_old_paid_round(self):
+        oid, _, due = self._printed_round()
+        phone = self._draft("next", owner="phone")
+        self.assertEqual(self._sweep(due), [oid])
+        table = self.session.get(models.Table, self.table_id)
+        self.assertTrue(table.is_active)
+        self.assertEqual(table.active_order_id, phone)
+        rows = self.client.get("/orders", headers=self.headers).json()
+        current = {o["id"] for o in rows if o["is_current_table_session"]}
+        self.assertEqual(current, {phone})
+        tables = self.client.get("/tables/with-status", headers=self.headers).json()
+        self.assertEqual(tables[0]["payment_summary"]["order_ids"], [phone])
+        self.assertFalse(self._all_print_jobs(phone))
+        self.assertIsNone(self.session.get(models.Order, phone).paid_at)
+
+    def test_auto_serve_skips_preparing_recent_activity_and_other_tenants(self):
+        oid, _, due = self._printed_round()
+        item = self.session.get(models.Order, oid).items[0]
+        item.status = models.OrderItemStatus.preparing
+        self.session.commit()
+        self.assertEqual(self._sweep(due + timedelta(hours=1)), [])
+        item.status = models.OrderItemStatus.ready
+        item.status_updated_at = due - timedelta(minutes=1)
+        self.session.commit()
+        self.assertEqual(self._sweep(due), [])
+        with patch.object(main, "is_morinaga", return_value=False):
+            self.assertEqual(self._sweep(due + timedelta(hours=1)), [])
+        self.assertEqual(self._sweep(due + timedelta(minutes=29)), [oid])
+
+    def test_auto_serve_does_not_finish_a_seated_reservation(self):
+        oid, slip, due = self._printed_round()
+        booking = models.Reservation(tenant_id=slip.tenant_id, table_id=self.table_id, party_size=2,
+            customer_name="QA", customer_phone="00000000", reservation_date=due.date(),
+            reservation_time=due.time(), status=models.ReservationStatus.seated)
+        self.session.add(booking)
+        self.session.commit()
+        self.assertEqual(self._sweep(due), [oid])
+        self.assertEqual(booking.status, models.ReservationStatus.seated)
+        self.assertEqual(booking.table_id, self.table_id)
+        self.assertIsNone(self.session.get(models.Table, self.table_id).active_order_id)
+
     def test_back_from_hitpay_replace_is_atomic_retry_safe_and_preserves_late_payment(self):
         menu = self._permanent_qr()
         owner = {"session_id": "phone", "qr_access": self.qr}

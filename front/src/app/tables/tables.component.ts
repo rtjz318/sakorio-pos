@@ -3033,6 +3033,17 @@ export class TablesComponent implements OnInit {
 
   ngOnInit() {
     this.destroyRef.onDestroy(() => this.priceBoundary.destroy());
+    this.api.connectWebSocket();
+    this.api.serviceRefresh$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
+      const previous = this.tables();
+      if (this.loading() || !previous.some(t =>
+        t.always_open && (event ? t.id === event.table_id : t.is_active)
+      )) return;
+      this.api.getTablesWithStatus().pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+        next: tables => { if (this.tables() === previous) this.tables.set(tables); },
+        error: () => { /* Keep the current floor and retry on the next tick. */ },
+      });
+    });
     this.api.orderUpdates$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
       const tableId = this.quickOrderTable()?.id;
       if (event.type === 'lunch_specials_changed' && tableId) this.refreshQuickMenu(tableId, true);

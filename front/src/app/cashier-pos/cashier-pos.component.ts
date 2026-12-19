@@ -7077,6 +7077,21 @@ export class CashierPosComponent {
     ).subscribe(() => void this.refreshPosData({
       setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false,
     }));
+    this.api.serviceRefresh$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
+      if (this.loading() || this.tableActionBusy() || !this.tables().some(t =>
+        t.always_open && (event ? t.id === event.table_id : this.paidTicketsToServe(t).length > 0)
+      )) return;
+      const previous = this.orders();
+      forkJoin({ tables: this.api.getTablesWithStatus(), orders: this.api.getOrders() })
+        .pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+          next: ({ tables, orders }) => {
+            if (previous !== this.orders() || this.tableActionBusy()) return;
+            this.tables.set(tables);
+            this.orders.set(orders);
+          },
+          error: () => { /* Keep the last good snapshot and retry on the next tick. */ },
+        });
+    });
     this.api.connectWebSocket();
     this.destroyRef.onDestroy(() => {
       this.priceBoundary.destroy();

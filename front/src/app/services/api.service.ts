@@ -2,6 +2,9 @@
 import { HttpClient, HttpParams } from '@angular/common/http';
 import {
   Observable,
+  auditTime,
+  interval,
+  merge,
   BehaviorSubject,
   tap,
   Subject,
@@ -1937,6 +1940,12 @@ export class ApiService {
 
   user$ = this.userSubject.asObservable();
   orderUpdates$ = this.orderUpdates.asObservable();
+  // Coalesce a batch of served tables. A missed socket event (e.g. tablet asleep)
+  // must not leave an old ticket on screen indefinitely.
+  serviceRefresh$ = merge(
+    this.orderUpdates$.pipe(filter(event => event.type === 'items_served')),
+    interval(60_000).pipe(map(() => null)),
+  ).pipe(auditTime(300));
   reservationUpdates$ = this.reservationUpdates.asObservable();
   queueUpdates$ = this.queueUpdates.asObservable();
 

@@ -119,6 +119,7 @@ async function verifyDrinkOrder(browser, lunch) {
     await page.goto(new URL('/pos', base).href);
     await page.locator('.table-card-main').filter({ hasText: 'T09' }).click();
     await page.locator('.pos-service-categories button').filter({ hasText: 'Drinks' }).click();
+    await page.locator('.pos-service-product-copy strong').filter({ hasText: ramen.name }).waitFor({ state: 'detached' });
     await checkList('.pos-service-product-copy strong');
     await page.goto(new URL('/products', base).href);
     await page.getByRole('button', { name: 'Drinks', exact: true }).click();

@@ -55,7 +55,7 @@ from .delivery_integration_routes import (
 )
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
-from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts, is_morinaga
+from .printing_service import MORINAGA_TENANT_ID, enqueue_customer_receipt, enqueue_kitchen_receipts, is_morinaga
 from .public_tenant_menu import sort_menu_drinks
 from .lunch_menu_pricing import (
     LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting, override_deadline,
@@ -274,11 +274,13 @@ async def _app_lifespan(app: FastAPI):
     logger.info("Social publish worker started")
     start_websocket_bridge(app)
     review_task = asyncio.create_task(_hitpay_review_loop())
+    service_task = asyncio.create_task(_auto_serve_loop())
 
     yield
 
     review_task.cancel()
-    await asyncio.gather(review_task, return_exceptions=True)
+    service_task.cancel()
+    await asyncio.gather(review_task, service_task, return_exceptions=True)
     await stop_websocket_bridge(app)
 
     stop_soc = getattr(app.state, "social_publish_stop", None)
@@ -8571,6 +8573,8 @@ def list_tables_with_status(
                 session_items = session.exec(
                     select(models.OrderItem).where(models.OrderItem.order_id == session_order.id)
                 ).all()
+                if _always_open(tenant) and _served_paid_round(session_order, session_items):
+                    continue
                 if any(_order_item_is_active(item) for item in session_items):
                     session_orders_with_items.append(session_order)
 
@@ -12419,7 +12423,13 @@ def _end_visit(session: Session, table: models.Table) -> tuple[list[int], list[i
     return finished_reservation_ids, completed_queue_entry_ids
 
 
-def _finish_served_visit(session: Session, table: models.Table) -> None:
+def _served_paid_round(order: models.Order, items: list[models.OrderItem]) -> bool:
+    return bool(order.paid_at and order.prep_released_at and all(
+        i.status == models.OrderItemStatus.delivered for i in items if _order_item_is_active(i)
+    ))
+
+
+def _finish_served_visit(session: Session, table: models.Table, *, automatic: bool = False) -> None:
     """End occupancy, not QR access. Retain any other live bills or kitchen tickets."""
     session.flush()
     pending = select(models.Order.id).join(models.OrderItem).where(
@@ -12435,8 +12445,110 @@ def _finish_served_visit(session: Session, table: models.Table) -> None:
     if remaining:
         table.active_order_id = remaining
         session.add(table)
+    elif automatic:
+        # Ticket age does not establish that a seated party has left.
+        table.active_order_id = None
+        seated = session.exec(select(models.Reservation.id).where(
+            models.Reservation.tenant_id == table.tenant_id, models.Reservation.table_id == table.id,
+            models.Reservation.status == models.ReservationStatus.seated,
+        ).limit(1)).first() or session.exec(select(models.GuestQueueEntry.id).where(
+            models.GuestQueueEntry.tenant_id == table.tenant_id, models.GuestQueueEntry.seated_table_id == table.id,
+            models.GuestQueueEntry.status == models.GuestQueueStatus.seated,
+        ).limit(1)).first()
+        if not seated:
+            table.is_active = False
+            table.order_pin = None
+        session.add(table)
     else:
         _end_visit(session, table)
+
+
+_AUTO_SERVE_DELAY = timedelta(minutes=30)
+
+
+def _due_rounds(tenant_id: int, cutoff: datetime):
+    return select(models.Order).where(
+        models.Order.tenant_id == tenant_id,
+        models.Order.paid_at.is_not(None), models.Order.status == models.OrderStatus.paid,
+        models.Order.payment_before_prep.is_(True), models.Order.prep_released_at <= cutoff,
+        models.Order.deleted_at.is_(None),
+        models.Order.items.any(models.OrderItem.status.in_([models.OrderItemStatus.pending, models.OrderItemStatus.ready])),
+    )
+
+
+def _auto_serve_table(session: Session, table_id: int, tenant_id: int, now: datetime) -> list[int]:
+    """Retire only printed, idle tickets. Table then order locks match the POS serve action."""
+    if not _always_open(session.get(models.Tenant, tenant_id)):
+        return []
+    table = session.exec(select(models.Table).where(
+        models.Table.id == table_id, models.Table.tenant_id == tenant_id, models.Table.is_active.is_(True),
+    ).with_for_update(skip_locked=True)).first()
+    if not table:
+        return []
+    cutoff = now - _AUTO_SERVE_DELAY
+    stmt = _due_rounds(tenant_id, cutoff).where(models.Order.table_id == table_id)
+    if table.activated_at:
+        stmt = stmt.where(models.Order.created_at >= table.activated_at)
+    served = []
+    for order in session.exec(stmt.order_by(models.Order.id).with_for_update(skip_locked=True)):
+        if not _live_round(session, order, table):
+            continue
+        items = [i for i in order.items if _order_item_is_active(i)]
+        if _served_paid_round(order, items) or any(
+            i.status == models.OrderItemStatus.preparing
+            or (i.status_updated_at and _ensure_aware_utc(i.status_updated_at) > cutoff) for i in items
+        ):
+            continue
+        slips = session.exec(select(models.PrintJob).where(
+            models.PrintJob.tenant_id == tenant_id, models.PrintJob.order_id == order.id,
+            models.PrintJob.job_type.in_(["kitchen_receipt", "bar_receipt"]),
+        )).all()
+        if not slips or any(j.status != models.PrintJobStatus.completed or j.held_for_review
+                            or not j.completed_at or _ensure_aware_utc(j.completed_at) > cutoff for j in slips):
+            continue
+        for item in items:
+            if item.status != models.OrderItemStatus.delivered:
+                item.status = models.OrderItemStatus.delivered
+                item.status_updated_at = now
+                item.delivered_by_user_id = None
+        served.append(order.id)
+    if served:
+        _finish_served_visit(session, table, automatic=True)
+    return served
+
+
+def _auto_serve_due_tickets(now: datetime | None = None) -> None:
+    now = now or datetime.now(timezone.utc)
+    with Session(engine) as session:
+        if not _always_open(session.get(models.Tenant, MORINAGA_TENANT_ID)):
+            return
+        due = _due_rounds(MORINAGA_TENANT_ID, now - _AUTO_SERVE_DELAY)
+        tables = session.exec(select(models.Table.id).where(
+            models.Table.tenant_id == MORINAGA_TENANT_ID, models.Table.is_active.is_(True),
+            models.Table.id.in_(due.with_only_columns(models.Order.table_id)),
+        )).all()
+    for table_id in tables:
+        try:
+            with Session(engine) as session:
+                served = _auto_serve_table(session, table_id, MORINAGA_TENANT_ID, now)
+                if not served:
+                    continue
+                session.commit()
+            logger.info("Automatically served printed orders %s at table %s", served, table_id)
+            publish_order_update(MORINAGA_TENANT_ID, {
+                "type": "items_served", "table_id": table_id, "automatic": True,
+            }, table_id=table_id)
+        except Exception:
+            logger.exception("Automatic service deferred for table %s", table_id)
+
+
+async def _auto_serve_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(_auto_serve_due_tickets)
+        except Exception:
+            logger.exception("Automatic ticket cleanup failed; will retry")
+        await asyncio.sleep(60)
 
 
 @app.post("/tables/{table_id}/serve")
@@ -15379,6 +15491,8 @@ def list_orders(
         table_active_order_id = table.active_order_id if table else None
         table_is_active = bool(table.is_active) if table else False
         is_current_table_session = _is_order_in_current_table_session(order, table)
+        if _always_open(tenant_row) and _served_paid_round(order, active_items):
+            is_current_table_session = False
 
         row_out = {
             "id": order.id,

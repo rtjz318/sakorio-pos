@@ -1453,6 +1453,8 @@ class OrderItemCreate(SQLModel):
 
 
 class OrderCreate(SQLModel):
+    replace_order_id: int | None = None
+    replace_revision: str | None = Field(default=None, max_length=64)
     table_session_started_at: datetime | None = None
     items: list[OrderItemCreate]
     notes: str | None = None

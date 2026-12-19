@@ -55,7 +55,7 @@ from .delivery_integration_routes import (
 )
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
-from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts
+from .printing_service import enqueue_customer_receipt, enqueue_kitchen_receipts, is_morinaga
 from .public_tenant_menu import sort_menu_drinks
 from .lunch_menu_pricing import (
     LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting, override_deadline,
@@ -8637,7 +8637,8 @@ def list_tables_with_status(
             "payment_summary": payment_summary,
             "is_active": table.is_active,
             "activated_at": table.activated_at.isoformat() if table.activated_at else None,
-            "public_session_stale": _table_public_session_is_stale(table),
+            "always_open": _always_open(tenant),
+            "public_session_stale": not _always_open(tenant) and _table_public_session_is_stale(table),
             "active_order_id": table.active_order_id,
             "assigned_waiter_id": table.assigned_waiter_id,
             "assigned_waiter_name": waiter_map.get(table.assigned_waiter_id) if table.assigned_waiter_id else None,
@@ -9509,6 +9510,45 @@ def _ensure_aware_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _always_open(tenant: models.Tenant | None) -> bool:
+    # The permanent QR is independent of the staff visit/occupancy lifecycle.
+    return bool(tenant and is_morinaga(tenant) and _paid_first_enabled(tenant))
+
+
+def _live_round(session: Session, order: models.Order, table: models.Table | None) -> bool:
+    if not table or table.tenant_id != order.tenant_id or not _is_order_in_current_table_session(order, table):
+        return False
+    return table.active_order_id == order.id or (
+        order.payment_before_prep and _always_open(session.get(models.Tenant, table.tenant_id))
+    )
+
+
+def _guest_draft(session: Session, table: models.Table, owner: str | None, *, lock: bool = False):
+    if not owner or not table.is_active:
+        return None
+    stmt = select(models.Order).where(
+        models.Order.tenant_id == table.tenant_id, models.Order.table_id == table.id,
+        models.Order.payment_before_prep.is_(True), models.Order.paid_at.is_(None),
+        models.Order.deleted_at.is_(None), models.Order.prep_released_at.is_(None),
+        models.Order.status.notin_([models.OrderStatus.paid, models.OrderStatus.cancelled]),
+        models.Order.items.any(models.OrderItem.added_by_session == owner),
+    ).order_by(models.Order.id.desc())
+    for order in session.exec(stmt.with_for_update() if lock else stmt):
+        if _is_order_in_current_table_session(order, table) and _owns_round(order, owner):
+            return order
+    return None
+
+
+def _owns_round(order: models.Order, owner: str | None) -> bool:
+    return bool(owner) and {i.added_by_session for i in order.items if _order_item_is_active(i)} == {owner}
+
+
+def _draft_revision(order: models.Order) -> str:
+    lines = sorted((i.id, i.quantity, i.price_cents, i.customization_summary, i.notes)
+                   for i in order.items if _order_item_is_active(i))
+    return hashlib.sha256(repr((order.id, lines)).encode()).hexdigest()
+
+
 def _table_public_session_is_stale(table: models.Table | object) -> bool:
     """Protect a permanent QR from exposing an abandoned previous visit."""
     if not getattr(table, "is_active", False):
@@ -9589,7 +9629,8 @@ def _release_paid_first_order(
     if (
         not order.paid_at or order.deleted_at or not table or not table.is_active
         or order.table_id != table.id or order.tenant_id != table.tenant_id
-        or table.active_order_id != (alongside_qr_id if alongside_qr_id is not None else order.id)
+        or ((not _always_open(tenant) and table.active_order_id != alongside_qr_id) if alongside_qr_id is not None
+            else not _live_round(session, order, table))
     ):
         raise HTTPException(status_code=409, detail="Payment needs reconciliation; this table round is no longer active.")
     items = [i for i in order.items if _order_item_is_active(i)]
@@ -12338,6 +12379,99 @@ def _activate_table_for_seated_party(table: models.Table) -> None:
     table.activated_at = datetime.now(timezone.utc)
 
 
+def _end_visit(session: Session, table: models.Table) -> tuple[list[int], list[int]]:
+    # Clear session data
+    table.order_pin = None
+    table.is_active = False
+    table.active_order_id = None
+
+    seated_at_table = session.exec(
+        select(models.Reservation).where(
+            models.Reservation.tenant_id == table.tenant_id,
+            models.Reservation.table_id == table.id,
+            models.Reservation.status == models.ReservationStatus.seated,
+        )
+    ).all()
+    finished_reservation_ids: list[int] = []
+    for res in seated_at_table:
+        _mark_reservation_finished(res)
+        session.add(res)
+        if res.id is not None:
+            finished_reservation_ids.append(res.id)
+
+    seated_queue_entries = session.exec(
+        select(models.GuestQueueEntry).where(
+            models.GuestQueueEntry.tenant_id == table.tenant_id,
+            models.GuestQueueEntry.seated_table_id == table.id,
+            models.GuestQueueEntry.status == models.GuestQueueStatus.seated,
+        )
+    ).all()
+    completed_queue_entry_ids: list[int] = []
+    queue_completed_at = datetime.now(timezone.utc)
+    for queue_entry in seated_queue_entries:
+        queue_entry.status = models.GuestQueueStatus.completed
+        queue_entry.completed_at = queue_completed_at
+        queue_entry.updated_at = queue_completed_at
+        session.add(queue_entry)
+        if queue_entry.id is not None:
+            completed_queue_entry_ids.append(queue_entry.id)
+    session.add(table)
+    return finished_reservation_ids, completed_queue_entry_ids
+
+
+def _finish_served_visit(session: Session, table: models.Table) -> None:
+    """End occupancy, not QR access. Retain any other live bills or kitchen tickets."""
+    session.flush()
+    pending = select(models.Order.id).join(models.OrderItem).where(
+        models.Order.tenant_id == table.tenant_id, models.Order.table_id == table.id,
+        models.Order.deleted_at.is_(None), models.Order.status != models.OrderStatus.cancelled,
+        models.OrderItem.removed_by_customer == False, models.OrderItem.removed_by_user_id.is_(None),
+        models.OrderItem.status != models.OrderItemStatus.cancelled,
+        (models.OrderItem.status != models.OrderItemStatus.delivered) | models.Order.paid_at.is_(None),
+    )
+    if table.activated_at:
+        pending = pending.where(models.Order.created_at >= table.activated_at)
+    remaining = session.exec(pending.order_by(models.Order.paid_at.is_(None).desc(), models.Order.id.desc()).limit(1)).first()
+    if remaining:
+        table.active_order_id = remaining
+        session.add(table)
+    else:
+        _end_visit(session, table)
+
+
+@app.post("/tables/{table_id}/serve")
+def serve_paid_rounds(
+    table_id: int, order_ids: list[int],
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_UPDATE_STATUS))],
+    session: Session = Depends(get_session),
+) -> dict:
+    table = session.exec(select(models.Table).where(
+        models.Table.id == table_id, models.Table.tenant_id == current_user.tenant_id,
+    ).with_for_update()).first()
+    if not table or not _always_open(session.get(models.Tenant, table.tenant_id)):
+        raise HTTPException(404, "Table not found.")
+    # Mark only the tickets the cashier saw, not a concurrent incoming ticket.
+    orders = session.exec(select(models.Order).where(
+        models.Order.tenant_id == table.tenant_id, models.Order.table_id == table.id,
+        models.Order.id.in_(order_ids),
+    ).order_by(models.Order.id).with_for_update()).all()
+    if not orders or len(orders) != len(set(order_ids)):
+        raise HTTPException(409, "Review the current tickets.")
+    for order in orders:
+        if (not _live_round(session, order, table) or not order.paid_at
+                or not order.prep_released_at or order.deleted_at):
+            raise HTTPException(409, "Only paid kitchen tickets can be served.")
+        for item in order.items:
+            if _order_item_is_active(item) and item.status != models.OrderItemStatus.delivered:
+                item.status = models.OrderItemStatus.delivered
+                item.status_updated_at = datetime.now(timezone.utc)
+                item.delivered_by_user_id = current_user.id
+    _finish_served_visit(session, table)
+    session.commit()
+    publish_order_update(current_user.tenant_id, {"type": "items_served", "table_id": table_id}, table_id=table_id)
+    return {"served": order_ids}
+
+
 @app.post("/tables/{table_id}/activate")
 @limiter.limit(
     f"{getattr(settings, 'rate_limit_admin_per_minute', 30)}/minute",
@@ -12404,6 +12538,8 @@ def close_table(
 
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
+    if _always_open(session.get(models.Tenant, table.tenant_id)):
+        raise HTTPException(409, "QR ordering stays open. Mark paid items served instead.")
 
     current_session_orders = session.exec(
         select(models.Order).where(
@@ -12475,41 +12611,7 @@ def close_table(
             session.add(item)
             finalized_kitchen_item_count += 1
 
-    # Clear session data
-    table.order_pin = None
-    table.is_active = False
-    table.active_order_id = None
-
-    seated_at_table = session.exec(
-        select(models.Reservation).where(
-            models.Reservation.tenant_id == current_user.tenant_id,
-            models.Reservation.table_id == table_id,
-            models.Reservation.status == models.ReservationStatus.seated,
-        )
-    ).all()
-    finished_reservation_ids: list[int] = []
-    for res in seated_at_table:
-        _mark_reservation_finished(res)
-        session.add(res)
-        if res.id is not None:
-            finished_reservation_ids.append(res.id)
-
-    seated_queue_entries = session.exec(
-        select(models.GuestQueueEntry).where(
-            models.GuestQueueEntry.tenant_id == current_user.tenant_id,
-            models.GuestQueueEntry.seated_table_id == table_id,
-            models.GuestQueueEntry.status == models.GuestQueueStatus.seated,
-        )
-    ).all()
-    completed_queue_entry_ids: list[int] = []
-    queue_completed_at = datetime.now(timezone.utc)
-    for queue_entry in seated_queue_entries:
-        queue_entry.status = models.GuestQueueStatus.completed
-        queue_entry.completed_at = queue_completed_at
-        queue_entry.updated_at = queue_completed_at
-        session.add(queue_entry)
-        if queue_entry.id is not None:
-            completed_queue_entry_ids.append(queue_entry.id)
+    finished_reservation_ids, completed_queue_entry_ids = _end_visit(session, table)
 
     session.commit()
     session.refresh(table)
@@ -12574,6 +12676,8 @@ def release_empty_table(
 
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
+    if _always_open(session.get(models.Tenant, table.tenant_id)):
+        raise HTTPException(409, "QR ordering stays open. Mark paid items served instead.")
 
     current_session_orders = session.exec(
         select(models.Order).where(
@@ -13120,7 +13224,9 @@ def get_menu(
         table_row[7],
     )
 
-    if _table_public_session_is_stale(table) and not valid_staff_access:
+    tenant = session.get(models.Tenant, table.tenant_id)
+    always_open = _always_open(tenant)
+    if not always_open and _table_public_session_is_stale(table) and not valid_staff_access:
         raise HTTPException(
             status_code=409,
             detail={
@@ -13133,11 +13239,7 @@ def get_menu(
             },
         )
 
-    if not table.is_active:
-        # Return tenant/table info so the frontend can show a branded "table closed" page
-        tenant = session.exec(
-            select(models.Tenant).where(models.Tenant.id == table.tenant_id)
-        ).first()
+    if not table.is_active and not always_open:
         raise HTTPException(
             status_code=403,
             detail={
@@ -13164,10 +13266,6 @@ def get_menu(
         select(models.Product).where(models.Product.tenant_id == table.tenant_id)
     ).all()
 
-    tenant = session.exec(
-        select(models.Tenant).where(models.Tenant.id == table.tenant_id)
-    ).first()
-
     # Customer-facing: only show products available today (within available_from..available_until)
     today = datetime.now(_tenant_timezone(tenant)).date()
     hidden = [p for p in legacy_products if not _available_on(p, today)]
@@ -13191,6 +13289,8 @@ def get_menu(
             ).order_by(models.ProductQuestion.sort_order, models.ProductQuestion.id)
         ).all()
         for q in product_questions:
+            if always_open and q.type == models.ProductQuestionType.text:
+                continue
             questions_by_product.setdefault(q.product_id, []).append({
                 "id": q.id,
                 "type": q.type.value if hasattr(q.type, "value") else str(q.type),
@@ -13542,7 +13642,7 @@ def get_menu(
 
     sort_menu_drinks(products_list, table.tenant_id)
     # Build tenant response data
-    table_session_started_at = table.activated_at
+    table_session_started_at = None if always_open else table.activated_at
     if table_session_started_at and table_session_started_at.tzinfo is None:
         table_session_started_at = table_session_started_at.replace(tzinfo=timezone.utc)
 
@@ -13589,9 +13689,10 @@ def get_menu(
         if menu_default_tax
         else 0,
         "tenant_public_background_color": tenant.public_background_color if tenant else None,
-        "table_is_active": table.is_active,
+        "table_is_active": always_open or table.is_active,
+        "always_open": always_open,
         "table_requires_pin": False,
-        "active_order_id": table.active_order_id,
+        "active_order_id": None if always_open else table.active_order_id,
         "table_session_started_at": (
             table_session_started_at.isoformat() if table_session_started_at else None
         ),
@@ -13652,7 +13753,10 @@ def get_current_order(
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
 
-    if _table_public_session_is_stale(table) and not (
+    always_open = _always_open(session.get(models.Tenant, table.tenant_id))
+    if always_open and not _has_valid_table_access(table_token, staff_access=staff_access, qr_access=qr_access):
+        raise HTTPException(403, "Scan your table QR to view your order.")
+    if not always_open and _table_public_session_is_stale(table) and not (
         staff_access and _verify_staff_menu_token(table_token, staff_access)
     ):
         raise HTTPException(
@@ -13663,11 +13767,13 @@ def get_current_order(
             },
         )
 
-    active_order = None
+    active_order = _guest_draft(session, table, session_id) if always_open else None
+    if always_open and not active_order:
+        return JSONResponse(content={"order": None})
 
     # Prefer the table's shared active order (created when staff activates the table).
     # This is the canonical order for the PIN-based shared-order model.
-    if table.active_order_id:
+    if not always_open and table.active_order_id:
         shared_order = session.get(models.Order, table.active_order_id)
         if (
             shared_order
@@ -13731,6 +13837,7 @@ def get_current_order(
         ).order_by(models.OrderItem.id.desc())
     ).all()
     
+    items = [item for item in items if _order_item_is_active(item)]
     # Compute order status from items
     all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == active_order.id)).all()
     computed_status = compute_order_status_from_items(all_items)
@@ -13742,6 +13849,7 @@ def get_current_order(
             "id": active_order.id,
             "status": computed_status.value,
             "payment_before_prep": active_order.payment_before_prep,
+            "revision": _draft_revision(active_order) if always_open else None,
             "counter_payment_requested": _counter_payment_requested(active_order),
             "online_checkout_started": bool(active_order.hitpay_checkout_started_at and not active_order.staff_terminal_checkout),
             "can_edit_checkout": _can_edit_guest_checkout(active_order, table, session_id, staff_access),
@@ -13951,18 +14059,20 @@ def _tax_amount_cents_exclusive(price_cents: int, quantity: int, rate_percent: i
     f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
 )
 def create_order(
+    background_tasks: BackgroundTasks,
     table_token: str,
     order_data: models.OrderCreate,
     request: Request,
     session: Session = Depends(get_session),
 ) -> dict:
     """Public endpoint - add items to the table's shared order."""
-    return _create_table_order(table_token, order_data, session, from_staff_pos=False)
+    return _create_table_order(table_token, order_data, session, from_staff_pos=False, background_tasks=background_tasks)
 
 
 def _create_table_order(
     table_token: str, order_data: models.OrderCreate, session: Session, *, from_staff_pos: bool,
     separate_sale: tuple[models.SeparateStaffCheckout, models.User] | None = None,
+    background_tasks: BackgroundTasks | None = None,
 ) -> dict:
     table = session.exec(
         select(models.Table).where(models.Table.token == table_token).with_for_update()
@@ -13985,7 +14095,9 @@ def _create_table_order(
             },
         )
 
-    if _table_public_session_is_stale(table) and not (
+    tenant = session.get(models.Tenant, table.tenant_id)
+    always_open = _always_open(tenant)
+    if not always_open and _table_public_session_is_stale(table) and not (
         order_data.staff_access and _verify_staff_menu_token(table_token, order_data.staff_access)
     ):
         raise HTTPException(
@@ -13999,8 +14111,6 @@ def _create_table_order(
     if not order_data.items:
         raise HTTPException(status_code=400, detail="Order must have at least one item")
 
-    # Get tenant for location verification
-    tenant = session.get(models.Tenant, table.tenant_id)
     if not tenant:
         raise HTTPException(status_code=404, detail="Restaurant not found")
     paid_first = _paid_first_enabled(tenant)
@@ -14011,14 +14121,22 @@ def _create_table_order(
         raise HTTPException(status_code=403, detail="Online ordering is unavailable. No order was placed.")
 
     # ============ TABLE ACTIVATION ============
-    # Check if table is active (staff has opened it)
+    if always_open and not from_staff_pos and not (order_data.session_id or "").strip():
+        raise HTTPException(400, "Refresh the menu to start your order.")
+    if not from_staff_pos:
+        order_data.notes = None
+        for line in order_data.items:
+            line.notes = None
+    if always_open and not table.is_active:
+        _activate_table_for_seated_party(table)
+        session.add(table)
     if not table.is_active:
         raise HTTPException(
             status_code=403, 
             detail="Table is not accepting orders. Please ask staff to activate the table."
         )
 
-    if not from_staff_pos and table.activated_at is not None and (
+    if not always_open and not from_staff_pos and table.activated_at is not None and (
         paid_first or order_data.table_session_started_at is not None
     ):
         marker = order_data.table_session_started_at
@@ -14049,7 +14167,7 @@ def _create_table_order(
                     or previous.paid_by_user_id != cashier.id or not _is_order_in_current_table_session(previous, table)):
                 raise HTTPException(409, "Checkout changed. Check Receipts before collecting again.")
             return {"status": "paid", "order_id": previous.id, "duplicate": True}
-        if table.active_order_id != checkout.qr_order_id:
+        if not always_open and table.active_order_id != checkout.qr_order_id:
             raise HTTPException(409, "Table order changed. Refresh the table before continuing.")
     elif idempotency_key and idempotency_key.startswith("pos:"):
         raise HTTPException(400, "Invalid submission key.")
@@ -14060,7 +14178,10 @@ def _create_table_order(
             models.Order.payment_before_prep == True,
             models.Order.last_submission_key == idempotency_key,
         )).first()
-        if previous and _is_order_in_current_table_session(previous, table):
+        if previous and always_open and (previous.status == models.OrderStatus.cancelled
+                                         or not _owns_round(previous, order_data.session_id)):
+            raise HTTPException(409, "This cart has changed. Refresh your order.")
+        if previous and (always_open or _is_order_in_current_table_session(previous, table)):
             return JSONResponse(content={
                 "status": "duplicate_ignored",
                 "order_id": previous.id,
@@ -14069,10 +14190,38 @@ def _create_table_order(
                 "payment_before_prep": True,
             })
     order = None
-    if table.active_order_id:
-        order = session.get(models.Order, table.active_order_id, with_for_update=True, populate_existing=True)
+    if always_open and not from_staff_pos:
+        # Serialize edits with payment. Retire the old order and insert the complete
+        # replacement in one transaction, so a bad basket leaves its link intact.
+        draft = _guest_draft(session, table, order_data.session_id, lock=True)
+        if draft or order_data.replace_order_id is not None:
+            if (not draft or draft.id != order_data.replace_order_id
+                    or order_data.replace_revision != _draft_revision(draft)
+                    or draft.staff_terminal_checkout or _counter_payment_requested(draft)
+                    or any(i.status != models.OrderItemStatus.pending for i in draft.items if _order_item_is_active(i))):
+                raise HTTPException(409, detail={"code": "CART_CHANGED", "message": "Order changed. Review your latest order."})
+            if draft.hitpay_checkout_started_at:
+                ref = _track_retired_checkout(session, draft).reference
+                draft.hitpay_checkout_superseded = True
+                draft.hitpay_checkout_url = None
+                if background_tasks is not None:
+                    background_tasks.add_task(_close_archived_hitpay_link, ref)
+            draft.status = models.OrderStatus.cancelled
+            draft.cancelled_at = datetime.now(timezone.utc)
+            draft.cancelled_by = "customer"
+            for old in draft.items:
+                if _order_item_is_active(old):
+                    old.removed_by_customer = True
+                    old.removed_at = draft.cancelled_at
+                    old.status = models.OrderItemStatus.cancelled
+            session.add(draft)
+    elif order_data.replace_order_id is not None:
+        raise HTTPException(409, "This order cannot be replaced.")
+    elif table.active_order_id or separate_sale:
+        linked_id = checkout.qr_order_id if separate_sale else table.active_order_id
+        order = session.get(models.Order, linked_id, with_for_update=True, populate_existing=True)
         if separate_sale:
-            if (not order or order.table_id != table.id or order.tenant_id != table.tenant_id
+            if (not order or not _live_round(session, order, table) or order.tenant_id != table.tenant_id
                     or not order.payment_before_prep or not order.requires_hitpay
                     or order.staff_terminal_checkout or order.deleted_at or order.status == models.OrderStatus.cancelled):
                 raise HTTPException(409, "The QR order changed. Refresh the table before continuing.")
@@ -14377,7 +14526,8 @@ def _create_table_order(
         # can never choose or override the surcharge.
         raw_answers = item.customization_answers if hasattr(item, "customization_answers") else None
         item_answers, cust_summary = validate_and_normalize_customization_answers(
-            session, table.tenant_id, effective_product_id, raw_answers, scheduled_price
+            session, table.tenant_id, effective_product_id, raw_answers, scheduled_price,
+            allow_text=from_staff_pos or not always_open,
         )
         price_cents += customization_price_cents(
             session, table.tenant_id, effective_product_id, item_answers, scheduled_price
@@ -14573,7 +14723,7 @@ def create_staff_order(
     if not table:
         raise HTTPException(status_code=404, detail="Table not found")
 
-    if not table.is_active:
+    if not table.is_active and not _always_open(session.get(models.Tenant, table.tenant_id)):
         raise HTTPException(
             status_code=403,
             detail="Table is not accepting orders. Activate the table before creating a ticket.",
@@ -14594,6 +14744,7 @@ def create_staff_order(
 
 
 class PaymentRequest(_BaseModel):
+    session_id: str | None = None
     payment_method: str  # Customer cashier handoff: 'card_terminal' only. HitPay uses its own endpoint.
     message: str | None = None  # Optional message/observation from customer
     staff_access: str | None = None
@@ -14644,7 +14795,7 @@ def request_payment(
             detail="Scan the printed table QR again before requesting payment.",
         )
 
-    if _table_public_session_is_stale(table) and not (
+    if not _always_open(session.get(models.Tenant, table.tenant_id)) and _table_public_session_is_stale(table) and not (
         payment_request.staff_access
         and _verify_staff_menu_token(table_token, payment_request.staff_access)
     ):
@@ -14672,8 +14823,10 @@ def request_payment(
             detail="Customer payment requests only support terminal. Use HitPay online checkout for online payment.",
         )
     tenant = session.get(models.Tenant, table.tenant_id)
+    if _always_open(tenant) and not _owns_round(order, payment_request.session_id):
+        raise HTTPException(403, "This bill belongs to another guest.")
     if order.payment_before_prep or _paid_first_enabled(tenant):
-        if not _awaiting_prep_release(order) or table.active_order_id != order.id or order.staff_terminal_checkout:
+        if not _awaiting_prep_release(order) or not _live_round(session, order, table) or order.staff_terminal_checkout:
             raise HTTPException(status_code=409, detail="This round is not active for counter payment.")
         if _counter_payment_requested(order):
             return {"status": "payment_requested", "order_id": order.id, "payment_method": "terminal"}
@@ -14690,9 +14843,6 @@ def request_payment(
         order.bill_requested_at = datetime.now(timezone.utc)
     order.payment_method = normalized_payment_method
 
-    # Append customer message to notes if provided
-    if payment_request.message:
-        order.notes = f"{order.notes or ''}\n[CUSTOMER NOTE] {payment_request.message}".strip()
 
     if order.payment_before_prep:
         if enqueue_customer_receipt(session, tenant=tenant, table=table, order=order, unpaid_bill=True) is None:
@@ -14721,7 +14871,7 @@ def request_payment(
         "table_id": table.id,
         "payment_method": normalized_payment_method,
         "checkout_location": "cashier",
-        "message": payment_request.message,
+        "message": None,
         "assigned_waiter_id": effective_waiter_id,
         "assigned_waiter_name": effective_waiter_name,
     }, table_id=table.id)
@@ -14738,6 +14888,7 @@ class CallWaiterRequest(_BaseModel):
 
 
 class HitPayPaymentRequestCreate(_BaseModel):
+    session_id: str | None = None
     redirect_path: str | None = None
     qr_access: str | None = None
     staff_access: str | None = None
@@ -15237,6 +15388,7 @@ def list_orders(
             "table_is_active": table_is_active,
             "table_active_order_id": table_active_order_id,
             "is_current_table_session": is_current_table_session,
+            "always_open": _always_open(tenant_row),
             "status": computed_status.value,
             "notes": order.notes,
             "session_id": order.session_id,
@@ -15383,7 +15535,7 @@ def prepare_terminal_payment(
         raise HTTPException(404, "Order not found.")
     table = session.get(models.Table, order.table_id) if order.table_id else None
     if (not _awaiting_prep_release(order) or _order_is_settled(order) or not table
-            or table.tenant_id != order.tenant_id or not table.is_active or table.active_order_id != order.id
+            or not _live_round(session, order, table)
             or order.deleted_at or order.status == models.OrderStatus.cancelled
             or not (order.requires_hitpay or order.hitpay_checkout_started_at or order.staff_terminal_checkout)):
         raise HTTPException(409, "This bill cannot be switched to terminal payment.")
@@ -16216,6 +16368,11 @@ def update_order_item_status(
     session: Session = Depends(get_session)
 ) -> dict:
     """Update individual order item status (restaurant staff)."""
+    serving_table = None
+    if status_update.status == models.OrderItemStatus.delivered and _always_open(session.get(models.Tenant, current_user.tenant_id)):
+        serving_table = session.exec(select(models.Table).join(models.Order, models.Order.table_id == models.Table.id).where(
+            models.Table.tenant_id == current_user.tenant_id, models.Order.id == order_id,
+        ).with_for_update(of=models.Table)).first()
     order = session.exec(
         select(models.Order).where(
             models.Order.id == order_id,
@@ -16259,6 +16416,8 @@ def update_order_item_status(
         order.status = compute_order_status_from_items(all_items)
     
     session.add(order)
+    if serving_table and _is_order_in_current_table_session(order, serving_table):
+        _finish_served_visit(session, serving_table)
     session.commit()
     
     # Publish update
@@ -16367,6 +16526,7 @@ def _lock_paid_first_table_for_staff_edit(session: Session, order_id: int, tenan
 
 @app.put("/orders/{order_id}/items/{item_id}/cancel")
 def cancel_order_item_staff(
+    background_tasks: BackgroundTasks,
     order_id: int,
     item_id: int,
     cancel_data: models.OrderItemCancel,
@@ -16408,7 +16568,7 @@ def cancel_order_item_staff(
             detail="Reason is required when cancelling ready items (required for tax reporting)"
         )
     
-    _close_hitpay_before_draft_change(session, order, table)
+    _close_hitpay_before_draft_change(session, order, table, background_tasks)
     # Cancel item (soft delete)
     item.removed_by_customer = False  # Removed by staff, not customer
     item.removed_by_user_id = current_user.id
@@ -16453,6 +16613,7 @@ def cancel_order_item_staff(
 
 @app.put("/orders/{order_id}/items/{item_id}")
 def update_order_item_staff(
+    background_tasks: BackgroundTasks,
     order_id: int,
     item_id: int,
     item_update: models.OrderItemStaffUpdate,
@@ -16495,7 +16656,7 @@ def update_order_item_staff(
     
     normalized_modifiers = (validate_and_normalize_line_modifiers(item_update.line_modifiers)
                             if item_update.line_modifiers is not None else None)
-    _close_hitpay_before_draft_change(session, order, table)
+    _close_hitpay_before_draft_change(session, order, table, background_tasks)
     # Update item
     if item_update.quantity is not None:
         if item_update.quantity <= 0:
@@ -16558,6 +16719,7 @@ def update_order_item_staff(
 
 @app.delete("/orders/{order_id}/items/{item_id}")
 def remove_order_item_staff(
+    background_tasks: BackgroundTasks,
     order_id: int,
     item_id: int,
     current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_REMOVE_ITEM))],
@@ -16602,7 +16764,7 @@ def remove_order_item_staff(
                 detail="Reason is required when removing ready or delivered items (for audit and tax reporting)"
             )
     
-    _close_hitpay_before_draft_change(session, order, table)
+    _close_hitpay_before_draft_change(session, order, table, background_tasks)
     # Soft delete
     item.removed_by_customer = False
     item.removed_by_user_id = current_user.id
@@ -16694,7 +16856,7 @@ def remove_order_item(
     if not item:
         raise HTTPException(status_code=404, detail="Order item not found")
     if order.payment_before_prep:
-        _require_customer_draft_access(table, order, qr_access, staff_access, session_id)
+        _require_customer_draft_access(session, table, order, qr_access, staff_access, session_id)
         if not _order_item_is_active(item) or item.status != models.OrderItemStatus.pending:
             raise HTTPException(409, "This item is no longer editable.")
     
@@ -16768,6 +16930,7 @@ def remove_order_item(
     f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
 )
 def update_order_item_quantity(
+    background_tasks: BackgroundTasks,
     request: Request,
     table_token: str,
     order_id: int,
@@ -16807,7 +16970,7 @@ def update_order_item_quantity(
     if not item:
         raise HTTPException(status_code=404, detail="Order item not found")
     if order.payment_before_prep:
-        _require_customer_draft_access(table, order, qr_access, staff_access, session_id)
+        _require_customer_draft_access(session, table, order, qr_access, staff_access, session_id)
         if not _order_item_is_active(item) or item.status != models.OrderItemStatus.pending:
             raise HTTPException(409, "This item is no longer editable.")
     
@@ -16825,7 +16988,7 @@ def update_order_item_quantity(
     
     if item_update.quantity == item.quantity:
         return {"status": "unchanged", "order_id": order.id, "item_id": item.id, "new_quantity": item.quantity}
-    _close_hitpay_before_draft_change(session, order, table)
+    _close_hitpay_before_draft_change(session, order, table, background_tasks)
     # If quantity is 0, remove item (soft delete)
     if item_update.quantity <= 0:
         item.removed_by_customer = True
@@ -16903,7 +17066,7 @@ def cancel_order(
             table_token, staff_access=staff_access, qr_access=qr_access,
         ):
             return {"status": "order_cancelled", "order_id": order.id}
-        _require_customer_draft_access(table, order, qr_access, staff_access, session_id)
+        _require_customer_draft_access(session, table, order, qr_access, staff_access, session_id)
     
     # Security: Validate that order belongs to this session
     # If order has a session_id, request must provide matching session_id
@@ -16944,7 +17107,9 @@ def cancel_order(
             item.status = models.OrderItemStatus.cancelled
 
     session.add(order)
-    if table.active_order_id == order.id:
+    if _always_open(session.get(models.Tenant, table.tenant_id)):
+        _finish_served_visit(session, table)
+    elif table.active_order_id == order.id:
         table.active_order_id = None
         session.add(table)
 
@@ -17479,7 +17644,7 @@ def _settle_paid_first_hitpay(session: Session, tenant: models.Tenant, order: mo
     if not _hitpay_status_is_paid(payment):
         raise HTTPException(status_code=409, detail="HitPay has not confirmed payment. No kitchen ticket has been released.")
     if (order.staff_terminal_checkout or order.status == models.OrderStatus.cancelled or order.hitpay_checkout_superseded
-            or order.deleted_at or not table or not table.is_active or table.active_order_id != order.id):
+            or order.deleted_at or not _live_round(session, order, table)):
         if _record_archived_hitpay_payment(session, _track_retired_checkout(session, order), payment,
                                            order.hitpay_payment_request_id, tenant.id):
             raise _review_response()
@@ -17546,38 +17711,48 @@ def _can_edit_guest_checkout(order: models.Order, table: models.Table, session_i
     return not owners or owners == {session_id}
 
 
-def _require_customer_draft_access(table: models.Table, order: models.Order, qr_access: str | None,
+def _require_customer_draft_access(session: Session, table: models.Table, order: models.Order, qr_access: str | None,
                                    staff_access: str | None, session_id: str | None) -> None:
     if not _has_valid_table_access(table.token, staff_access=staff_access, qr_access=qr_access):
         raise HTTPException(403, "Scan your table QR again to edit this order.")
-    if (order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id
+    if (not _live_round(session, order, table)
             or order.deleted_at or order.status == models.OrderStatus.cancelled
             or order.staff_terminal_checkout or not _awaiting_prep_release(order) or _order_is_settled(order)):
         raise HTTPException(409, "This order is no longer editable.")
+    if _always_open(session.get(models.Tenant, table.tenant_id)) and not _owns_round(order, session_id):
+        raise HTTPException(403, "This order belongs to another guest.")
     if not _can_edit_guest_checkout(order, table, session_id, staff_access):
         raise HTTPException(409, "Checkout started on another device. Edit the order there or ask staff.")
 
 
 def _release_empty_paid_first_draft(session: Session, order: models.Order, table: models.Table | None,
                                     items: list[models.OrderItem]) -> None:
-    if not order.payment_before_prep or table is None or table.active_order_id != order.id:
+    if not order.payment_before_prep or table is None:
         return
     if not any(_order_item_is_active(item) for item in items):
         order.status = models.OrderStatus.cancelled
         order.cancelled_at = datetime.now(timezone.utc)
-        table.active_order_id = None
-        session.add(table)
+        if _always_open(session.get(models.Tenant, table.tenant_id)):
+            _finish_served_visit(session, table)
+        elif table.active_order_id == order.id:
+            table.active_order_id = None
+            session.add(table)
 
 
-def _close_hitpay_before_draft_change(session: Session, order: models.Order, table: models.Table | None) -> None:
+def _close_hitpay_before_draft_change(session: Session, order: models.Order, table: models.Table | None,
+                                      background_tasks: BackgroundTasks) -> None:
     """With the order locked, close its old amount at HitPay before saving edits."""
     if not order.payment_before_prep:
         return
     if (_order_is_settled(order) or not _awaiting_prep_release(order) or order.deleted_at or order.staff_terminal_checkout
             or order.status == models.OrderStatus.cancelled or not table or not table.is_active
-            or table.active_order_id != order.id or table.tenant_id != order.tenant_id):
+            or not _live_round(session, order, table)):
         raise HTTPException(409, "This order is no longer editable.")
     if not order.hitpay_checkout_started_at:
+        return
+    if _always_open(session.get(models.Tenant, order.tenant_id)):
+        reference = _archive_edited_hitpay_checkout(session, order)
+        background_tasks.add_task(_close_archived_hitpay_link, reference)
         return
     if order.hitpay_checkout_superseded:
         raise _retired_hitpay_checkout_pending()
@@ -17759,6 +17934,8 @@ def create_hitpay_payment_request(
         and current_user.tenant_id == tenant.id
         and has_permission(current_user, Permission.ORDER_MARK_PAID)
     )
+    if _always_open(tenant) and not staff_checkout and not _owns_round(order, payment_request.session_id if payment_request else None):
+        raise HTTPException(403, "This bill belongs to another guest.")
     check_only = bool(payment_request and payment_request.check_only)
     if check_only and not staff_checkout:
         raise HTTPException(403, "Only authorized staff can check payment from POS.")
@@ -17778,7 +17955,7 @@ def create_hitpay_payment_request(
             staff_access=payment_request.staff_access if payment_request else None,
         ):
             raise HTTPException(status_code=403, detail="Scan your table QR again to start checkout.")
-        if order.tenant_id != table.tenant_id or not table.is_active or table.active_order_id != order.id or order.deleted_at or order.status == models.OrderStatus.cancelled:
+        if not _live_round(session, order, table) or order.deleted_at:
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
         if order.staff_terminal_checkout:
             raise HTTPException(409, "Staff switched this bill to terminal payment. Do not pay online.")

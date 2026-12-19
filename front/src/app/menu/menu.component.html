@@ -165,7 +165,7 @@
     @if (orderEditError(); as editError) {
       <div class="payment-option-notice" role="alert">{{ editError }}</div>
     }
-    @if (placedOrders().length > 0) {
+    @if (!editingDraft() && placedOrders().length > 0) {
     <section class="customer-orders-section" aria-label="Your orders">
       <h2 class="customer-orders-heading">{{ 'MENU.CURRENT_ORDER' | translate }}</h2>
     <section class="orders-section">
@@ -251,6 +251,9 @@
             <span role="status">{{ 'HITPAY_REVIEW.OTHER_DEVICE' | translate }}</span>
             } @else {
             @if (canCancelOrder(order)) {
+            @if (order.revision && !order.counterPaymentRequested) {
+              <button class="btn-cancel-order" (click)="editDraft(order)" [disabled]="paymentRequestSending()">Edit order</button>
+            }
             <button class="btn-cancel-order" (click)="cancelOrder(order.id)" [disabled]="paymentRequestSending()">
               {{ 'COMMON.CANCEL' | translate }}
             </button>
@@ -535,16 +538,6 @@
             } @else if (formatCustomizationSummary(item.customization_answers, item.customization_summary)) {
             <span class="cart-item-customization">{{ formatCustomizationSummary(item.customization_answers, item.customization_summary) }}</span>
             }
-            <label class="cart-item-note">
-              <span>Special request</span>
-              <input
-                type="text"
-                [ngModel]="item.notes"
-                (ngModelChange)="updateCartItemNotes(item, $event)"
-                placeholder="e.g. less spicy, no chilli"
-                maxlength="160"
-              />
-            </label>
             <span class="cart-item-price">{{ formatPrice(getCartItemUnitPrice(item) * item.quantity) }}</span>
           </div>
           <div class="cart-item-controls">
@@ -590,7 +583,7 @@
 
       @if (paymentBeforePrep() && customerOnlinePaymentEnabled() && !tenantHitPayConfigured()) {
         <p role="status">{{ 'PAYMENTS.PAID_FIRST_UNAVAILABLE' | translate }}</p>
-      } @else if (paymentBeforePrep() && placedOrders().some(unpaidRoundExists)) {
+      } @else if (!editingDraft() && paymentBeforePrep() && placedOrders().some(unpaidRoundExists)) {
         <p role="status">{{ 'PAYMENTS.FINISH_CURRENT_PAYMENT' | translate }}</p>
       } @else {
       <button class="place-order-btn" (click)="submitOrder()" [disabled]="submitting() || needsReview()">

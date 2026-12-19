@@ -1027,6 +1027,7 @@ export interface Floor {
 }
 
 export interface Table {
+  always_open?: boolean;
   id?: number;
   name: string;
   token?: string;
@@ -1434,6 +1435,7 @@ export interface BillingCustomer {
 }
 
 export interface Order {
+  always_open?: boolean;
   id: number;
   payment_before_prep?: boolean;
   prep_released_at?: string | null;
@@ -1523,6 +1525,7 @@ export interface ReceiptRefund extends ReceiptRefundBreakdown {
 }
 
 export interface MenuResponse {
+  always_open?: boolean;
   table_name: string;
   tenant_payment_before_prep?: boolean;
   table_id: number;
@@ -1681,6 +1684,8 @@ export interface OrderItemCreate {
 }
 
 export interface OrderCreate {
+  replace_order_id?: number;
+  replace_revision?: string;
   table_session_started_at?: string;
   items: OrderItemCreate[];
   notes?: string;
@@ -2598,6 +2603,10 @@ export class ApiService {
     return this.http.post<TableActivateResponse>(`${this.apiUrl}/tables/${tableId}/activate`, {});
   }
 
+  servePaidRounds(tableId: number, orderIds: number[]) {
+    return this.http.post(`${this.apiUrl}/tables/${tableId}/serve`, orderIds);
+  }
+
   closeTable(tableId: number, confirmServed = false): Observable<TableCloseResponse> {
     return this.http.post<TableCloseResponse>(`${this.apiUrl}/tables/${tableId}/close`, { confirm_served: confirmServed });
   }
@@ -3033,7 +3042,7 @@ export class ApiService {
     orderId: number,
     tableToken: string,
     redirectPath?: string | null,
-    access?: { qrAccess?: string | null; staffAccess?: string | null; refreshLink?: boolean },
+    access?: { qrAccess?: string | null; staffAccess?: string | null; refreshLink?: boolean; sessionId?: string },
   ): Observable<{ checkout_url?: string; hitpay_payment_request_id?: string; status?: 'payable' | 'paid'; order_id: number }> {
     return this.http.post<{
       checkout_url?: string;
@@ -3047,6 +3056,7 @@ export class ApiService {
         qr_access: access?.qrAccess,
         staff_access: access?.staffAccess,
         refresh_link: access?.refreshLink || undefined,
+        session_id: access?.sessionId,
       }
     );
   }
@@ -3070,8 +3080,10 @@ export class ApiService {
     message?: string,
     staffAccess?: string,
     qrAccess?: string,
+    sessionId?: string,
   ): Observable<any> {
     return this.http.post(`${this.apiUrl}/menu/${tableToken}/order/${orderId}/request-payment`, {
+      session_id: sessionId,
       payment_method: paymentMethod,
       message: message || null,
       staff_access: staffAccess || null,

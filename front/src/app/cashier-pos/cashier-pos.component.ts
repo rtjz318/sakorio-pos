@@ -385,7 +385,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           [attr.aria-label]="'Print QR for ' + table.name"
                           [disabled]="qrPrint.busy()" (click)="qrPrint.open(table)">Print QR</button>
                       }
-                      @if (!table.is_active) {
+                      @if (!table.always_open && !table.is_active) {
                         <button
                           type="button"
                           class="btn btn-secondary btn-sm btn-table-session"
@@ -1245,7 +1245,14 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       <button type="button" class="btn btn-secondary btn-sm"
                         [disabled]="qrPrint.busy()" (click)="qrPrint.open(serviceTable)">Print QR</button>
                     }
-                    @if (!serviceTable.is_active) {
+                    @if (serviceTable.always_open) {
+                      @if (paidTicketsToServe(serviceTable).length) {
+                        <button type="button" class="btn btn-primary btn-sm" (click)="serveTickets(serviceTable)"
+                          [disabled]="tableActionBusy() || hasUnsentTableCart(serviceTable)">Mark served</button>
+                      } @else {
+                        <span>QR open 24/7</span>
+                      }
+                    } @else if (!serviceTable.is_active) {
                       <button type="button" class="btn btn-secondary btn-sm" (click)="openTableForQr(serviceTable)" [disabled]="tableActionBusy()">
                         {{ (pendingTableId() === serviceTable.id ? 'COMMON.LOADING' : 'TABLES.OPEN_TABLE') | translate }}
                       </button>
@@ -7647,7 +7654,7 @@ export class CashierPosComponent {
       return '';
     }
 
-    return `${outcome.tableName} bill #${outcome.orderId} is complete. Close the table when guests leave.`;
+    return `${outcome.tableName} bill #${outcome.orderId} is complete.`;
   }
   checkoutTotalCaption(): string | null {
     const liveBillTotal = this.payableLiveBillOrder()?.total_cents || 0;
@@ -8483,8 +8490,8 @@ export class CashierPosComponent {
         });
         this.notice.set(
           mode === 'cash'
-            ? `Cash payment recorded for ${table.name}. Close the table when guests leave.`
-            : `Terminal payment recorded for ${table.name}. Close the table when guests leave.`,
+            ? `Cash payment recorded for ${table.name}.`
+            : `Terminal payment recorded for ${table.name}.`,
         );
       } else if (mode === 'hitpay') {
         access = access ?? await this.ensureStaffAccess(tableId);
@@ -8606,7 +8613,7 @@ export class CashierPosComponent {
       this.posDrawerView.set('checkout');
       this.notice.set(
         liveBill
-          ? `Add-on round sent to bill #${orderId} for ${table.name}. Current orders stay active until the table is closed.`
+          ? `Add-on round sent to bill #${orderId} for ${table.name}.`
           : `Order #${orderId} sent for ${table.name}. Review the bill, add another round, or collect payment.`,
       );
       await this.refreshCreatedOrder(orderId);
@@ -8883,8 +8890,31 @@ export class CashierPosComponent {
     }
   }
 
+  paidTicketsToServe(table: CanvasTable): Order[] {
+    return this.ordersForCurrentVisit(table).filter(order => this.isPaid(order) && order.payment_before_prep &&
+      order.items.some(i => !i.removed_by_customer && i.removed_by_user_id == null &&
+        i.status !== 'cancelled' && i.status !== 'delivered'));
+  }
+
+  async serveTickets(table: CanvasTable) {
+    if (!table.always_open || !table.id || this.tableActionBusy() || this.hasUnsentTableCart(table)) return;
+    const ids = this.paidTicketsToServe(table).map(order => order.id);
+    if (!ids.length) return;
+    this.pendingTableId.set(table.id);
+    try {
+      await firstValueFrom(this.api.servePaidRounds(table.id, ids));
+      this.closeTableWorkspace();
+      await this.refreshPosData({ setLoading: false, clearError: false });
+      this.notice.set(`${table.name} · Served #${ids.join(', #')}. QR ordering stays open.`);
+    } catch (err) {
+      this.error.set(this.getErrorMessage(err, 'Unable to mark tickets served. Refresh and check the orders.'));
+    } finally {
+      this.pendingTableId.set(null);
+    }
+  }
+
   canClearTable(table: CanvasTable | null | undefined): boolean {
-    if (!table?.id || !table.is_active) {
+    if (!table?.id || table.always_open || !table.is_active) {
       return false;
     }
 
@@ -8908,7 +8938,7 @@ export class CashierPosComponent {
   }
 
   canReleaseEmptyTable(table: CanvasTable | null | undefined): boolean {
-    if (!table?.id || !table.is_active || table.active_order_id) {
+    if (!table?.id || table.always_open || !table.is_active || table.active_order_id) {
       return false;
     }
 
@@ -9438,6 +9468,7 @@ export class CashierPosComponent {
   }
 
   getTableState(table: CanvasTable): string {
+    if (table.always_open && !table.is_active && !table.upcoming_reservation) return 'available';
     const explicit = String(table.operational_status || table.status || '').toLowerCase();
     const serviceOrder = this.tableServiceOrder(table);
     const paymentState = String(table.payment_status || '').toLowerCase();
@@ -9714,6 +9745,12 @@ export class CashierPosComponent {
   }
 
   private tableCurrentOrder(table: CanvasTable): Order | null {
+    if (table.always_open) {
+      const bills = this.ordersForCurrentVisit(table).filter(o => !this.isPaid(o));
+      const selected = bills.find(o => o.id === this.selectedOrderId());
+      if (selected) return selected;
+      if (bills.length) return bills.find(o => !this.isPendingPhoneBill(o)) ?? bills[0];
+    }
     if (table.active_order_id != null) {
       const activeById = this.orders().find((order) => order.id === table.active_order_id) ?? null;
       if (activeById) {
@@ -9914,7 +9951,7 @@ export class CashierPosComponent {
   }
 
   private async ensureTableReady(table: CanvasTable): Promise<void> {
-    if (!table.id || table.is_active) return;
+    if (!table.id || table.always_open || table.is_active) return;
     this.pendingTableId.set(table.id);
     try {
       await firstValueFrom(this.api.activateTable(table.id));

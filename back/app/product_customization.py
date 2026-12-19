@@ -87,6 +87,7 @@ def validate_and_normalize_customization_answers(
     product_id: int,
     raw_answers: dict[str, Any] | None,
     scheduled_price: LunchMenuPrice | None = None,
+    *, allow_text: bool = True,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """
     Validate answers against ProductQuestion rows; return normalized JSON and a snapshot summary.
@@ -138,6 +139,8 @@ def validate_and_normalize_customization_answers(
         val = answers.get(qid)
 
         if q.type == models.ProductQuestionType.text:
+            if not allow_text:
+                continue
             if val is None or val == "":
                 if q.required:
                     raise HTTPException(

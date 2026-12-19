@@ -27,7 +27,6 @@ interface CartItem {
   unavailable?: boolean;
   product: Product;
   quantity: number;
-  notes: string;
   /** Answers to product questions: { question_id: value } */
   customization_answers?: Record<string, string | number | string[]>;
   /** From API after order placed */
@@ -37,9 +36,9 @@ interface CartItem {
 }
 
 interface PlacedOrder {
+  revision?: string;
   id: number;
   items: CartItem[];
-  notes: string;
   total: number;
   subtotal?: number;
   serviceChargePercent?: number;
@@ -119,7 +118,8 @@ export class MenuComponent implements OnInit, OnDestroy {
   expiredSize = expiredSize;
   needsReview = computed(() => this.cart().some(i =>
     i.unavailable || expiredSize(i.product.questions, i.customization_answers)));
-  orderNotes = '';
+  private alwaysOpen = false;
+  editingDraft = signal<{ id: number; revision: string } | null>(null);
   submitting = signal(false);
   placedOrders = signal<PlacedOrder[]>([]);
   showSuccessToast = signal(false);
@@ -266,6 +266,17 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.loadStoredOrders();
   }
 
+  @HostListener('window:pageshow', ['$event'])
+  onPageShow(event: PageTransitionEvent) {
+    // A browser may restore the exact "redirecting" state on Back from HitPay.
+    if (!event.persisted) return;
+    this.paymentRequestSending.set(false);
+    this.showPaymentOptions.set(false);
+    this.hitPayCheckoutError.set(null);
+    this.loadMenu();
+    this.loadStoredOrders();
+  }
+
   ngOnDestroy() {
     this.priceBoundary.destroy();
     this.ws?.close();
@@ -309,7 +320,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.customerName.set('');
     this.nameInputValue = '';
     this.cart.set([]);
-    this.orderNotes = '';
+    this.editingDraft.set(null);
     this.placedOrders.set([]);
     this.lastOrderId.set(0);
     this.cartExpanded.set(false);
@@ -393,11 +404,9 @@ export class MenuComponent implements OnInit, OnDestroy {
   }
 
   private generateUUID(): string {
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-      const r = Math.random() * 16 | 0;
-      const v = c === 'x' ? r : (r & 0x3 | 0x8);
-      return v.toString(16);
-    });
+    if (crypto.randomUUID) return crypto.randomUUID();
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte =>
+      byte.toString(16).padStart(2, '0')).join('');
   }
 
   skipName() {
@@ -501,7 +510,8 @@ export class MenuComponent implements OnInit, OnDestroy {
 
         // Table session status
         this.tableIsActive.set(data.table_is_active !== false);  // Default true for backward compatibility
-        this.reconcileTableSession(data);
+        this.alwaysOpen = !!data.always_open;
+        if (!this.alwaysOpen) this.reconcileTableSession(data);
 
         this.loading.set(false);
       },
@@ -574,6 +584,11 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.ws.onmessage = (event) => {
       try {
         const data = JSON.parse(event.data);
+        if (this.alwaysOpen && data.order_id && !this.placedOrders().some(o => o.id === data.order_id)) return;
+        if (this.alwaysOpen && (data.type === 'table_closed' || data.type === 'order_paid')) {
+          this.loadStoredOrders();
+          return;
+        }
         if (data.type === 'table_closed') {
           // Staff has closed this table -- show the closed screen
           this.clearCustomerSession(false);
@@ -996,14 +1011,30 @@ export class MenuComponent implements OnInit, OnDestroy {
     }, { injector: this.injector });
   }
 
+  editDraft(order: PlacedOrder, review = true) {
+    if (!order.revision || !this.canCancelOrder(order) || order.counterPaymentRequested ||
+        this.paymentRequestSending() || this.editingDraft()) return;
+    const restored = order.items.map(line => {
+      const matches = this.products().filter(p => p.name === line.product.name);
+      const product = matches.find(p => p.id === line.product.id) ?? (matches.length === 1 ? matches[0] : undefined);
+      return { cartLineId: ++this.nextCartLineId, product: product ?? line.product,
+        unavailable: !product, quantity: line.quantity, customization_answers: line.customization_answers };
+    });
+    this.editingDraft.set({ id: order.id, revision: order.revision });
+    this.cart.update(lines => [...restored, ...lines]);
+    if (review) this.openCartReview();
+  }
+
   addToCart(product: Product, customizationAnswers?: Record<string, string | number | string[]>) {
+    const draft = this.placedOrders()[0];
+    if (draft?.revision && !this.editingDraft()) this.editDraft(draft, false);
     const productKey = this.getProductKey(product, customizationAnswers);
     this.cart.update(items => {
       const existing = items.find(i => this.getProductKey(i.product, i.customization_answers) === productKey);
       if (existing) {
         return items.map(i => i === existing ? { ...i, quantity: i.quantity + 1 } : i);
       }
-      return [...items, { cartLineId: ++this.nextCartLineId, product, quantity: 1, notes: '', customization_answers: customizationAnswers }];
+      return [...items, { cartLineId: ++this.nextCartLineId, product, quantity: 1, customization_answers: customizationAnswers }];
     });
     this.flashProductAdded(product, productKey);
   }
@@ -1132,18 +1163,15 @@ export class MenuComponent implements OnInit, OnDestroy {
   decrementItem(item: CartItem) {
     if (item.quantity <= 1) {
       this.cart.update(items => items.filter(i => i !== item));
-      if (!this.cart().length) this.closeCartReview();
+      if (!this.cart().length) {
+        this.closeCartReview();
+        const previous = this.editingDraft();
+        this.editingDraft.set(null);
+        if (previous) this.cancelOrder(previous.id);
+      }
     } else {
       this.cart.update(items => items.map(i => i === item ? { ...i, quantity: i.quantity - 1 } : i));
     }
-  }
-
-  updateCartItemNotes(item: CartItem, notes: string) {
-    this.cart.update(items => items.map(i =>
-      i === item
-        ? { ...i, notes: (notes || '').slice(0, 160) }
-        : i
-    ));
   }
 
   isProductInMenuCart(product: Product): boolean {
@@ -1241,7 +1269,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     }
     if (this.paymentBeforePrep() &&
         ((this.customerOnlinePaymentEnabled() && !this.tenantHitPayConfigured()) ||
-         this.placedOrders().some(this.unpaidRoundExists))) return;
+         (!this.editingDraft() && this.placedOrders().some(this.unpaidRoundExists)))) return;
 
     // Check if table is active
     if (!this.tableIsActive()) {
@@ -1263,10 +1291,10 @@ export class MenuComponent implements OnInit, OnDestroy {
   private async doSubmitOrder() {
     // Capture the visit with the cart, before waiting for location permission.
     const visit = this.visitStartedAt;
+    const editing = this.editingDraft();
     const items: OrderItemCreate[] = this.cart().map(item => ({
       product_id: item.product.id!,
       quantity: item.quantity,
-      notes: item.notes || undefined,
       source: item.product._source || undefined,
       expected_base_price_cents: item.product.effective_price_cents == null
         ? undefined : item.product.price_cents,
@@ -1298,7 +1326,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     }
     // Only retry the order save, never a charge. The server deduplicates the
     // same key within this visit even if the first response was lost.
-    const fingerprint = JSON.stringify([this.tableToken, visit, this.sessionId, items, this.orderNotes]);
+    const fingerprint = JSON.stringify([this.tableToken, visit, this.sessionId, items, editing]);
     if (this.pendingSubmission?.fingerprint !== fingerprint) {
       this.pendingSubmission = { fingerprint, key: this.generateUUID() };
     }
@@ -1306,7 +1334,8 @@ export class MenuComponent implements OnInit, OnDestroy {
     const interrupted = (status: number) => [0, 502, 503, 504].includes(status);
     this.api.submitOrder(this.tableToken, {
       items,
-      notes: this.orderNotes || undefined,
+      replace_order_id: editing?.id,
+      replace_revision: editing?.revision,
       session_id: this.sessionId,
       table_session_started_at: visit,
       idempotency_key: submission.key,
@@ -1316,7 +1345,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       longitude
     }).pipe(retry({
       count: 1,
-      delay: err => this.paymentBeforePrep() && visit && interrupted(err.status)
+      delay: err => this.paymentBeforePrep() && (visit || this.alwaysOpen) && interrupted(err.status)
         ? timer(350) : throwError(() => err),
     })).subscribe({
       next: (response: any) => {
@@ -1332,7 +1361,7 @@ export class MenuComponent implements OnInit, OnDestroy {
 
         this.cart.set([]);
         this.cartExpanded.set(false);
-        this.orderNotes = '';
+        this.editingDraft.set(null);
         this.lastOrderId.set(orderId);
         const paidFirst = this.paymentBeforePrep() || response.payment_before_prep;
         if (paidFirst) this.paymentBeforePrep.set(true);
@@ -1355,7 +1384,12 @@ export class MenuComponent implements OnInit, OnDestroy {
         }
         this.pendingSubmission = null;
         const detail = err.error?.detail;
-        if (detail?.code === 'TABLE_VISIT_CHANGED') {
+        if (detail?.code === 'CART_CHANGED') {
+          this.editingDraft.set(null);
+          this.cart.set([]);
+          this.closeCartReview();
+          this.loadStoredOrders();
+        } else if (detail?.code === 'TABLE_VISIT_CHANGED') {
           this.clearCustomerSession(true);
           this.loadMenu(true);
         } else if (isMenuPriceChanged(err)) this.loadMenu(true);
@@ -1426,9 +1460,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   // ORDER STORAGE
   // ============================================
   loadStoredOrders(checkoutOrderId?: number, afterLoad?: () => void) {
-    // Fetch the table's active shared order from the backend.
-    // The backend returns the order linked to table.active_order_id,
-    // which is the single shared order for the current table session.
+    // Permanent QR tables return this guest's round, not the last order at the table.
     this.api.getCurrentOrder(
       this.tableToken,
       this.sessionId,
@@ -1447,13 +1479,12 @@ export class MenuComponent implements OnInit, OnDestroy {
                 price_cents: item.price_cents
               } as Product,
               quantity: item.quantity,
-              notes: item.notes || '',
               customization_answers: item.customization_answers || undefined,
               customization_summary: item.customization_summary ?? undefined,
               status: item.status,
               itemId: item.id
             } as CartItem))),
-            notes: response.order.notes || '',
+            revision: response.order.revision,
             total: response.order.total_cents,
             subtotal: response.order.subtotal_cents,
             serviceChargePercent: response.order.service_charge_percent,
@@ -1468,6 +1499,8 @@ export class MenuComponent implements OnInit, OnDestroy {
           };
           this.placedOrders.set([order]);
           if (order.paymentBeforePrep) this.paymentBeforePrep.set(true);
+          // The first tap can beat the lookup when returning from hosted checkout.
+          if (!checkoutOrderId && !this.submitting() && this.cart().length) this.editDraft(order, false);
           this.saveOrders();
           if (order.id === checkoutOrderId) this.startCheckout(order);
         } else {
@@ -1596,7 +1629,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     this.paymentRequestSending.set(true);
     this.hitPayCheckoutError.set(null);
     this.api.createHitPayPaymentRequest(this.currentOrderId, this.tableToken, null, {
-      qrAccess: this.qrAccess, staffAccess: this.staffAccess, refreshLink,
+      qrAccess: this.qrAccess, staffAccess: this.staffAccess, refreshLink, sessionId: this.sessionId,
     }).subscribe({
       next: (res) => {
         if (res.status === 'paid') {
@@ -1643,6 +1676,7 @@ export class MenuComponent implements OnInit, OnDestroy {
       undefined,
       this.staffAccess ?? undefined,
       this.qrAccess ?? undefined,
+      this.sessionId,
     ).subscribe({
       next: () => {
         this.paymentRequestSending.set(false);

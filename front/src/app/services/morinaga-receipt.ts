@@ -198,7 +198,11 @@ export async function renderMorinagaReceipt(p: EscposReceiptPayload): Promise<Ui
   }
   rule();
   for (const [index, item] of (p.items || []).entries()) {
-    if (!bill && index > 0) rule();
+    if (!bill && index > 0) {
+      // Leave one chef-sized blank line between dishes, never between toppings.
+      y += KITCHEN_TEXT.size;
+      rule();
+    }
     const name = item.name || '';
     const jp = /[ぁ-鿿]/u.test(name) ? '' : japanese[name.split(' ')[0]] || japanese[name] || '';
     const qty = item.quantity || 1;

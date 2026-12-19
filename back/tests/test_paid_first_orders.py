@@ -52,13 +52,13 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.headers = {"Authorization": f"Bearer {access}"}
         self.enterContext(patch.object(main.settings, "paid_first_tenant_id", tenant.id))
 
-    def _draft(self, key="round-1", staff=False):
+    def _draft(self, key="round-1", staff=False, owner=None):
         payload = {"items": [{"product_id": self.product_id, "quantity": 2}], "idempotency_key": key}
         if staff:
             response = self.client.post("/orders/staff", json={**payload, "table_id": self.table_id}, headers=self.headers)
         else:
             response = self.client.post(f"/menu/{self.token}/order", json={
-                **payload, "qr_access": self.qr, "table_session_started_at": self.visit,
+                **payload, "qr_access": self.qr, "table_session_started_at": self.visit, "session_id": owner,
             })
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(response.json()["payment_before_prep"])
@@ -186,9 +186,9 @@ class TestPaidFirstOrders(PgClientTestCase):
                                  headers=self.headers, json={"enabled": enabled})
         self.assertEqual(result.status_code, 200, result.text)
 
-    def _request_counter_payment(self, order_id, qr=True):
+    def _request_counter_payment(self, order_id, qr=True, owner=None):
         return self.client.post(f"/menu/{self.token}/order/{order_id}/request-payment", json={
-            "payment_method": "card_terminal", **({"qr_access": self.qr} if qr else {}),
+            "payment_method": "card_terminal", **({"qr_access": self.qr} if qr else {}), "session_id": owner,
         })
 
     def _checkout(self, order_id, access=True, refresh=False):
@@ -203,6 +203,91 @@ class TestPaidFirstOrders(PgClientTestCase):
         return {"id": "req-paid-first", "status": "completed", "amount": "25.60",
                 "reference_number": f"pos-order-{order_id}", "currency": "SGD",
                 "payments": [{"id": "charge-paid-first", "status": "succeeded", "amount": "25.60", "currency": "SGD"}]}
+
+    def _permanent_qr(self):
+        self.enterContext(patch.object(main, "is_morinaga", return_value=True))
+        table = self.session.get(models.Table, self.table_id)
+        table.is_active = False
+        table.activated_at = datetime.now(timezone.utc) - timedelta(days=3)
+        self.session.commit()
+        return f"/menu/{self.token}"
+
+    def test_always_open_two_phones_same_table_no_shared_checkout_or_manual_close(self):
+        menu = self._permanent_qr()
+        view = self.client.get(menu, params={"qr_access": self.qr}).json()
+        self.assertTrue(view["table_is_active"] and view["always_open"])
+        self.assertIsNone(view["active_order_id"])
+        self.assertFalse(self.session.get(models.Table, self.table_id, populate_existing=True).is_active)
+        first = self._draft(owner="first")
+        table = self.session.get(models.Table, self.table_id, populate_existing=True)
+        table.activated_at = datetime.now(timezone.utc) - timedelta(days=3)
+        self.session.commit()
+        self.assertEqual(self.client.get(menu, params={"qr_access": self.qr}).status_code, 200)
+        second = self._draft("second", owner="second")
+        for owner, expected in [("first", first), ("second", second), ("other", None)]:
+            response = self.client.get(menu + "/order", params={"qr_access": self.qr, "session_id": owner})
+            self.assertEqual((response.json()["order"] or {}).get("id"), expected)
+        self.assertEqual(self.client.delete(f"{menu}/order/{first}", params={
+            "session_id": "second", "qr_access": self.qr}).status_code, 403)
+        self.assertEqual(self.client.post(f"/orders/{first}/create-hitpay-payment-request",
+            params={"table_token": self.token}, json={"session_id": "second", "qr_access": self.qr}).status_code, 403)
+        for op in ("close", "release-empty"):
+            self.assertEqual(self.client.post(f"/tables/{self.table_id}/{op}", headers=self.headers).status_code, 409)
+        self.assertEqual(self.client.post(f"/tables/{self.table_id}/serve", headers=self.headers, json=[first]).status_code, 409)
+        for owner, oid in [("second", second), ("first", first)]:
+            self.assertEqual(self.client.delete(f"{menu}/order/{oid}", params={
+                "session_id": owner, "qr_access": self.qr}).status_code, 200)
+        self.assertFalse(self.session.get(models.Table, self.table_id, populate_existing=True).is_active)
+        self.assertTrue(self.client.get(menu, params={"qr_access": self.qr}).json()["table_is_active"])
+
+    def test_back_from_hitpay_replace_is_atomic_retry_safe_and_preserves_late_payment(self):
+        menu = self._permanent_qr()
+        owner = {"session_id": "phone", "qr_access": self.qr}
+        url = menu + "/order"
+        original = self._draft(owner="phone")
+        with patch.object(main, "_hitpay_create_payment_request", return_value={"id": "req-paid-first", "url": HOSTED_URL}):
+            result = self.client.post(f"/orders/{original}/create-hitpay-payment-request",
+                                      params={"table_token": self.token}, json=owner)
+            self.assertEqual(result.status_code, 200, result.text)
+        view = self.client.get(url, params=owner).json()["order"]
+        data = {**owner, "idempotency_key": "revised", "notes": "omit", "replace_order_id": original,
+                "replace_revision": view["revision"], "items": [{"product_id": self.product_id, "quantity": 3, "notes": "omit"}]}
+        self.assertEqual(self.client.post(url, json={**data, "replace_revision": "old"}).status_code, 409)
+        self.assertGreaterEqual(self.client.post(url, json={**data, "items": [{"product_id": -100, "quantity": 1}]}).status_code, 400)
+        self.session.rollback()  # The test shares a session; dispose the failed request as FastAPI does.
+        self.assertEqual(self.client.get(url, params=owner).json()["order"]["id"], original)
+        with patch.object(main, "_close_archived_hitpay_link") as cleanup:
+            response = self.client.post(url, json=data)
+            self.assertEqual(response.status_code, 200, response.text)
+            replacement = response.json()["order_id"]
+            self.assertNotEqual(replacement, original)
+            self.assertEqual(self.client.post(url, json=data).json()["order_id"], replacement)
+            cleanup.assert_called_once()
+        saved = self.client.get(url, params=owner).json()["order"]
+        self.assertEqual(saved["total_cents"], 3840)
+        self.assertFalse(saved["notes"] or saved["items"][0]["notes"])
+        self.assertEqual(self.client.post(url, json={**data, "idempotency_key": "stale-tab"}).status_code, 409)
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=self._provider_payment(original)):
+            self.assertEqual(self._confirm(original).status_code, 409)
+        self.session.expire_all()
+        self.assertTrue(self.session.get(models.RetiredHitPayCheckout, f"pos-order-{original}").verified_paid_at)
+        self.assertFalse(self._all_print_jobs(original) or self._all_print_jobs(replacement))
+        self.assertIsNone(self.session.get(models.Order, replacement).paid_at)
+
+    def test_staff_removes_abandoned_checkout_without_provider_response(self):
+        menu = self._permanent_qr()
+        first = self._draft(owner="phone")
+        owner = {"session_id": "phone", "qr_access": self.qr}
+        with patch.object(main, "_hitpay_create_payment_request", return_value={"id": "req-paid-first", "url": HOSTED_URL}):
+            self.assertEqual(self.client.post(f"/orders/{first}/create-hitpay-payment-request",
+                params={"table_token": self.token}, json=owner).status_code, 200)
+        item = self.client.get(menu + "/order", params=owner).json()["order"]["items"][0]["id"]
+        with patch.object(main, "_hitpay_retrieve_payment_request", side_effect=requests.Timeout):
+            result = self.client.delete(f"/orders/{first}/items/{item}", headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertIsNone(self.client.get(menu + "/order", params=owner).json()["order"])
+        self.assertFalse(self._all_print_jobs(first))
+        self.assertNotEqual(first, self._draft("next", owner="phone"))
 
     def test_mor_d01_unpaid_qr_cannot_release_and_no_public_cashier_fallback(self):
         order_id = self._draft()
@@ -340,8 +425,8 @@ class TestPaidFirstOrders(PgClientTestCase):
         # An unpaid bill must be available immediately on the ramen printer,
         # without releasing kitchen tickets or producing a second bill.
         self._set_online_payment(False)
-        counter_id = self._draft(key="after-printer-change")
-        assert self._request_counter_payment(counter_id).status_code == 200
+        counter_id = self._draft(key="after-printer-change", owner="mor-phone")
+        assert self._request_counter_payment(counter_id, owner="mor-phone").status_code == 200
         assert self.client.post(lease, headers=auth[0]).json() == []
         bill, = self.client.post(lease, headers=auth[1]).json()
         assert bill["order_id"] == counter_id and bill["payload"]["receipt_type"] == "UNPAID BILL"
@@ -353,7 +438,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert {"address", "registration", "phone", "logo_filename", "tax_rate_percent"} <= payload.keys()
         assert self.client.post(f"/printer-agent/jobs/{bill['id']}/complete", headers=auth[1],
                                 json={"lease_token": bill["lease_token"]}).status_code == 200
-        assert self._request_counter_payment(counter_id).status_code == 200
+        assert self._request_counter_payment(counter_id, owner="mor-phone").status_code == 200
         for headers in auth:
             assert self.client.post(lease, headers=headers).json() == []
 

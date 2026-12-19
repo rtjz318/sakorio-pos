@@ -132,7 +132,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                 class="filter-tab"
                 [class.active]="viewMode() === 'paid_close'"
                 (click)="viewMode.set('paid_close')">
-                Paid - awaiting close
+                Paid tickets
                 @if (paidAwaitingCloseOrders().length > 0) {
                   <span class="tab-badge">{{ paidAwaitingCloseOrders().length }}</span>
                 }
@@ -753,7 +753,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                     <section class="table-order-group table-order-group--paid-close">
                       <div class="table-order-group-header">
                         <div class="table-order-group-copy">
-                          <p class="eyebrow">Paid - awaiting close</p>
+                          <p class="eyebrow">{{ alwaysOpen() ? 'Paid tickets' : 'Paid - awaiting close' }}</p>
                           <h3>{{ group.tableName }}</h3>
                           <p class="table-order-group-summary">
                             {{ formatPaidAwaitingCloseGroupSummary(group) }}
@@ -764,14 +764,18 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                               <span class="group-pill group-pill--accent">Latest #{{ latestOrder.id }}</span>
                             }
                             <span class="group-pill">{{ formatPrice(group.totalCents) }}</span>
-                            <span class="group-pill group-pill--info">Close table when guests leave</span>
+                            <span class="group-pill group-pill--info">{{ alwaysOpen() ? 'QR open 24/7' : 'Close table when guests leave' }}</span>
                             @if (group.latestCreatedAt) {
                               <span class="group-pill">{{ formatOrderTime(group.latestCreatedAt) }}</span>
                             }
                           </div>
                           <div class="table-order-latest table-order-latest--warning" role="status">
                             <span>Paid bill policy</span>
-                            <strong>Close the table or print the invoice here. Refunds, voids, split payments and reopened paid bills require manager/accounting handling outside this launch screen.</strong>
+                            @if (alwaysOpen()) {
+                              <strong>Mark paid tickets served in POS. New guests can order at any time.</strong>
+                            } @else {
+                              <strong>Close the table or print the invoice here. Refunds, voids, split payments and reopened paid bills require manager/accounting handling outside this launch screen.</strong>
+                            }
                           </div>
                           @if (group.orders[0]; as latestOrder) {
                             <div class="table-order-latest" role="status">
@@ -783,7 +787,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                         @if (group.tableId != null) {
                           <div class="table-order-group-actions">
                             <button type="button" class="btn btn-primary btn-sm" (click)="openPosForTable(group)">
-                              Close table in POS
+                              {{ alwaysOpen() ? 'View in POS' : 'Close table in POS' }}
                             </button>
                           </div>
                         }
@@ -801,7 +805,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                                 }
                                 <span class="order-time" [title]="formatExactTime(order.created_at)">{{ 'ORDERS.ORDER_TIME' | translate }}: {{ formatOrderTime(order.created_at) }}</span>
                               </div>
-                              <span class="status-badge-btn paid">Paid - awaiting close</span>
+                              <span class="status-badge-btn paid">{{ alwaysOpen() ? 'Paid tickets' : 'Paid - awaiting close' }}</span>
                             </div>
                             <div class="order-items">
                               @for (item of getSortedItems(order.items); track item.id) {
@@ -827,7 +831,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                               <div class="order-actions">
                                 @if (order.table_id != null) {
                                   <button type="button" class="btn btn-primary-action" (click)="openPosForOrder(order)">
-                                    Close table
+                                    {{ alwaysOpen() ? 'View in POS' : 'Close table' }}
                                   </button>
                                 }
                                 <button type="button" class="btn btn-print btn-icon-only" (click)="openFacturaModal(order)" [title]="'CUSTOMERS.PRINT_FACTURA' | translate">
@@ -2667,6 +2671,7 @@ export class OrdersComponent implements OnInit, OnDestroy {
     list = this.applyOrderSearch(list);
     return list;
   });
+  alwaysOpen = computed(() => this.orders().some(order => order.always_open));
   paidAwaitingCloseOrders = computed(() => {
     const tid = this.tableScopeId();
     let list = this.orders().filter(o =>

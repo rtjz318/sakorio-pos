@@ -328,7 +328,8 @@ async function verifyMobileCartPage(browser) {
   assert.equal(metrics.cartOverflow, 'visible');
   assert.ok(metrics.pageHeight > 740 && metrics.pageWidth === 360, JSON.stringify(metrics));
   const last = cart.locator('.cart-item-card').last();
-  await last.getByRole('textbox', { name: 'Special request' }).fill('No ice');
+  assert.equal(await last.getByRole('textbox').count(), 0);
+  await last.scrollIntoViewIfNeeded();
   assert.ok(await page.evaluate(() => scrollY > 0));
   await cart.getByRole('button', { name: 'Pay with HitPay' }).scrollIntoViewIfNeeded();
   assert.equal(await cart.getByRole('button', { name: 'Pay with HitPay' }).isVisible(), true);
@@ -336,11 +337,11 @@ async function verifyMobileCartPage(browser) {
   await shortcut.waitFor();
   await page.waitForFunction(y => Math.abs(scrollY - y) <= 2, menuScroll);
   await shortcut.click();
-  assert.equal(await last.getByRole('textbox', { name: 'Special request' }).inputValue(), 'No ice');
+  assert.equal(await last.getByRole('textbox').count(), 0);
   for (const drink of drinks) await cart.getByRole('button', { name: `Remove one ${drink.name}` }).click();
   await cart.waitFor({ state: 'detached' });
   await page.getByRole('searchbox', { name: 'Search menu' }).waitFor();
-  console.log('PASS UX-C13 mobile: one page scroll for a long cart, totals and checkout reachable, return keeps notes and menu position');
+  console.log('PASS UX-C13 mobile: one page scroll for a long cart, totals and checkout reachable, no customer remarks, return keeps menu position');
   await page.close();
 }
 

@@ -385,7 +385,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                       } @else if (table.upcoming_reservation) {
                         <span class="status-badge status-warning status-inline"><span class="status-dot"></span>Reserved</span>
                         <span class="table-reservation-inline table-reservation-inline--status">{{ tableReservationBadge(table) }}</span>
-                      } @else if (table.is_active) {
+                      } @else if (table.always_open || table.is_active) {
                         <span class="status-badge status-active status-inline"><span class="status-dot"></span>{{ 'TABLES.ACTIVE' | translate }}</span>
                       } @else {
                         <span class="status-badge status-inactive status-inline"><span class="status-dot"></span>{{ 'TABLES.INACTIVE' | translate }}</span>
@@ -427,7 +427,9 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                       <button type="button" class="icon-btn" (click)="cancelEdit()" [title]="'COMMON.CANCEL' | translate">✕</button>
                     } @else {
                       <button type="button" class="icon-btn icon-btn-edit" (click)="startEdit(table)" [title]="'COMMON.EDIT' | translate">✎</button>
-                      @if (table.is_active) {
+                      @if (table.always_open) {
+                        <span>QR open 24/7</span>
+                      } @else if (table.is_active) {
                         @if (tableNeedsSettlement(table)) {
                           <button type="button" class="btn btn-sm btn-secondary" (click)="openPosForTable(table)" title="Settle this table before closing">Settle</button>
                         } @else {
@@ -682,7 +684,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
               </div>
 
               <div class="table-actions table-actions--primary">
-                @if (tableIsPaid(table)) {
+                @if (!table.always_open && tableIsPaid(table)) {
                   @if (canOpenStaffOrders()) {
                     <button type="button" class="btn btn-secondary btn-sm" (click)="openOrdersForTable(table)">
                       View receipt
@@ -721,7 +723,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                       Move table
                     </button>
                   }
-                  @if (table.is_active) {
+                  @if (!table.always_open && table.is_active) {
                     @if (tableNeedsSettlement(table)) {
                       <button
                         type="button"
@@ -747,22 +749,22 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
 
               <div
                 class="table-qr-strip"
-                [class.table-qr-strip--open]="table.is_active"
-                [class.table-qr-strip--closed]="!table.is_active"
+                [class.table-qr-strip--open]="table.always_open || table.is_active"
+                [class.table-qr-strip--closed]="!table.always_open && !table.is_active"
                 [attr.data-testid]="'table-qr-strip-' + table.id"
               >
                 <div class="table-qr-strip-copy">
-                  <span class="table-qr-state">{{ table.is_active ? 'Fixed QR open' : 'Fixed QR closed' }}</span>
+                  <span class="table-qr-state">{{ table.always_open ? 'QR open 24/7' : table.is_active ? 'Fixed QR open' : 'Fixed QR closed' }}</span>
                   <small>
                     {{
-                      table.is_active
+                      table.always_open || table.is_active
                         ? 'Guests can scan the printed QR and order now.'
                         : 'Open this when guests are seated.'
                     }}
                   </small>
                 </div>
                 <div class="table-qr-strip-actions">
-                  @if (!table.is_active) {
+                  @if (!table.always_open && !table.is_active) {
                     <button
                       type="button"
                       class="btn btn-success btn-sm"
@@ -851,7 +853,9 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
 
                   <div class="session-actions"
                     [class.session-actions--inactive]="!table.is_active">
-                    @if (table.is_active) {
+                    @if (table.always_open) {
+                      <span>QR open 24/7</span>
+                    } @else if (table.is_active) {
                       @if (tableNeedsSettlement(table)) {
                         <button
                           type="button"
@@ -972,13 +976,13 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                 </div>
                 <div class="table-service-header-actions">
                   <span class="service-status" [class.service-status--live]="!!serviceTable.active_order_id">
-                    {{ serviceTable.active_order_id ? 'Live order #' + serviceTable.active_order_id : (serviceTable.is_active ? 'Ready' : 'Closed') }}
+                    {{ serviceTable.active_order_id ? 'Live order #' + serviceTable.active_order_id : (serviceTable.always_open || serviceTable.is_active ? 'Ready' : 'Closed') }}
                   </span>
                   <button type="button" class="table-service-close" (click)="closeQuickTable()" aria-label="Close table service">×</button>
                 </div>
               </header>
 
-              @if (!serviceTable.is_active) {
+              @if (!serviceTable.always_open && !serviceTable.is_active) {
                 <div class="table-service-alert" role="status" style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap">
                   <span><strong>{{ serviceTable.name }} QR ordering is closed.</strong> Open it when guests are seated so the fixed table QR accepts orders.</span>
                   <button
@@ -1105,7 +1109,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                     <div class="quick-cart-footer">
                       <div><span>Items</span><strong>{{ quickCartItemCount() }}</strong></div>
                       <div><span>Add-on total</span><strong>{{ formatQuickMoney(quickCartTotalCents()) }}</strong></div>
-                      @if (!serviceTable.is_active && quickOrderCart().length === 0) {
+                      @if (!serviceTable.always_open && !serviceTable.is_active && quickOrderCart().length === 0) {
                         <button
                           type="button"
                           class="quick-submit"
@@ -1274,7 +1278,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                   <span class="table-service-eyebrow">Self-order QR</span>
                   <h3>{{ serviceTable.name }}</h3>
                   <p>Guests scan this code to open the table menu, order, and check out online.</p>
-                  @if (!serviceTable.is_active) {
+                  @if (!serviceTable.always_open && !serviceTable.is_active) {
                     <div class="table-service-alert" role="status">
                       <strong>{{ serviceTable.name }} QR is closed.</strong>
                       <span>Open QR ordering when guests are seated so the fixed printed QR accepts orders.</span>
@@ -3451,7 +3455,7 @@ export class TablesComponent implements OnInit {
       },
     });
 
-    if (table.is_active) {
+    if (table.always_open || table.is_active) {
       send();
       return;
     }
@@ -3589,7 +3593,7 @@ export class TablesComponent implements OnInit {
       const partySize = table.seated_reservation.party_size;
       return `Seated · ${partySize} ${partySize === 1 ? 'guest' : 'guests'}`;
     }
-    if (table.is_active) {
+    if (table.always_open || table.is_active) {
       return 'Seated · start order';
     }
     return 'Idle table';

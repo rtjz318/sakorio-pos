@@ -1587,7 +1587,7 @@
     "CASHIER_PAYMENT_REQUESTED": "到收银台付款",
     "CASHIER_PAYMENT_REQUESTED_DESC": "账单已准备好。请前往收银台并提供桌号。",
     "COUNTER_BILL_DESC": "将账单发送给服务员办理付款，您可以留在座位上。",
-    "COUNTER_BILL_REQUESTED_DESC": "账单已发送给服务员，请留在座位上。付款确认后，订单将发送到厨房。",
+    "COUNTER_BILL_REQUESTED_DESC": "订单已发送至厨房，请到柜台付款。",
     "PAY_CARD_TERMINAL": "在餐桌刷卡支付",
     "PAY_CARD_TERMINAL_DESC": "服务员将带来刷卡机",
     "CALL_WAITER": "呼叫服务员",

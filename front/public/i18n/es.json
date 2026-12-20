@@ -1806,7 +1806,7 @@
     "CASHIER_PAYMENT_REQUESTED": "Pagar en caja",
     "CASHIER_PAYMENT_REQUESTED_DESC": "Tu cuenta está lista. Ve a caja e indica tu número de mesa.",
     "COUNTER_BILL_DESC": "Envía la cuenta al personal para pagar. Puedes quedarte en tu mesa.",
-    "COUNTER_BILL_REQUESTED_DESC": "La cuenta se ha enviado al personal. Quédate en tu mesa. El pedido se enviará a cocina cuando se confirme el pago.",
+    "COUNTER_BILL_REQUESTED_DESC": "Tu pedido se ha enviado a cocina. Paga en caja, por favor.",
     "SUCCESS_TITLE": "Pago realizado",
     "SUCCESS_MESSAGE": "Gracias. Tu pago ha sido recibido.",
     "PAY_CARD_TERMINAL": "Pagar con Tarjeta en Mesa",

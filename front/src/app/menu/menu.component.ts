@@ -1534,7 +1534,7 @@ export class MenuComponent implements OnInit, OnDestroy {
 
   canCancelOrder(order: PlacedOrder): boolean {
     // Can cancel if order is pending and has no items in preparing/ready/delivered status
-    if (order.canEditCheckout === false || order.staffTerminalCheckout || order.status === 'paid' || order.status === 'completed' || order.status === 'cancelled') {
+    if (order.counterPaymentRequested || order.canEditCheckout === false || order.staffTerminalCheckout || order.status === 'paid' || order.status === 'completed' || order.status === 'cancelled') {
       return false;
     }
     // Check if any items are being prepared, ready, or delivered

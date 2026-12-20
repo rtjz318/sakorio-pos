@@ -93,11 +93,11 @@ export class IpadPrinterWorkerService {
     this.refreshAggregateStatus();
   }
 
-  startAll(intervalMs = 3000): void {
+  startAll(intervalMs = 1000): void {
     for (const profileId of this.profiles.keys()) this.startProfile(profileId, intervalMs);
   }
 
-  startProfile(profileId: string, intervalMs = 3000): void {
+  startProfile(profileId: string, intervalMs = 1000): void {
     const profile = this.profiles.get(profileId);
     if (!profile?.token || !profile.deviceId) {
       this.patchProfileStatus(profileId, {

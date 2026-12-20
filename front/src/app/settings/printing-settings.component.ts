@@ -228,12 +228,14 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
                   <th>Status</th>
                   <th>Attempts</th>
                   <th>Created</th>
+                  <th>Last pickup</th>
+                  <th>Completed</th>
                 </tr>
               </thead>
               <tbody>
                 @for (job of jobs(); track job.id) {
                   <tr>
-                    <td>{{ receiptLabel(job.job_type) }}</td>
+                    <td>{{ job.unpaid_bill ? 'Unpaid bill' : receiptLabel(job.job_type) }}</td>
                     <td>#{{ job.order_id }}</td>
                     <td>{{ jobStationName(job) }}</td>
                     <td>
@@ -242,6 +244,8 @@ import { Xp80tNativeSetupComponent } from './xp80t-native-setup.component';
                     </td>
                     <td>{{ job.attempts }}</td>
                     <td>{{ job.created_at | date:'short' }}</td>
+                    <td>{{ elapsed(job.created_at, job.leased_at) }}</td>
+                    <td>{{ elapsed(job.created_at, job.completed_at) }}</td>
                   </tr>
                 }
               </tbody>
@@ -564,6 +568,11 @@ export class PrintingSettingsComponent implements OnInit, OnDestroy {
           ? 'Bluetooth serial'
           : 'Wi-Fi/LAN';
     return `${device} · ${transport}${agent.app_version ? ` · ${agent.app_version}` : ''}`;
+  }
+
+  elapsed(created: string, event?: string | null): string {
+    if (!event) return '—';
+    return (Math.max(0, Date.parse(event) - Date.parse(created)) / 1000).toFixed(1) + 's';
   }
 
   receiptLabel(type: string): string {

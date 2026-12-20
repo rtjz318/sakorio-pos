@@ -1685,7 +1685,7 @@
     "CASHIER_PAYMENT_REQUESTED": "An der Kasse bezahlen",
     "CASHIER_PAYMENT_REQUESTED_DESC": "Ihre Rechnung ist bereit. Gehen Sie bitte zur Kasse und nennen Sie Ihre Tischnummer.",
     "COUNTER_BILL_DESC": "Senden Sie die Rechnung zur Zahlung an das Personal. Sie können am Tisch bleiben.",
-    "COUNTER_BILL_REQUESTED_DESC": "Ihre Rechnung wurde an das Personal gesendet. Bitte bleiben Sie am Tisch. Nach Zahlungsbestätigung geht die Bestellung an die Küche.",
+    "COUNTER_BILL_REQUESTED_DESC": "Ihre Bestellung wurde an die Küche gesendet. Bitte bezahlen Sie an der Kasse.",
     "SUCCESS_TITLE": "Zahlung erfolgreich",
     "SUCCESS_MESSAGE": "Vielen Dank. Ihre Zahlung wurde empfangen.",
     "PAY_CARD_TERMINAL": "Mit Karte am Tisch bezahlen",

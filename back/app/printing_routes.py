@@ -194,11 +194,13 @@ def list_print_jobs(
             "order_id": job.order_id,
             "kitchen_station_id": job.kitchen_station_id,
             "job_type": job.job_type,
+            "unpaid_bill": job.payload.get("receipt_type") == "UNPAID BILL",
             "status": job.status.value,
             "held_for_review": job.held_for_review,
             "attempts": job.attempts,
             "last_error": job.last_error,
             "created_at": job.created_at.isoformat(),
+            "leased_at": job.leased_at.isoformat() if job.leased_at else None,
             "completed_at": job.completed_at.isoformat() if job.completed_at else None,
         }
         for job in jobs
@@ -273,9 +275,9 @@ def lease_print_jobs(
     if agent.receives_customer_receipts or agent.kitchen_station_id is None or (
         lanes and agent.kitchen_station_id == lanes[XPRINTER_STATION]
     ):
-        # Two tablet profiles poll independently. Hold only the new paid pair until
-        # both stations acknowledge prep. A disconnected kitchen must not strand
-        # the customer's proof of payment indefinitely.
+        # Tablet profiles poll independently. Counter bills follow all prep
+        # acknowledgements for this order. Keep the paid-copy timeout so an
+        # offline kitchen cannot indefinitely block proof of payment.
         prep = aliased(models.PrintJob)
         outstanding = select(prep.id).where(
             prep.tenant_id == models.PrintJob.tenant_id,
@@ -286,8 +288,10 @@ def lease_print_jobs(
         ).exists()
         statement = statement.where(or_(
             models.PrintJob.job_type != "customer_receipt",
-            models.PrintJob.payload["print_profile"].as_string().is_distinct_from("morinaga-v1"),
-            models.PrintJob.created_at <= now - timedelta(seconds=60),
+            models.PrintJob.payload["receipt_type"].as_string().is_distinct_from("UNPAID BILL") & or_(
+                models.PrintJob.payload["print_profile"].as_string().is_distinct_from("morinaga-v1"),
+                models.PrintJob.created_at <= now - timedelta(seconds=60),
+            ),
             ~outstanding,
         ))
     jobs = session.exec(
@@ -368,7 +372,9 @@ def fail_print_job(
     now = datetime.now(timezone.utc)
     job.status = models.PrintJobStatus.failed
     job.failed_at = now
-    job.available_at = now + timedelta(seconds=min(300, 5 * (2 ** min(job.attempts, 6))))
+    # A broken Bluetooth socket can reconnect on the next poll. Back off on
+    # persistent failures without imposing a 10s/20s wait on transient ones.
+    job.available_at = now + timedelta(seconds=min(300, 2 ** max(0, job.attempts - 1)))
     job.lease_token = None
     job.lease_expires_at = None
     job.last_error = body.error.strip()

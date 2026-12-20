@@ -9613,20 +9613,21 @@ def _awaiting_prep_release(order: models.Order) -> bool:
 
 
 def _counter_payment_requested(order: models.Order) -> bool:
-    return bool(order.payment_before_prep and not order.requires_hitpay
+    return bool(order.payment_before_prep and not _order_is_settled(order) and not order.requires_hitpay
                 and order.bill_requested_at and order.payment_method == "terminal")
 
 
 def _guard_frozen_paid_first_order(order: models.Order) -> None:
-    if order.payment_before_prep and (order.hitpay_checkout_started_at or order.staff_terminal_checkout or _order_is_settled(order)):
+    if order.payment_before_prep and (order.prep_released_at or order.hitpay_checkout_started_at
+                                      or order.staff_terminal_checkout or _order_is_settled(order)):
         raise HTTPException(status_code=409, detail="This order is locked for payment. Reconcile it before editing.")
 
 
 def _release_paid_first_order(
     session: Session, tenant: models.Tenant, order: models.Order, table: models.Table | None,
-    *, alongside_qr_id: int | None = None,
+    *, alongside_qr_id: int | None = None, counter_checkout: bool = False,
 ) -> None:
-    """Called under the order row lock, in the same transaction as settlement."""
+    """Release once under the order lock, at settlement or explicit counter checkout."""
     if not _awaiting_prep_release(order):
         return
     if order.requires_hitpay and not (
@@ -9634,8 +9635,11 @@ def _release_paid_first_order(
         or (order.payment_method == "terminal" and order.staff_terminal_checkout and order.paid_by_user_id)
     ):
         raise HTTPException(409, "HitPay must confirm this QR order before kitchen release.")
+    released_at = order.paid_at
+    if counter_checkout and not tenant.customer_online_payment_enabled and _counter_payment_requested(order):
+        released_at = order.bill_requested_at
     if (
-        not order.paid_at or order.deleted_at or not table or not table.is_active
+        not released_at or order.deleted_at or not table or not table.is_active
         or order.table_id != table.id or order.tenant_id != table.tenant_id
         or ((not _always_open(tenant) and table.active_order_id != alongside_qr_id) if alongside_qr_id is not None
             else not _live_round(session, order, table))
@@ -9650,13 +9654,13 @@ def _release_paid_first_order(
         for i in sorted(items, key=lambda item: item.id or 0)
     ]
     enqueue_kitchen_receipts(session, tenant=tenant, table=table, order=order, lines=lines)
-    order.prep_released_at = order.paid_at
+    order.prep_released_at = released_at
     if getattr(tenant, "inventory_tracking_enabled", False):
         try:
             with session.begin_nested():
                 deduct_inventory_for_order(session, order, tenant, order.paid_by_user_id, items=items)
         except Exception:
-            logger.exception("Inventory deduction needs review for paid order %s", order.id)
+            logger.exception("Inventory deduction needs review for released order %s", order.id)
 
 
 _TABLE_PAYMENT_PRIORITY = {
@@ -14950,10 +14954,12 @@ def request_payment(
     if _always_open(tenant) and not _owns_round(order, payment_request.session_id):
         raise HTTPException(403, "This bill belongs to another guest.")
     if order.payment_before_prep or _paid_first_enabled(tenant):
-        if not _awaiting_prep_release(order) or not _live_round(session, order, table) or order.staff_terminal_checkout:
+        if not _live_round(session, order, table) or order.staff_terminal_checkout:
             raise HTTPException(status_code=409, detail="This round is not active for counter payment.")
         if _counter_payment_requested(order):
             return {"status": "payment_requested", "order_id": order.id, "payment_method": "terminal"}
+        if not _awaiting_prep_release(order):
+            raise HTTPException(status_code=409, detail="This round has already been released.")
         if not tenant or tenant.customer_online_payment_enabled:
             raise HTTPException(status_code=409, detail="Use HitPay when online checkout is on.")
         if (order.hitpay_checkout_started_at or order.hitpay_payment_request_id or session.exec(
@@ -14967,8 +14973,8 @@ def request_payment(
         order.bill_requested_at = datetime.now(timezone.utc)
     order.payment_method = normalized_payment_method
 
-
     if order.payment_before_prep:
+        _release_paid_first_order(session, tenant, order, table, counter_checkout=True)
         if enqueue_customer_receipt(session, tenant=tenant, table=table, order=order, unpaid_bill=True) is None:
             raise HTTPException(status_code=409, detail="There are no items to bill.")
 
@@ -14991,6 +14997,7 @@ def request_payment(
     publish_order_update(table.tenant_id, {
         "type": "payment_requested",
         "order_id": order.id,
+        "prep_released": bool(order.prep_released_at),
         "table_name": table.name,
         "table_id": table.id,
         "payment_method": normalized_payment_method,
@@ -15756,6 +15763,7 @@ def _record_manual_payment(
         snapshot_refund_basis(order, tenant, order.items)
     session.add(order)
     table = session.get(models.Table, order.table_id) if order.table_id else None
+    releasing_prep = _awaiting_prep_release(order)
     _release_paid_first_order(session, tenant, order, table, alongside_qr_id=alongside_qr_id)
     enqueue_customer_receipt(
         session,
@@ -15770,7 +15778,7 @@ def _record_manual_payment(
         "type": "order_paid",
         "order_id": order.id,
         "table_name": table.name if table else "Unknown",
-        "prep_released": order.payment_before_prep,
+        "prep_released": releasing_prep,
         "payment_method": order.payment_method
     }, table_id=order.table_id)
 
@@ -16509,7 +16517,10 @@ def update_order_item_status(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.payment_before_prep and (not order.prep_released_at or not order.paid_at or order.status == models.OrderStatus.cancelled or order.deleted_at):
+    if order.payment_before_prep and (
+        not order.prep_released_at or not (order.paid_at or _counter_payment_requested(order))
+        or order.status == models.OrderStatus.cancelled or order.deleted_at
+    ):
         raise HTTPException(status_code=409, detail="Preparation is unavailable until payment is confirmed.")
     if order.refund_basis and status_update.status == models.OrderItemStatus.cancelled:
         raise HTTPException(409, "Use Receipts to refund paid items. Notify the kitchen separately.")

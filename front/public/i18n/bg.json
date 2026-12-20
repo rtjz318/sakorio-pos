@@ -1784,7 +1784,7 @@
     "CASHIER_PAYMENT_REQUESTED": "Платете на касата",
     "CASHIER_PAYMENT_REQUESTED_DESC": "Сметката ви е готова. Отидете до касата и кажете номера на масата си.",
     "COUNTER_BILL_DESC": "Изпратете сметката на персонала за плащане. Можете да останете на масата си.",
-    "COUNTER_BILL_REQUESTED_DESC": "Сметката е изпратена на персонала. Моля, останете на масата си. Поръчката ще бъде изпратена в кухнята след потвърждение на плащането.",
+    "COUNTER_BILL_REQUESTED_DESC": "Поръчката е изпратена в кухнята. Моля, платете на касата.",
     "SUCCESS_TITLE": "Плащане успешно.",
     "SUCCESS_MESSAGE": "Thank you. Your payment has been received.",
     "PAY_CARD_TERMINAL": "Плащане с карта на маса",

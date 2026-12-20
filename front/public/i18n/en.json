@@ -1825,7 +1825,7 @@
     "CASHIER_PAYMENT_REQUESTED": "Pay at counter",
     "CASHIER_PAYMENT_REQUESTED_DESC": "Your bill is ready. Please go to the cashier and provide your table number.",
     "COUNTER_BILL_DESC": "Send your bill to staff for payment. You can stay at your table.",
-    "COUNTER_BILL_REQUESTED_DESC": "Your bill was sent to staff. Please stay at your table. Your order will go to the kitchen once payment is confirmed.",
+    "COUNTER_BILL_REQUESTED_DESC": "Your order has been sent to the kitchen. Please pay at the counter.",
     "SUCCESS_TITLE": "Payment successful",
     "SUCCESS_MESSAGE": "Thank you. Your payment has been received.",
     "PAY_CARD_TERMINAL": "Pay with Card at Table",

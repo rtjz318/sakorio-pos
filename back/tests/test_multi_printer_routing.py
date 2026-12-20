@@ -105,10 +105,10 @@ class TestMultiPrinterRouting(PgClientTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         jobs = response.json()
         self.assertEqual({job["job_type"] for job in jobs}, {"kitchen_receipt", "customer_receipt"})
-        self.assertEqual(len(jobs), 4)
+        self.assertEqual(len(jobs), 3)
         self.assertEqual({job["payload"]["station_name"] for job in jobs if job["payload"].get("receipt_type") == "CUSTOMER RECEIPT"},
                          {"Customer Copy", "Restaurant Copy"})
-        self.assertEqual(sum(job["payload"].get("receipt_type") == "UNPAID BILL" for job in jobs), 1)
+        self.assertFalse(any(job["payload"].get("receipt_type") == "UNPAID BILL" for job in jobs))
         self.assertNotIn("Ramen — Printer 1", {job["payload"]["station_name"] for job in jobs})
 
         ramen_response = self.client.post(
@@ -120,7 +120,7 @@ class TestMultiPrinterRouting(PgClientTestCase):
         self.assertEqual(len(ramen_jobs), 1)
         self.assertEqual(ramen_jobs[0]["payload"]["station_name"], "Ramen — Printer 1")
 
-    def test_offline_station_does_not_block_paid_copies_indefinitely_or_delay_unpaid_bill(self):
+    def test_offline_station_blocks_unpaid_bill_but_paid_copies_have_timeout(self):
         copies = self.session.exec(select(models.PrintJob).where(
             models.PrintJob.order_id == self.order_id,
             models.PrintJob.job_type == "customer_receipt",
@@ -131,8 +131,8 @@ class TestMultiPrinterRouting(PgClientTestCase):
         self.session.commit()
         headers = {"X-Printer-Agent-Token": self.other_token}
         first = self.client.post("/printer-agent/jobs/lease", headers=headers).json()
-        self.assertEqual([job["payload"].get("receipt_type") for job in first], [None, "UNPAID BILL"])
-        for job in paid:
+        self.assertEqual([job["payload"].get("receipt_type") for job in first], [None])
+        for job in copies:
             job.created_at = datetime.now(timezone.utc) - timedelta(seconds=61)
         self.session.commit()
         fallback = self.client.post("/printer-agent/jobs/lease", headers=headers).json()

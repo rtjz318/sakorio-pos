@@ -1622,7 +1622,7 @@
     "CASHIER_PAYMENT_REQUESTED": "Payer à la caisse",
     "CASHIER_PAYMENT_REQUESTED_DESC": "Votre addition est prête. Rendez-vous à la caisse et indiquez votre numéro de table.",
     "COUNTER_BILL_DESC": "Envoyez l’addition au personnel pour régler. Vous pouvez rester à votre table.",
-    "COUNTER_BILL_REQUESTED_DESC": "L’addition a été envoyée au personnel. Veuillez rester à votre table. La commande sera envoyée en cuisine après confirmation du paiement.",
+    "COUNTER_BILL_REQUESTED_DESC": "Votre commande a été transmise en cuisine. Merci de régler à la caisse.",
     "SUCCESS_TITLE": "Paiement réussi",
     "SUCCESS_MESSAGE": "Merci. Votre paiement a bien été reçu.",
     "PAY_CARD_TERMINAL": "Payer par carte à table",

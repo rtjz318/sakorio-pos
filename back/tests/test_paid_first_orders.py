@@ -173,7 +173,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.visit = self.client.get(f"/menu/{self.token}", params={"qr_access": self.qr}).json()["table_session_started_at"]
         self.assertTrue(self._draft())
 
-    def test_stale_or_missing_total_never_releases_counter_bill(self):
+    def test_stale_or_missing_total_never_settles_counter_bill(self):
         self._set_online_payment(False)
         oid = self._draft()
         self.assertEqual(self._request_counter_payment(oid).status_code, 200)
@@ -182,7 +182,7 @@ class TestPaidFirstOrders(PgClientTestCase):
                 result = self.client.put(f"/orders/{oid}/mark-paid", headers=self.headers,
                                          json={"payment_method": method, **opts})
                 self.assertEqual(result.status_code, 409)
-                self.assertEqual(len(self._all_print_jobs(oid)), 1)
+                self.assertEqual(len(self._all_print_jobs(oid)), 3)
                 self.assertIsNone(self.session.get(models.Order, oid, populate_existing=True).paid_at)
         self.assertEqual(self._take_cash(oid).status_code, 200)
 
@@ -538,19 +538,41 @@ class TestPaidFirstOrders(PgClientTestCase):
                 assert self.client.post(f"/printer-agent/jobs/{job['id']}/complete", headers=auth[index],
                                         json={"lease_token": job["lease_token"]}).status_code == 200
 
-        # An unpaid bill must be available immediately on the ramen printer,
-        # without releasing kitchen tickets or producing a second bill.
+        # The Xprinter must wait for both lanes, even on an Epson reconnect.
         self._set_online_payment(False)
-        counter_id = self._draft(key="after-printer-change", owner="mor-phone")
+        result = self.client.post(f"/menu/{self.token}/order", json={
+            "qr_access": self.qr, "session_id": "mor-phone", "idempotency_key": "after-printer-change",
+            "table_session_started_at": self.visit,
+            "items": [{"product_id": p.id, "quantity": 1} for p in (ramen, dry, food, drink)],
+        })
+        counter_id = result.json()["order_id"]
         assert self._request_counter_payment(counter_id, owner="mor-phone").status_code == 200
-        assert self.client.post(lease, headers=auth[0]).json() == []
+        xp, = self.client.post(lease, headers=auth[1]).json()
+        assert [i["name"] for i in xp["payload"]["items"]] == ["QA ramen", "T4"]
+        assert self.client.post(f"/printer-agent/jobs/{xp['id']}/complete", headers=auth[1],
+                                json={"lease_token": xp["lease_token"]}).status_code == 200
+        assert self.client.post(lease, headers=auth[1]).json() == []
+        epson, = self.client.post(lease, headers=auth[0]).json()
+        assert [i["name"] for i in epson["payload"]["items"]] == ["C1", "Tea"]
+        assert self.client.post(f"/printer-agent/jobs/{epson['id']}/fail", headers=auth[0],
+                                json={"lease_token": epson["lease_token"], "error": "Broken pipe"}).status_code == 200
+        failed = self.session.get(models.PrintJob, epson["id"], populate_existing=True)
+        assert failed.available_at - failed.failed_at == timedelta(seconds=1)
+        assert self.client.post(lease, headers=auth[1]).json() == []
+        failed.available_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        self.session.commit()
+        retry, = self.client.post(lease, headers=auth[0]).json()
+        assert retry["id"] == epson["id"]
+        assert self.client.post(lease, headers=auth[1]).json() == []
+        assert self.client.post(f"/printer-agent/jobs/{retry['id']}/complete", headers=auth[0],
+                                json={"lease_token": retry["lease_token"]}).status_code == 200
         bill, = self.client.post(lease, headers=auth[1]).json()
         assert bill["order_id"] == counter_id and bill["payload"]["receipt_type"] == "UNPAID BILL"
         payload = bill["payload"]
         assert payload["print_profile"] == "morinaga-unpaid-v1"
         assert payload["order_number"] == f"#{tenant.id}-{counter_id}"
         assert payload["order_source"] == "Table QR" and payload["payment_method"] is None
-        assert payload["total_cents"] == 2560 and payload["items"][0]["unit_price_cents"] == 1280
+        assert payload["total_cents"] == 4280 and payload["items"][0]["unit_price_cents"] == 1280
         assert {"address", "registration", "phone", "logo_filename", "tax_rate_percent"} <= payload.keys()
         assert self.client.post(f"/printer-agent/jobs/{bill['id']}/complete", headers=auth[1],
                                 json={"lease_token": bill["lease_token"]}).status_code == 200
@@ -674,7 +696,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(lease(1), [])
         self.assertEqual(lease(0), [])
 
-    def test_toggle_off_allows_qr_counter_checkout_and_prints_once_after_staff_payment(self):
+    def test_toggle_off_releases_kitchen_at_counter_checkout_and_only_copies_at_staff_payment(self):
         self._set_online_payment(False)
         order_id = self._draft()
         self.assertEqual(self._request_counter_payment(order_id, qr=False).status_code, 403)
@@ -693,10 +715,12 @@ class TestPaidFirstOrders(PgClientTestCase):
         bill = next(o for o in orders if o["id"] == order_id)
         self.assertTrue(bill["counter_payment_requested"])
         self.assertFalse(bill["requires_hitpay"])
-        self.assertNotIn(order_id, self._kitchen_ids())
-        self.assertEqual(self._prep_jobs(order_id), [])
-        jobs = self._all_print_jobs(order_id)
+        self.assertIn(order_id, self._kitchen_ids())
+        prep = self._prep_jobs(order_id)
+        self.assertEqual(len(prep), 2)
+        jobs = [j for j in self._all_print_jobs(order_id) if j.job_type == "customer_receipt"]
         self.assertEqual(len(jobs), 1)
+        self.assertTrue(all(j.id < jobs[0].id for j in prep))
         self.assertEqual(jobs[0].job_type, "customer_receipt")
         self.assertIsNone(jobs[0].kitchen_station_id)
         self.assertEqual(jobs[0].payload["receipt_type"], "UNPAID BILL")
@@ -721,11 +745,44 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(self._request_counter_payment(second).status_code, 409)
         self.assertEqual(self._take_cash(second).status_code, 409)
 
+    def test_permanent_qr_counter_rounds_are_independent_until_staff_tallies(self):
+        menu = self._permanent_qr()
+        self._set_online_payment(False)
+        first = self._draft(owner="phone")
+        self.assertEqual(self._request_counter_payment(first, owner="other").status_code, 403)
+        self.assertEqual(self._all_print_jobs(first), [])
+        with patch.object(main, "publish_order_update") as publish:
+            self.assertEqual(self._request_counter_payment(first, owner="phone").status_code, 200)
+            self.assertTrue(publish.call_args.args[1]["prep_released"])
+        params = {"qr_access": self.qr, "session_id": "phone"}
+        self.assertIsNone(self.client.get(f"{menu}/order", params=params).json()["order"])
+        item = self.session.get(models.Order, first, populate_existing=True).items[0]
+        self.assertEqual(self.client.delete(f"{menu}/order/{first}/items/{item.id}", params=params).status_code, 409)
+        second = self._draft(key="second", owner="phone")
+        self.assertNotEqual(second, first)
+        self.assertEqual(self._request_counter_payment(second, owner="phone").status_code, 200)
+        self.assertEqual(self._request_counter_payment(first, owner="phone").status_code, 200)
+        for state in ("preparing", "ready", "delivered"):
+            response = self.client.put(f"/orders/{first}/items/{item.id}/status",
+                                       json={"status": state}, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.text)
+        for oid in (first, second):
+            self.assertIsNone(self.session.get(models.Order, oid, populate_existing=True).paid_at)
+            self.assertEqual(len(self._all_print_jobs(oid)), 3)
+        with patch.object(main, "publish_order_update") as publish:
+            self.assertEqual(self._take_cash(first).status_code, 200)
+            self.assertFalse(publish.call_args.args[1]["prep_released"])
+        self.assertEqual(len(self._prep_jobs(first)), 2)
+        self.assertIsNone(self.session.get(models.Order, second, populate_existing=True).paid_at)
+        self.assertEqual(self._take_cash(second).status_code, 200)
+        self.assertEqual(len(self._prep_jobs(second)), 2)
+
     def test_toggle_off_converts_unstarted_qr_bill_to_counter_cash(self):
         order_id = self._draft()
         self._set_online_payment(False)
         self.assertEqual(self._request_counter_payment(order_id).status_code, 200)
-        self.assertEqual([j.payload["receipt_type"] for j in self._all_print_jobs(order_id)], ["UNPAID BILL"])
+        self.assertCountEqual([j.payload["receipt_type"] for j in self._all_print_jobs(order_id)],
+                              ["KITCHEN", "KITCHEN", "UNPAID BILL"])
         paid = self._take_cash(order_id)
         self.assertEqual(paid.status_code, 200, paid.text)
         self.assertEqual(paid.json()["payment_method"], "cash")

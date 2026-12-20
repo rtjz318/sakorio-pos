@@ -401,7 +401,7 @@ async function verifyCounterCheckout(browser, loseResponse = false) {
   await page.route('**/api/menu/qa-table/order/41/request-payment', route => {
     counterRequests++;
     assert.equal(route.request().postDataJSON().payment_method, 'card_terminal');
-    draft = { ...draft, counter_payment_requested: true };
+    draft = null; // Released counter rounds are no longer editable guest drafts.
     return route.fulfill({ json: { status: 'payment_requested', order_id: 41 } });
   });
   await page.route('**/api/orders/41/create-hitpay-payment-request?*', route => {
@@ -412,7 +412,11 @@ async function verifyCounterCheckout(browser, loseResponse = false) {
   await page.getByRole('button', { name: `Add ${tea.name} to cart`, exact: true }).first().click();
   await page.getByRole('button', { name: 'Review current cart' }).click();
   await page.locator('.cart-expanded-content').getByRole('button', { name: 'Pay at counter' }).click();
-  await page.getByText(/Your bill was sent to staff. Please stay at your table./).waitFor();
+  await page.getByText('Your order has been sent to the kitchen. Please pay at the counter.').waitFor();
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await page.getByRole('button', { name: `Add ${tea.name} to cart`, exact: true }).first().click();
+  await page.getByRole('button', { name: 'Review current cart' }).click();
+  assert.ok(await page.locator('.cart-expanded-content').getByRole('button', { name: 'Pay at counter' }).isEnabled());
   assert.equal(counterRequests, 1);
   assert.equal(hitPayRequests, 0);
   assert.equal(submissions.length, loseResponse ? 2 : 1);
@@ -716,6 +720,11 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offl
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
+    if (process.env.COUNTER_ONLY === '1') {
+      await verifyCounterCheckout(browser);
+      await verifyCounterCheckout(browser, true);
+      return;
+    }
     if (process.env.HITPAY_ONLY === '1') {
       await verifyDelayedHitPay(browser);
       await verifyCustomerEditsUnpaidOrder(browser);

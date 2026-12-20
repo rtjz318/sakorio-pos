@@ -1936,8 +1936,9 @@ export class KitchenDisplayComponent implements OnInit, AfterViewInit, OnDestroy
       this.wsSub = this.api.orderUpdates$.subscribe((update: unknown) => {
         if (update && typeof update === 'object' && 'type' in update) {
           const type = (update as { type: string }).type;
-          const paidRelease = type === 'order_paid' && 'prep_released' in update && update.prep_released === true;
-          if (this.soundEnabled() && (paidRelease || ['new_order', 'items_added'].includes(type))) {
+          const prepRelease = ['order_paid', 'payment_requested'].includes(type)
+            && 'prep_released' in update && update.prep_released === true;
+          if (this.soundEnabled() && (prepRelease || ['new_order', 'items_added'].includes(type))) {
             this.audio.playRestaurantOrderChange();
           }
           this.loadOrders({ background: true });

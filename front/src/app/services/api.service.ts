@@ -847,6 +847,8 @@ export interface PrinterAgentCreated extends PrinterAgent {
 }
 
 export interface PrintJob {
+  unpaid_bill?: boolean;
+  leased_at?: string | null;
   held_for_review?: boolean;
   id: number;
   order_id: number;

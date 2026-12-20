@@ -177,7 +177,7 @@
           </span>
           <span class="order-info">
             <span class="order-label">{{ 'ORDERS.ORDER_ID' | translate }} {{ order.id }}</span>
-            <span class="order-status-text">{{ (order.paymentBeforePrep ? 'PAYMENTS.AWAITING_KITCHEN_RELEASE' : 'ORDER_STATUS.' + order.status) | translate }}</span>
+            <span class="order-status-text">{{ (order.paymentBeforePrep && !order.counterPaymentRequested ? 'PAYMENTS.AWAITING_KITCHEN_RELEASE' : 'ORDER_STATUS.' + order.status) | translate }}</span>
           </span>
           <span class="order-total-badge">{{ formatPrice(order.total) }}</span>
           <svg class="chevron-toggle" [class.expanded]="ordersExpanded()" width="20" height="20" viewBox="0 0 24 24"
@@ -245,6 +245,8 @@
               </svg>
               <span>{{ 'PAYMENTS.PAID' | translate }}</span>
             </div>
+            } @else if (order.counterPaymentRequested) {
+            <span role="status">{{ 'PAYMENTS.PAY_AT_CASHIER' | translate }}</span>
             } @else if (order.staffTerminalCheckout) {
             <span role="status">Staff are handling payment for this order.</span>
             } @else if (order.canEditCheckout === false) {

@@ -217,6 +217,16 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.session.commit()
         return f"/menu/{self.token}"
 
+    def test_menu_limit_separates_tables_on_shared_wifi_without_storing_qr(self):
+        def key(token):
+            return rate_limits.table_menu_key(Request({
+                "type": "http", "path": "/menu/" + token, "headers": [],
+                "path_params": {"table_token": token}, "client": ("192.0.2.1", 1234),
+            }))
+        self.assertEqual(key("private-token"), key("private-token"))
+        self.assertNotEqual(key("private-token"), key("other-token"))
+        self.assertNotIn("private-token", key("private-token"))
+
     def test_current_order_readers_on_shared_wifi_have_separate_private_keys(self):
         def reader(query):
             return rate_limits.current_order_reader_key(Request({
@@ -695,6 +705,44 @@ class TestPaidFirstOrders(PgClientTestCase):
             complete(1, job)
         self.assertEqual(lease(1), [])
         self.assertEqual(lease(0), [])
+
+    def test_atomic_counter_checkout_requires_qr_key_and_counter_mode(self):
+        path = self._permanent_qr() + "/order"
+        data = {"items": [{"product_id": self.product_id, "quantity": 2}],
+                "session_id": "diner", "idempotency_key": "dinner-1",
+                "qr_access": self.qr, "counter_checkout": True}
+        self.assertEqual(self.client.post(path, json=data).status_code, 409)
+        self._set_online_payment(False)
+        for field, status in (("qr_access", 403), ("idempotency_key", 409)):
+            self.assertEqual(self.client.post(path, json={**data, field: None}).status_code, status)
+        with patch.object(main, "publish_order_update") as publish:
+            result = self.client.post(path, json=data)
+            self.assertEqual(result.status_code, 200, result.text)
+            oid = result.json()["order_id"]
+            self.assertTrue(result.json()["counter_checkout"])
+            again = self.client.post(path, json=data).json()
+            self.assertTrue(again["duplicate"] and again["counter_checkout"])
+            self.assertEqual(again["order_id"], oid)
+            publish.assert_called_once()
+        self.assertEqual(len(self._prep_jobs(oid)), 2)
+        self.assertEqual(len(self._all_print_jobs(oid)), 3)
+        self.assertIsNone(self.session.get(models.Order, oid).paid_at)
+        self.assertEqual(self._take_cash(oid).status_code, 200)
+        self.assertEqual(len(self._all_print_jobs(oid)), 5)
+
+    def test_counter_bill_failure_rolls_back_order_and_kitchen_tickets(self):
+        path = self._permanent_qr() + "/order"
+        self._set_online_payment(False)
+        data = {"items": [{"product_id": self.product_id, "quantity": 1}],
+                "session_id": "diner", "idempotency_key": "retry-dinner",
+                "qr_access": self.qr, "counter_checkout": True}
+        with patch.object(main, "enqueue_customer_receipt", return_value=None):
+            self.assertEqual(self.client.post(path, json=data).status_code, 409)
+        self.session.rollback()
+        self.assertFalse(self.session.exec(select(models.Order).where(models.Order.table_id == self.table_id)).all())
+        response = self.client.post(path, json=data)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(len(self._all_print_jobs(response.json()["order_id"])), 2)
 
     def test_toggle_off_releases_kitchen_at_counter_checkout_and_only_copies_at_staff_payment(self):
         self._set_online_payment(False)

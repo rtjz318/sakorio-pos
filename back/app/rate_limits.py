@@ -122,6 +122,12 @@ def throttle_password_login(request: Request, username: str, *, failed: bool = F
         )
 
 
+def table_menu_key(request: Request) -> str:
+    """One busy table must not consume every table's Wi-Fi allowance."""
+    token = request.path_params.get("table_token", "")
+    return f"menu:{rate_limit_key(request)}:{sha256(token.encode()).hexdigest()}"
+
+
 def current_order_reader_key(request: Request) -> str:
     """Separate diners on a shared QR and Wi-Fi without storing guest tokens."""
     guest = request.query_params.get("session_id", "")

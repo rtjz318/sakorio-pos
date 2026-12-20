@@ -1533,6 +1533,7 @@ export interface MenuResponse {
   always_open?: boolean;
   table_name: string;
   tenant_payment_before_prep?: boolean;
+  tenant_location_check_enabled?: boolean;
   table_id: number;
   tenant_id: number;
   tenant_name: string;
@@ -1689,6 +1690,7 @@ export interface OrderItemCreate {
 }
 
 export interface OrderCreate {
+  counter_checkout?: boolean;
   replace_order_id?: number;
   replace_revision?: string;
   table_session_started_at?: string;

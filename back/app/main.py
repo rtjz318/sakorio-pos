@@ -124,6 +124,7 @@ from .rate_limits import (
     _rate_limit_key_payment_order,
     _rate_limit_key_user,
     current_order_reader_key,
+    table_menu_key,
     limiter,
     public_menu_ip_limit,
     rate_limit_redis_url,
@@ -13269,8 +13270,9 @@ def _catalog_item_available(
 
 
 @app.get("/menu/{table_token}")
+@limiter.limit(f"{max(settings.rate_limit_global_per_minute, settings.rate_limit_public_menu_per_minute)}/minute")
 @limiter.limit(
-    f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
+    f"{settings.rate_limit_public_menu_per_minute}/minute", key_func=table_menu_key,
 )
 def get_menu(
     request: Request,
@@ -13801,6 +13803,7 @@ def get_menu(
         if tenant
         else False,
         "tenant_payment_before_prep": _paid_first_enabled(tenant),
+        "tenant_location_check_enabled": bool(tenant and tenant.location_check_enabled),
         "tenant_service_charge_percent": int(tenant.service_charge_percent or 0)
         if tenant
         else 0,
@@ -14183,8 +14186,9 @@ def _tax_amount_cents_exclusive(price_cents: int, quantity: int, rate_percent: i
 # Public draft mutations use function-scoped sessions: release the connection
 # before background link cleanup opens its own session, even after post-commit reads.
 @app.post("/menu/{table_token}/order")
+@limiter.limit(f"{max(settings.rate_limit_global_per_minute, settings.rate_limit_public_menu_per_minute)}/minute")
 @limiter.limit(
-    f"{getattr(settings, 'rate_limit_public_menu_per_minute', 30)}/minute"
+    f"{settings.rate_limit_public_menu_per_minute}/minute", key_func=table_menu_key,
 )
 def create_order(
     background_tasks: BackgroundTasks,
@@ -14312,11 +14316,17 @@ def _create_table_order(
         if previous and (always_open or _is_order_in_current_table_session(previous, table)):
             return JSONResponse(content={
                 "status": "duplicate_ignored",
+                "counter_checkout": bool(previous.prep_released_at and previous.bill_requested_at
+                                         and not previous.requires_hitpay and _owns_round(previous, order_data.session_id)),
                 "order_id": previous.id,
                 "session_id": previous.session_id,
                 "duplicate": True,
                 "payment_before_prep": True,
             })
+    if order_data.counter_checkout and (
+        from_staff_pos or not always_open or tenant.customer_online_payment_enabled or not idempotency_key
+    ):
+        raise HTTPException(409, "Counter checkout is unavailable. Refresh the menu before ordering.")
     order = None
     if always_open and not from_staff_pos:
         # Serialize edits with payment. Retire the old order and insert the complete
@@ -14776,6 +14786,13 @@ def _create_table_order(
             payment_method=checkout.payment_method, expected_total_cents=checkout.expected_total_cents,
         ), alongside_qr_id=checkout.qr_order_id)
 
+    if order_data.counter_checkout:
+        # Save the entire dinner order and queue prep in the same transaction.
+        # Do not depend on the phone staying online for two more round trips.
+        session.flush()
+        session.refresh(order)
+        return _accept_counter_order(session, table, order, order_data.session_id)
+
     if not order.payment_before_prep:
         enqueue_kitchen_receipts(session, tenant=tenant, table=table, order=order, lines=print_lines)
     
@@ -14950,8 +14967,14 @@ def request_payment(
             status_code=400,
             detail="Customer payment requests only support terminal. Use HitPay online checkout for online payment.",
         )
+    return _accept_counter_order(session, table, order, payment_request.session_id)
+
+
+def _accept_counter_order(session: Session, table: models.Table, order: models.Order, owner: str | None):
+    """Call only after QR authorization, under the table and order locks."""
+    normalized_payment_method = "terminal"
     tenant = session.get(models.Tenant, table.tenant_id)
-    if _always_open(tenant) and not _owns_round(order, payment_request.session_id):
+    if _always_open(tenant) and not _owns_round(order, owner):
         raise HTTPException(403, "This bill belongs to another guest.")
     if order.payment_before_prep or _paid_first_enabled(tenant):
         if not _live_round(session, order, table) or order.staff_terminal_checkout:
@@ -15009,6 +15032,8 @@ def request_payment(
 
     return JSONResponse(content={
         "status": "payment_requested",
+        "counter_checkout": bool(order.prep_released_at),
+        "payment_before_prep": order.payment_before_prep,
         "order_id": order.id,
         "payment_method": normalized_payment_method,
     })

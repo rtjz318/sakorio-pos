@@ -231,7 +231,7 @@ def lease_print_jobs(
             models.PrintJob.held_for_review.is_(False),
             models.PrintJob.status == models.PrintJobStatus.leased,
             models.PrintJob.lease_expires_at <= now,
-        )
+        ).with_for_update(skip_locked=True)
     ).all()
     for job in stale:
         job.status = models.PrintJobStatus.failed
@@ -299,14 +299,17 @@ def lease_print_jobs(
         .with_for_update(skip_locked=True).limit(limit)
     ).all()
 
+    # A kitchen acknowledgement can commit while this poll is querying the
+    # queue. Start the lease only once eligible rows have actually been locked.
+    leased_at = datetime.now(timezone.utc)
     leased: list[dict] = []
     for job in jobs:
         lease_token = secrets.token_urlsafe(24)
         job.status = models.PrintJobStatus.leased
         job.attempts += 1
         job.lease_token = lease_token
-        job.leased_at = now
-        job.lease_expires_at = now + timedelta(seconds=60)
+        job.leased_at = leased_at
+        job.lease_expires_at = leased_at + timedelta(seconds=60)
         job.failed_at = None
         session.add(job)
         leased.append(
@@ -331,7 +334,7 @@ def _leased_job(
     job_id: int,
     lease_token: str,
 ) -> models.PrintJob:
-    job = session.get(models.PrintJob, job_id)
+    job = session.get(models.PrintJob, job_id, with_for_update=True)
     if (
         not job
         or job.tenant_id != agent.tenant_id

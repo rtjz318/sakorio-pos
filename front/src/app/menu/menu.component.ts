@@ -119,6 +119,7 @@ export class MenuComponent implements OnInit, OnDestroy {
   needsReview = computed(() => this.cart().some(i =>
     i.unavailable || expiredSize(i.product.questions, i.customization_answers)));
   private alwaysOpen = false;
+  private locationCheckEnabled = true;
   editingDraft = signal<{ id: number; revision: string } | null>(null);
   submitting = signal(false);
   placedOrders = signal<PlacedOrder[]>([]);
@@ -511,6 +512,7 @@ export class MenuComponent implements OnInit, OnDestroy {
         // Table session status
         this.tableIsActive.set(data.table_is_active !== false);  // Default true for backward compatibility
         this.alwaysOpen = !!data.always_open;
+        this.locationCheckEnabled = data.tenant_location_check_enabled !== false;
         if (!this.alwaysOpen) this.reconcileTableSession(data);
 
         this.loading.set(false);
@@ -1292,6 +1294,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     // Capture the visit with the cart, before waiting for location permission.
     const visit = this.visitStartedAt;
     const editing = this.editingDraft();
+    const counter = this.alwaysOpen && this.paymentBeforePrep() && !this.customerOnlinePaymentEnabled();
     const items: OrderItemCreate[] = this.cart().map(item => ({
       product_id: item.product.id!,
       quantity: item.quantity,
@@ -1306,7 +1309,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     let longitude: number | null = null;
 
     try {
-      if ('geolocation' in navigator) {
+      if (this.locationCheckEnabled && 'geolocation' in navigator) {
         const position = await new Promise<GeolocationPosition>((resolve, reject) => {
           navigator.geolocation.getCurrentPosition(resolve, reject, {
             timeout: 5000,
@@ -1326,7 +1329,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     }
     // Only retry the order save, never a charge. The server deduplicates the
     // same key within this visit even if the first response was lost.
-    const fingerprint = JSON.stringify([this.tableToken, visit, this.sessionId, items, editing]);
+    const fingerprint = JSON.stringify([this.tableToken, visit, this.sessionId, items, editing, counter]);
     if (this.pendingSubmission?.fingerprint !== fingerprint) {
       this.pendingSubmission = { fingerprint, key: this.generateUUID() };
     }
@@ -1334,6 +1337,7 @@ export class MenuComponent implements OnInit, OnDestroy {
     const interrupted = (status: number) => [0, 502, 503, 504].includes(status);
     this.api.submitOrder(this.tableToken, {
       items,
+      counter_checkout: counter || undefined,
       replace_order_id: editing?.id,
       replace_revision: editing?.revision,
       session_id: this.sessionId,
@@ -1373,6 +1377,14 @@ export class MenuComponent implements OnInit, OnDestroy {
         this.submitting.set(false);
         this.pendingSubmission = null;
 
+        if (counter && response.counter_checkout) {
+          this.placedOrders.set([]);
+          this.saveOrders();
+          this.showPaymentOptions.set(true);
+          this.paymentOptionsStep.set('success');
+          this.paymentRequestSuccess.set(true);
+          return;
+        }
         this.loadStoredOrders(paidFirst || this.immediatePaymentRequired() ? orderId : undefined);
       },
       error: (err) => {

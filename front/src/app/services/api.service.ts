@@ -3070,6 +3070,12 @@ export class ApiService {
     );
   }
 
+  hitPayStatus(orderId: number, tableToken: string, checkout: string) {
+    return this.http.get<{ status: 'pending' | 'paid'; order_id: number }>(
+      `${this.apiUrl}/orders/${orderId}/hitpay-status`, { params: { table_token: tableToken, checkout } },
+    );
+  }
+
   confirmHitPayPayment(
     orderId: number,
     tableToken: string,

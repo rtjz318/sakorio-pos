@@ -422,6 +422,40 @@ async function verifyCounterCheckout(browser, loseResponse = false) {
   await page.close();
 }
 
+async function verifyDelayedHitPay(browser) {
+  const page = await pageFor(browser, { width: 390, height: 844 });
+  const reads = [];
+  let confirms = 0;
+  let creations = 0;
+  await page.route('**/api/orders/424/create-hitpay-payment-request*', route => {
+    creations++;
+    return route.abort();
+  });
+  await page.route('**/api/orders/424/confirm-hitpay-payment?*', route => {
+    confirms++;
+    return route.fulfill({ status: 409, json: { detail: { code: 'HITPAY_PENDING' } } });
+  });
+  await page.route('**/api/orders/424/hitpay-status?*', route => {
+    const req = route.request();
+    assert.equal(req.method(), 'GET');
+    assert.equal(new URL(req.url()).searchParams.get('checkout'), 'pos-order-424');
+    reads.push(Date.now());
+    if (reads.length === 2) return route.fulfill({ status: 502, json: {} });
+    return route.fulfill({ json: { order_id: 424, status: reads.length >= 4 ? 'paid' : 'pending' } });
+  });
+  await page.goto(new URL('/menu/qa-table/payment-success?order_id=424&checkout=pos-order-424&status=completed', base).href);
+  await page.getByText(/Please do not pay again/).waitFor();
+  await page.getByRole('heading', { name: 'Payment successful' }).waitFor();
+  await page.waitForTimeout(1250);
+  assert.equal(confirms, 1);
+  assert.equal(creations, 0);
+  assert.equal(reads.length, 4);
+  const gaps = reads.slice(1).map((t, i) => t - reads[i]);
+  assert.ok(gaps.every(ms => ms > 750 && ms < 1500), JSON.stringify(gaps));
+  console.log('PASS delayed HitPay: pending, outage, recovery, no new link, checks stopped; intervals (ms)', gaps);
+  await page.close();
+}
+
 async function verifyCustomerEditsUnpaidOrder(browser) {
   const page = await pageFor(browser, { width: 390, height: 844 }, true);
   let draft = { ...pendingBill, total_cents: 1055, subtotal_cents: 880, online_checkout_started: false, items: [...pendingBill.items,
@@ -682,6 +716,12 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offl
 (async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
+    if (process.env.HITPAY_ONLY === '1') {
+      await verifyDelayedHitPay(browser);
+      await verifyCustomerEditsUnpaidOrder(browser);
+      await verifyStaffPaymentReturn(browser);
+      return;
+    }
     await verifyDrinkOrder(browser, false);
     await verifyDrinkOrder(browser, true);
     if (process.env.DRINKS_ONLY === '1') return;
@@ -697,6 +737,7 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offl
     await verifyFreshCustomerCheckout(browser);
     await verifyCounterCheckout(browser);
     await verifyCounterCheckout(browser, true);
+    await verifyDelayedHitPay(browser);
     await verifyCustomerEditsUnpaidOrder(browser);
     await verifyCustomerCancellation(browser);
     await verifyUnavailableCustomerTable(browser);

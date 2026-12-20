@@ -1,5 +1,7 @@
 """Pay-before-kitchen acceptance against local PostgreSQL and mocked HitPay."""
+import asyncio
 import hashlib
+import time
 import hmac
 import json
 from pathlib import Path
@@ -780,6 +782,142 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(self._confirm(phone).status_code, 200)
         self.assertEqual(len(self._prep_jobs(phone)), 2)
         self._assert_paid_copies(phone, "hitpay")
+
+    def _active_checkout(self):
+        order_id = self._draft()
+        provider = self._provider_payment(order_id)
+        with patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}):
+            self.assertEqual(self._checkout(order_id).status_code, 200)
+        self.enterContext(patch.object(main, "Session", side_effect=lambda *_: self._test_cleanup_session()))
+        return order_id, provider
+
+    def _claim_now(self, order_id):
+        order = self.session.get(models.Order, order_id, populate_existing=True)
+        self.assertIsNotNone(order.hitpay_next_check_at)
+        order.hitpay_next_check_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        self.session.commit()
+        checks = main._claim_active_hitpay_checks(12)
+        return next(check for check in checks if check[0] == order_id)
+
+    def test_hitpay_delayed_return_recovers_once_without_webhook(self):
+        oid, paid = self._active_checkout()
+        status_url = f"/orders/{oid}/hitpay-status"
+        params = {"table_token": self.token, "checkout": paid["reference_number"]}
+        pending = paid | {"status": "pending", "payments": []}
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=pending) as get:
+            self.assertEqual(self._confirm(oid).json()["detail"]["code"], "HITPAY_PENDING")
+            self.assertEqual(self.client.get(status_url, params=params).json()["status"], "pending")
+            self.assertEqual(self.client.get(status_url, params=params | {"table_token": "bad"}).status_code, 404)
+            self.assertEqual(self.client.get(status_url, params=params | {"checkout": "old"}).status_code, 409)
+            get.assert_called_once()
+        with patch.object(main, "_hitpay_retrieve_payment_request", side_effect=[
+            requests.Timeout(), pending, paid | {"id": "wrong"}, paid | {"amount": "0.01"},
+            paid | {"reference_number": "old"}, paid | {"payments": []}, paid,
+        ]) as get:
+            for _ in range(6):
+                claim = self._claim_now(oid)
+                self.assertNotIn(oid, [c[0] for c in main._claim_active_hitpay_checks(12)])
+                before = datetime.now(timezone.utc)
+                main._check_active_hitpay(*claim)
+                row = self.session.get(models.Order, oid, populate_existing=True)
+                self.assertAlmostEqual((row.hitpay_next_check_at - before).total_seconds(), 1, delta=0.3)
+                self.assertIsNone(row.paid_at)
+                self.assertFalse(self._all_print_jobs(oid))
+            claim = self._claim_now(oid)
+            main._check_active_hitpay(*claim)
+            main._check_active_hitpay(*claim)
+            self.assertEqual(get.call_count, 7)
+        result = self.client.get(status_url, params=params)
+        self.assertEqual(result.headers["cache-control"], "no-store")
+        self.assertEqual(result.json(), {"status": "paid", "order_id": oid})
+        self.assertTrue(self._confirm(oid).json()["already_paid"])
+        self.assertIsNone(self.session.get(models.Order, oid).hitpay_next_check_at)
+        self.assertEqual(len(self._all_print_jobs(oid)), 4)
+        self._assert_paid_copies(oid, "hitpay")
+
+    def test_active_poll_ignores_terminal_switch_during_lookup(self):
+        oid, paid = self._active_checkout()
+        def switch(**kwargs):
+            with patch.object(main, "_close_cancelled_hitpay_link"):
+                result = self.client.post(f"/orders/{oid}/prepare-terminal-payment", headers=self.headers)
+                self.assertEqual(result.status_code, 200, result.text)
+            return paid
+        with patch.object(main, "_hitpay_retrieve_payment_request", side_effect=switch):
+            main._check_active_hitpay(*self._claim_now(oid))
+        self.assertFalse(self._all_print_jobs(oid))
+        order = self.session.get(models.Order, oid, populate_existing=True)
+        self.assertIsNone(order.paid_at)
+        self.assertTrue(order.staff_terminal_checkout)
+        self.assertIsNone(order.hitpay_next_check_at)
+        self.assertIsNotNone(self.session.get(models.RetiredHitPayCheckout, paid["reference_number"]))
+
+    def test_active_worker_without_browser_or_webhook(self):
+        oid, paid = self._active_checkout()
+        calls = []
+
+        def provider(**kwargs):
+            calls.append(time.monotonic())
+            return paid if len(calls) >= 4 else paid | {"status": "pending", "payments": []}
+
+        async def run():
+            # Keep the rollback-bound session on a single thread in this test.
+            async def inline(fn, *args):
+                return fn(*args)
+
+            with patch.object(main.asyncio, "to_thread", side_effect=inline):
+                worker = asyncio.create_task(main._active_hitpay_loop())
+                try:
+                    for _ in range(75):
+                        await asyncio.sleep(0.1)
+                        if len(calls) >= 4:
+                            break
+                finally:
+                    worker.cancel()
+                    await asyncio.gather(worker, return_exceptions=True)
+
+        with patch.object(main, "_hitpay_retrieve_payment_request", side_effect=provider):
+            asyncio.run(run())
+        self.assertEqual(len(calls), 4)
+        intervals = [round(b - a, 3) for a, b in zip(calls, calls[1:])]
+        print("Active HitPay intervals (s):", intervals)
+        self.assertTrue(all(0.9 <= gap <= 1.5 for gap in intervals), intervals)
+        self._assert_paid_copies(oid, "hitpay")
+        self.assertEqual(len(self._prep_jobs(oid)), 2)
+
+    def test_provider_throttling_and_expired_lease_recovery(self):
+        oid, paid = self._active_checkout()
+        stale = self._claim_now(oid)
+        claim = self._claim_now(oid)
+        response = requests.Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "7"
+        with patch.object(main, "_hitpay_retrieve_payment_request",
+                          side_effect=requests.HTTPError(response=response)) as retrieve:
+            main._check_active_hitpay(*stale)
+            main._check_active_hitpay(*claim)
+            retrieve.assert_called_once()
+        row = self.session.get(models.Order, oid, populate_existing=True)
+        self.assertEqual(row.hitpay_next_check_at, claim[2] - main._HITPAY_LEASE + timedelta(seconds=7))
+        self.assertFalse(self._all_print_jobs(oid))
+        with patch.object(main, "_hitpay_retrieve_payment_request", return_value=paid):
+            main._check_active_hitpay(*self._claim_now(oid))
+        self._assert_paid_copies(oid, "hitpay")
+
+    def test_active_poll_and_signed_webhook_only_release_once(self):
+        oid, paid = self._active_checkout()
+        def webhook(**kwargs):
+            payload = json.dumps(paid).encode()
+            with patch.object(main, "_hitpay_retrieve_payment_request", return_value=paid):
+                result = self.client.post("/payments/hitpay/webhook", content=payload, headers={
+                    "Hitpay-Signature": hmac.new(b"qa-salt", payload, hashlib.sha256).hexdigest(),
+                    "Hitpay-Event-Type": "payment_request.completed",
+                })
+                self.assertEqual(result.status_code, 200, result.text)
+            return paid
+        with patch.object(main, "_hitpay_retrieve_payment_request", side_effect=webhook):
+            main._check_active_hitpay(*self._claim_now(oid))
+        self.assertEqual(len(self._all_print_jobs(oid)), 4)
+        self._assert_paid_copies(oid, "hitpay")
 
     def test_mor_d03_verified_capture_and_webhook_replay(self):
         order_id = self._draft()

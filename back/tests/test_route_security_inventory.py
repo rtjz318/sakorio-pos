@@ -80,6 +80,7 @@ REVIEWED_PUBLIC_ROUTES = {
     ("DELETE", "/menu/{table_token}/order/{order_id}"),
     ("POST", "/orders/{order_id}/create-hitpay-payment-request"),
     ("POST", "/orders/{order_id}/confirm-hitpay-payment"),
+    ("GET", "/orders/{order_id}/hitpay-status"),
     ("POST", "/payments/hitpay/webhook"),
 }
 

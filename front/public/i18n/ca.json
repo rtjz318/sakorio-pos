@@ -1,5 +1,7 @@
 {
   "HITPAY_REVIEW": {
+    "CONFIRMING": "Estem confirmant el pagament. No tornis a pagar.",
+    "DELAYED": "Ho continuem comprovant. Si necessites ajuda, mostra aquest número de comanda al personal.",
     "TITLE": "Pagaments de HitPay per revisar",
     "GUIDANCE": "Pagament rebut per una comanda modificada. No inclòs en les vendes. Comprova què s’ha servit i verifica-ho a HitPay abans de tornar a cobrar.",
     "VERIFIED": "Verificat",

@@ -1,5 +1,7 @@
 {
   "HITPAY_REVIEW": {
+    "CONFIRMING": "正在确认付款，请勿重复付款。",
+    "DELAYED": "仍在核实中。如需帮助，请向店员出示此订单号。",
     "TITLE": "待核对的 HitPay 付款",
     "GUIDANCE": "订单变更后已收到付款，未计入销售额。再次收款前，请核对已上菜品及 HitPay 交易。",
     "VERIFIED": "核实时间",

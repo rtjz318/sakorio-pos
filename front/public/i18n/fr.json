@@ -1,5 +1,7 @@
 {
   "HITPAY_REVIEW": {
+    "CONFIRMING": "Confirmation du paiement en cours. Ne payez pas à nouveau.",
+    "DELAYED": "Vérification en cours. Si nécessaire, montrez ce numéro de commande au personnel.",
     "TITLE": "Paiements HitPay à vérifier",
     "GUIDANCE": "Paiement reçu pour une commande modifiée. Hors ventes. Vérifiez les plats servis et le paiement dans HitPay avant tout nouvel encaissement.",
     "VERIFIED": "Vérifié",

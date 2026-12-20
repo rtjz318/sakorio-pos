@@ -1,5 +1,7 @@
 {
   "HITPAY_REVIEW": {
+    "CONFIRMING": "Zahlung wird bestätigt. Bitte nicht erneut bezahlen.",
+    "DELAYED": "Wir prüfen weiter. Zeigen Sie bei Fragen dem Personal diese Bestellnummer.",
     "TITLE": "HitPay-Zahlungen zur Prüfung",
     "GUIDANCE": "Zahlung für eine geänderte Bestellung erhalten. Nicht im Umsatz enthalten. Vor erneutem Kassieren Bestellung und Zahlung bei HitPay prüfen.",
     "VERIFIED": "Geprüft",

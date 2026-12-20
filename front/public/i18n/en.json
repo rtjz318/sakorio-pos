@@ -1,5 +1,7 @@
 {
   "HITPAY_REVIEW": {
+    "CONFIRMING": "Confirming your payment. Please do not pay again.",
+    "DELAYED": "Still checking. Show this order number to staff if you need help.",
     "TITLE": "HitPay payments for review",
     "GUIDANCE": "Payment received for a changed order. Not included in sales. Check what was served and verify in HitPay before collecting again.",
     "VERIFIED": "Verified",

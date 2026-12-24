@@ -176,12 +176,14 @@ type AdjustmentMode = 'refund' | 'refund_all' | 'resolve_refund' | 'void' | 'rem
                         </div>
                         @if (isOpen(receipt) && !isRemovedLine(item)) {
                           <div class="line-actions">
-                            @if (item.status !== 'delivered') {
+                            @if (item.status !== 'delivered' && !receipt.prep_released_at && !receipt.staff_terminal_checkout) {
                               <button type="button" (click)="changeQuantity(receipt, item, -1)" [disabled]="busy() || item.quantity <= 1">−</button>
                               <span>{{ item.quantity }}</span>
                               <button type="button" (click)="changeQuantity(receipt, item, 1)" [disabled]="busy()">+</button>
                             }
-                            <button type="button" class="danger-link" (click)="openRemove(receipt, item)" [disabled]="busy()">Remove</button>
+                            @if (canRemove()) {
+                              <button type="button" class="danger-link" (click)="openRemove(receipt, item)" [disabled]="busy()">Remove</button>
+                            }
                           </div>
                         } @else if (canRefund(receipt) && isPaid(receipt) && (item.refundable_quantity || 0) > 0) {
                           <div class="line-actions">
@@ -252,7 +254,9 @@ type AdjustmentMode = 'refund' | 'refund_all' | 'resolve_refund' | 'void' | 'rem
                       {{ 'VERIFIED_REFUNDS.REMAINING' | translate }}
                     </button>
                   }
-                  @if (canAdjust() && !isVoided(receipt) && (!receipt.verified_refunds_enabled || isOpen(receipt)) && !receipt.refund_attempts?.length) {
+                  @if (isOpen(receipt) && canRemove()) {
+                    <button type="button" class="button danger" (click)="openVoid(receipt)" [disabled]="busy()">Clear unpaid order</button>
+                  } @else if (!isOpen(receipt) && canAdjust() && !isVoided(receipt) && !receipt.verified_refunds_enabled && !receipt.refund_attempts?.length) {
                     <button type="button" class="button danger" (click)="openVoid(receipt)" [disabled]="busy()">
                       Void receipt
                     </button>
@@ -573,6 +577,10 @@ export class ReceiptsComponent implements OnInit {
     this.selectedId.set(receipt.id);
   }
 
+  canRemove(): boolean {
+    return this.permissions.hasPermission(this.api.getCurrentUser(), 'order:remove_item');
+  }
+
   canAdjust(): boolean {
     return this.permissions.hasPermission(this.api.getCurrentUser(), 'receipt:adjust');
   }
@@ -750,7 +758,9 @@ export class ReceiptsComponent implements OnInit {
     if (this.resolution()) return this.modalConfirmLabel();
     if (this.adjustmentMode() === 'refund') return `Refund ${this.modalItem()?.product_name || 'item'}`;
     if (this.adjustmentMode() === 'remove') return `Remove ${this.modalItem()?.product_name || 'item'}`;
-    return `Void ${this.modalReceipt() ? this.receiptNumber(this.modalReceipt()!) : 'receipt'}`;
+    const receipt = this.modalReceipt();
+    if (receipt && this.isOpen(receipt)) return `Clear unpaid order ${this.receiptNumber(receipt)}`;
+    return `Void ${receipt ? this.receiptNumber(receipt) : 'receipt'}`;
   }
 
   modalDescription(): string {
@@ -761,7 +771,10 @@ export class ReceiptsComponent implements OnInit {
       return 'Choose the quantity being refunded. The service charge and GST share are calculated automatically.';
     }
     if (this.adjustmentMode() === 'remove') {
-      return 'Remove this line from the open order before payment.';
+      return 'Remove this line from the unpaid order. Tell the kitchen if the ticket has already printed.';
+    }
+    if (this.modalReceipt() && this.isOpen(this.modalReceipt()!)) {
+      return 'Remove all items on this unpaid bill. Tell the kitchen if the ticket has already printed.';
     }
     return 'This cancels the receipt and records its remaining paid value as a void adjustment.';
   }
@@ -777,6 +790,7 @@ export class ReceiptsComponent implements OnInit {
     }
     if (this.adjustmentMode() === 'refund') return 'Record item refund';
     if (this.adjustmentMode() === 'remove') return 'Remove item';
+    if (this.modalReceipt() && this.isOpen(this.modalReceipt()!)) return 'Clear unpaid order';
     return 'Void receipt';
   }
 
@@ -838,21 +852,35 @@ export class ReceiptsComponent implements OnInit {
       return;
     }
 
-    if (mode === 'remove' && item?.id) {
-      this.api
-        .removeOrderItemStaff(receipt.id, item.id, this.reason().trim())
+    if (this.isOpen(receipt)) {
+      const action = mode === 'remove' && item?.id
+        ? this.api.removeOrderItemStaff(receipt.id, item.id, this.reason().trim())
+        : mode === 'void' ? this.api.clearUnpaidOrder(receipt, this.reason().trim()) : null;
+      if (!action) {
+        this.busy.set(false);
+        return;
+      }
+      action
         .pipe(finalize(() => this.busy.set(false)))
         .subscribe({
-          next: () => {
+          next: result => {
             this.closeModalAfterSave();
-            this.showToast('Item removed from the open receipt.');
+            this.showToast(result.order_cancelled ? 'Unpaid order cleared.' : 'Item removed from the open receipt.');
             this.loadReceipts();
           },
-          error: (err) => this.showToast(this.errorText(err), true),
+          error: (err) => {
+            this.closeModalAfterSave();
+            this.showToast(this.errorText(err), true);
+            this.loadReceipts();
+          },
         });
       return;
     }
 
+    if (mode !== 'void') {
+      this.busy.set(false);
+      return;
+    }
     this.api
       .voidReceipt(receipt.id, this.reason().trim())
       .pipe(finalize(() => this.busy.set(false)))

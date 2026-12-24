@@ -55,7 +55,10 @@ from .delivery_integration_routes import (
 )
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
-from .printing_service import MORINAGA_TENANT_ID, enqueue_customer_receipt, enqueue_kitchen_receipts, is_morinaga
+from .printing_service import (
+    MORINAGA_TENANT_ID, enqueue_customer_receipt, enqueue_kitchen_receipts, is_morinaga,
+    revise_unpaid_print_queue,
+)
 from .public_tenant_menu import sort_menu_drinks
 from .lunch_menu_pricing import (
     LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting, override_deadline,
@@ -15418,16 +15421,12 @@ def list_orders(
             continue
         table = table_by_id.get(order.table_id)
         all_items = items_by_order.get(order.id, [])
-        items = all_items if include_removed else [item for item in all_items if not item.removed_by_customer]
+        active_items = [item for item in all_items if _order_item_is_active(item)]
+        items = all_items if include_removed else active_items
         computed_status = order.status
         if order.status not in (models.OrderStatus.paid, models.OrderStatus.cancelled):
             computed_status = compute_order_status_from_items(all_items)
         
-        # Calculate total from active items only (exclude items removed by customer OR staff, and cancelled)
-        active_items = [
-            item for item in all_items
-            if not item.removed_by_customer and item.removed_by_user_id is None and item.status != models.OrderItemStatus.cancelled
-        ]
         # Do not list orders that have no products (empty orders are not allowed)
         if len(active_items) == 0:
             continue
@@ -16692,8 +16691,8 @@ def _commit_staff_item_edit(session: Session, order: models.Order, items: list[m
     # Staff auth shares this session. Snapshot the event under the order lock:
     # reading expired ORM fields after commit would hold another connection
     # throughout the background task that retires the old checkout.
-    active = [i for i in items if not i.removed_by_customer and i.removed_by_user_id is None]
-    total = _order_total_cents_for_items(session, order, active)
+    active = [i for i in items if _order_item_is_active(i)]
+    total = _order_total_cents_for_items(session, order, active) if active else 0
     tenant_id, table_id = order.tenant_id, order.table_id
     table = session.get(models.Table, table_id) if table_id else None
     event.update(order_id=order.id, table_name=table.name if table else "Unknown", new_total_cents=total)
@@ -16879,6 +16878,29 @@ def remove_order_item_staff(
     session: Session = Depends(get_session)
 ) -> dict:
     """Remove order item (restaurant staff). Reason required for ready/delivered items (audit/tax)."""
+    return _remove_unpaid_lines(session, background_tasks, current_user, order_id, reason, item_id=item_id)
+
+
+@app.post("/orders/{order_id}/clear-unpaid")
+def clear_unpaid_order(
+    background_tasks: BackgroundTasks,
+    order_id: int,
+    body: models.ClearUnpaidOrderRequest,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_REMOVE_ITEM))],
+    session: Session = Depends(get_session),
+) -> dict:
+    """Cancel the reviewed unpaid bill atomically. Never fall through to a paid void."""
+    if len(body.reason.strip()) < 3:
+        raise HTTPException(400, "Enter a reason for clearing the order.")
+    return _remove_unpaid_lines(session, background_tasks, current_user, order_id, body.reason,
+                                expected_item_ids=body.expected_item_ids)
+
+
+def _remove_unpaid_lines(
+    session: Session, background_tasks: BackgroundTasks, current_user: models.User,
+    order_id: int, reason: str | None, *, item_id: int | None = None,
+    expected_item_ids: list[int] | None = None,
+) -> dict:
     table = _lock_paid_first_table_for_staff_edit(session, order_id, current_user.tenant_id)
     order = session.exec(
         select(models.Order).where(
@@ -16889,56 +16911,74 @@ def remove_order_item_staff(
     
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.paid_at is not None or order.status in (
-        models.OrderStatus.paid,
-        models.OrderStatus.cancelled,
-    ):
+    if order.deleted_at or order.status == models.OrderStatus.cancelled:
+        raise HTTPException(409, "This order has already been cleared. Refresh the bill.")
+    if _order_is_settled(order) or order.hitpay_charge_id or order.refund_basis:
         raise HTTPException(
             status_code=409,
             detail="Paid or voided receipt lines cannot be removed. Use the Receipts refund workflow.",
         )
-    
-    item = session.exec(
-        select(models.OrderItem).where(
-            models.OrderItem.id == item_id,
-            models.OrderItem.order_id == order_id
-        )
-    ).first()
-    
-    if not item:
-        raise HTTPException(status_code=404, detail="Order item not found")
-    
-    # Validation: Reason required when removing ready or delivered items (audit/tax)
-    if item.status in (models.OrderItemStatus.ready, models.OrderItemStatus.delivered):
-        if not reason or not reason.strip():
-            raise HTTPException(
-                status_code=400,
-                detail="Reason is required when removing ready or delivered items (for audit and tax reporting)"
-            )
-    
-    _close_hitpay_before_draft_change(session, order, table, background_tasks)
-    # Soft delete
-    item.removed_by_customer = False
-    item.removed_by_user_id = current_user.id
-    item.removed_at = datetime.now(timezone.utc)
-    item.removed_reason = reason
-    item.cancelled_reason = reason
-    item.status = models.OrderItemStatus.cancelled
-    
-    session.add(item)
-    
-    # Recompute order status and total
-    all_items = session.exec(select(models.OrderItem).where(models.OrderItem.order_id == order_id)).all()
-    if order.status not in [models.OrderStatus.paid, models.OrderStatus.cancelled]:
-        order.status = compute_order_status_from_items(all_items)
-    _release_empty_paid_first_draft(session, order, table, all_items)
-    
+    all_items = session.exec(select(models.OrderItem).where(
+        models.OrderItem.order_id == order_id
+    ).order_by(models.OrderItem.id).with_for_update()).all()
+    active = [i for i in all_items if _order_item_is_active(i)]
+    if item_id is None and sorted(expected_item_ids or []) != [i.id for i in active]:
+        raise HTTPException(409, "The bill changed. Review the latest items before clearing it.")
+    removed = [i for i in active if item_id is None or i.id == item_id]
+    if not removed:
+        raise HTTPException(409, "This item is no longer on the bill. Refresh the order.")
+    reason = (reason or "").strip()
+    if not reason and any(i.status in (models.OrderItemStatus.ready, models.OrderItemStatus.delivered)
+                          for i in removed):
+        raise HTTPException(400, "Reason is required when removing ready or delivered items (for audit and tax reporting)")
+
+    tenant = session.get(models.Tenant, order.tenant_id)
+    if order.payment_before_prep:
+        # Serialize with late confirmations for previously retired links.
+        attempts = session.exec(select(models.RetiredHitPayCheckout).where(
+            models.RetiredHitPayCheckout.order_id == order.id
+        ).with_for_update()).all()
+        if any(a.verified_paid_at for a in attempts):
+            raise HTTPException(409, "HitPay received a payment on an earlier link. Review it before removing items.")
+    if _counter_payment_requested(order) or (_awaiting_prep_release(order) and _always_open(tenant)):
+        # Staff can remove a terminal handoff or an older guest's unpaid round.
+        # Keep its old payment identity for reconciliation, never reuse the URL.
+        if order.hitpay_checkout_started_at or order.hitpay_payment_request_id:
+            reference = _archive_edited_hitpay_checkout(session, order)
+            background_tasks.add_task(_close_archived_hitpay_link, reference)
+    else:
+        _close_hitpay_before_draft_change(session, order, table, background_tasks)
+
+    now = datetime.now(timezone.utc)
+    for item in removed:
+        item.removed_by_customer = False
+        item.removed_by_user_id = current_user.id
+        item.removed_at = now
+        item.removed_reason = item.cancelled_reason = reason or "Unpaid item removed by staff"
+        item.status = models.OrderItemStatus.cancelled
+
+    remaining = [i for i in active if _order_item_is_active(i)]
+    if remaining:
+        order.status = compute_order_status_from_items(remaining)
+    else:
+        order.status = models.OrderStatus.cancelled
+        order.cancelled_at, order.cancelled_by = now, "staff"
+        order.bill_requested_at = order.payment_method = order.session_id = None
+        if table and table.active_order_id == order.id:
+            if _always_open(tenant):
+                _finish_served_visit(session, table, automatic=True)
+            else:
+                table.active_order_id = None
+    session.flush()
+    revise_unpaid_print_queue(session, tenant, table, order, removed, empty=not remaining)
+    event_type = "item_removed" if item_id is not None else "order_cancelled"
     new_total = _commit_staff_item_edit(session, order, all_items, {
-        "type": "item_removed", "item_id": item_id, "removed_by": "staff",
+        "type": event_type, "item_id": item_id, "removed_by": "staff",
     })
     
     return {
-        "status": "item_removed",
+        "status": event_type,
+        "order_cancelled": not remaining,
         "order_id": order_id,
         "removed_item_id": item_id,
         "new_total_cents": new_total

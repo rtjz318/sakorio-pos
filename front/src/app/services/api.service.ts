@@ -2930,6 +2930,15 @@ export class ApiService {
     return this.http.put(`${this.apiUrl}/orders/${orderId}/items/${itemId}`, body);
   }
 
+  clearUnpaidOrder(order: Order, reason: string): Observable<{ order_cancelled: boolean }> {
+    return this.http.post<{ order_cancelled: boolean }>(`${this.apiUrl}/orders/${order.id}/clear-unpaid`, {
+      reason,
+      expected_item_ids: order.items
+        .filter(i => !i.removed_by_customer && i.removed_by_user_id == null && i.status !== 'cancelled')
+        .map(i => i.id),
+    });
+  }
+
   removeOrderItemStaff(orderId: number, itemId: number, reason?: string): Observable<any> {
     let url = `${this.apiUrl}/orders/${orderId}/items/${itemId}`;
     const params: string[] = [];

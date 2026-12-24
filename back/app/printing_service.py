@@ -252,6 +252,7 @@ def enqueue_customer_receipt(
     table: models.Table | None,
     order: models.Order,
     unpaid_bill: bool = False,
+    refresh_pending_bill: bool = False,
 ) -> models.PrintJob | None:
     """Queue an unpaid bill or the tenant's paid copies on the customer printer route."""
     if order.id is None:
@@ -280,7 +281,8 @@ def enqueue_customer_receipt(
                 payload={**customer_job.payload, "station_name": "Restaurant Copy"},
             ))
 
-    if customer_job := existing.get(dedupe_key):
+    customer_job = existing.get(dedupe_key)
+    if customer_job and not (unpaid_bill and refresh_pending_bill):
         add_restaurant_copy(customer_job)
         return customer_job
 
@@ -351,6 +353,55 @@ def enqueue_customer_receipt(
             tax_included=order.prices_include_tax_applied is not False,
         )
     # Both have the same timestamp; insertion order breaks the tie when leasing.
+    if customer_job:
+        customer_job.payload = job.payload
+        return customer_job
     add_restaurant_copy(job)
     session.add(job)
     return job
+
+
+def revise_unpaid_print_queue(session: Session, tenant: models.Tenant, table: models.Table | None,
+                              order: models.Order, removed: list[models.OrderItem], *, empty: bool) -> None:
+    """Edit only outstanding slips, under the same transaction as the staff removal."""
+    jobs = session.exec(select(models.PrintJob).where(
+        models.PrintJob.tenant_id == order.tenant_id, models.PrintJob.order_id == order.id,
+        models.PrintJob.held_for_review.is_(False),
+    ).order_by(models.PrintJob.id).with_for_update()).all()
+    if not jobs:
+        return
+    # Existing print payloads have no line IDs. Consume one matching row per
+    # removed line (per unit outside Morinaga), including its exact options.
+    lines = [{
+        "name": item.product_name, "quantity": item.quantity, "notes": item.notes,
+        "customization": item.customization_summary, "modifiers": item.line_modifiers_summary,
+    } for item in removed]
+    targets = []
+    if not empty:
+        for slip in _prep_slips(lines, grouped=is_morinaga(tenant)):
+            targets.extend(validate_receipt_payload({"items": slip})["items"])
+    for job in jobs:
+        bill = job.dedupe_key == f"order:{order.id}:customer-unpaid-bill"
+        if not bill and job.job_type not in ("kitchen_receipt", "bar_receipt"):
+            continue
+        rows = list(job.payload.get("items", []))
+        if not empty and not bill:
+            for row in list(rows):
+                if row in targets:
+                    targets.remove(row)
+                    rows.remove(row)
+            if rows == job.payload.get("items"):
+                continue
+        if job.status == models.PrintJobStatus.completed:
+            continue
+        if job.status == models.PrintJobStatus.leased:
+            # The agent may already be printing. Accept its ACK, but never retry stale content.
+            job.held_for_review = True
+            job.last_error = "Order changed by staff during printing. Check with the kitchen."
+        elif empty or (not bill and not rows):
+            session.delete(job)
+        elif bill:
+            enqueue_customer_receipt(session, tenant=tenant, table=table, order=order,
+                                     unpaid_bill=True, refresh_pending_bill=True)
+        else:
+            job.payload = {**job.payload, "items": rows}

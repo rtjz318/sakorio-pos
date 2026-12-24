@@ -281,7 +281,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                                     }
                                   </span>
                                   <div class="item-actions">
-                                    @if (!item.removed_by_customer && item.status !== 'cancelled') {
+                                    @if (canRemoveItem() && !isOrderPaid(order) && order.status !== 'cancelled' && !item.removed_by_customer && item.status !== 'cancelled') {
                                       <button class="btn-remove-item btn-void-item" (click)="removeItemStaff(order.id, item.id!, item.status ?? 'pending')" [title]="'ORDERS.REMOVE_ITEM' | translate">
                                         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                           <path d="M18 6L6 18M6 6l12 12"/>
@@ -562,7 +562,7 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                                 }
                               </span>
                               <div class="item-actions">
-                                @if (!item.removed_by_customer && item.status !== 'cancelled') {
+                                @if (canRemoveItem() && !isOrderPaid(order) && order.status !== 'cancelled' && !item.removed_by_customer && item.status !== 'cancelled') {
                                   <button class="btn-remove-item btn-void-item" (click)="removeItemStaff(order.id, item.id!, item.status ?? 'pending')" [title]="'ORDERS.REMOVE_ITEM' | translate">
                                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                       <path d="M18 6L6 18M6 6l12 12"/>
@@ -932,10 +932,12 @@ type OrdersViewMode = 'active' | 'not_paid' | 'paid_close' | 'history';
                           <button type="button" class="btn btn-sm btn-secondary" (click)="toggleModifierEdit(item)">
                             {{ modifierEditItemId === item.id ? ('COMMON.CANCEL' | translate) : ('ORDERS.MODIFIERS' | translate) }}
                           </button>
+                          @if (canRemoveItem() && !isOrderPaid(order) && order.status !== 'cancelled') {
                           <button type="button" class="btn btn-sm btn-remove-item btn-void-item" (click)="removeEditItem(order.id, item.id!, item.status ?? 'pending')" [title]="'ORDERS.REMOVE_ITEM' | translate">
                             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
                             <span>{{ 'ORDERS.REMOVE_ITEM' | translate }}</span>
                           </button>
+                          }
                         </div>
                         @if (modifierEditItemId === item.id) {
                           <div class="modifier-edit-fields">
@@ -3405,7 +3407,9 @@ export class OrdersComponent implements OnInit, OnDestroy {
       next: orders => {
         this.orders.set(orders);
         const o = orders.find(ord => ord.id === orderId);
+        if (this.editOrder()?.id !== orderId) return;
         if (o) this.editOrder.set(o);
+        else this.closeOrderEdit();
       }
     });
   }
@@ -4459,9 +4463,9 @@ export class OrdersComponent implements OnInit, OnDestroy {
 
   removeItemStaff(orderId: number, itemId: number, itemStatus: string, onSuccess?: () => void) {
     // Reason required for ready/delivered (audit and tax)
-    if (itemStatus === 'ready' || itemStatus === 'delivered') {
+    if (itemStatus === 'ready' || itemStatus === 'delivered' || this.orders().find(o => o.id === orderId)?.prep_released_at) {
       this.openConfirmModal(
-        this.translate.instant('ORDERS.REMOVAL_REASON'),
+        this.translate.instant('ORDERS.REMOVAL_REASON') + ' Tell the kitchen if the ticket has already printed.',
         () => {
           if (!this.confirmReason.trim()) {
             this.showToast(this.translate.instant('ORDERS.REMOVAL_REASON_REQUIRED'), 'error');
@@ -4484,11 +4488,15 @@ export class OrdersComponent implements OnInit, OnDestroy {
     this.api.removeOrderItemStaff(orderId, itemId, reason).subscribe({
       next: () => {
         this.showToast(this.translate.instant('ORDERS.ITEM_REMOVED'), 'success');
-        this.loadOrders();
-        onSuccess?.();
+        if (onSuccess) onSuccess();
+        else this.loadOrders();
       },
-      error: () => {
-        this.showToast(this.translate.instant('ORDERS.FAILED_TO_REMOVE_ITEM'), 'error');
+      error: err => {
+        const detail = err.error?.detail;
+        this.showToast((typeof detail === 'string' ? detail : detail?.message) ||
+          'Could not verify the change. Check your connection and refresh the bill.', 'error');
+        if (this.editOrder()?.id === orderId) this.refreshEditOrder(orderId);
+        else this.loadOrders();
       }
     });
   }

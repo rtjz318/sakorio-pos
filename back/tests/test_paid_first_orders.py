@@ -1273,14 +1273,14 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertFalse(self.session.get(models.OrderItem, item.id, populate_existing=True).removed_by_customer)
         self.assertEqual(len(self._prep_jobs(order_id)), 2)
 
-    def _two_line_draft(self):
+    def _two_line_draft(self, owner=None):
         product = self.session.get(models.Product, self.product_id)
         drink = models.Product(name="QA tea", tenant_id=product.tenant_id, price_cents=280)
         self.session.add(drink)
         self.session.commit()
         response = self.client.post(f"/menu/{self.token}/order", json={
             "items": [{"product_id": self.product_id, "quantity": 1}, {"product_id": drink.id, "quantity": 1}],
-            "idempotency_key": "two-lines", "qr_access": self.qr, "table_session_started_at": self.visit,
+            "idempotency_key": "two-lines", "qr_access": self.qr, "table_session_started_at": self.visit, "session_id": owner,
         })
         self.assertEqual(response.status_code, 200, response.text)
         order_id = response.json()["order_id"]
@@ -1288,6 +1288,112 @@ class TestPaidFirstOrders(PgClientTestCase):
             models.OrderItem.order_id == order_id, models.OrderItem.product_id == drink.id,
         )).one()
         return order_id, f"/menu/{self.token}/order/{order_id}/items/{tea.id}"
+
+    def _counter_override_bill(self):
+        self._permanent_qr()
+        self.enterContext(patch("app.printing_service.is_morinaga", return_value=True))
+        self._set_online_payment(False)
+        oid, path = self._two_line_draft("phone")
+        result = self._request_counter_payment(oid, owner="phone")
+        self.assertEqual(result.status_code, 200, result.text)
+        ids = sorted(i.id for i in self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == oid)))
+        return oid, ids, path
+
+    def test_staff_can_reduce_released_counter_bill_then_collect_only_remainder(self):
+        oid, ids, path = self._counter_override_bill()
+        self.assertNotEqual(self.client.delete(path, params={"qr_access": self.qr, "session_id": "phone"}).status_code, 200)
+        result = self.client.delete(f"/orders/{oid}/items/{ids[-1]}", headers=self.headers)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertEqual(result.json()["new_total_cents"], 1280)
+        self.session.expire_all()
+        jobs = self._all_print_jobs(oid)
+        self.assertEqual(len(jobs), 2)
+        for job in jobs:
+            self.assertEqual(len(job.payload["items"]), 1)
+            self.assertNotEqual(job.payload["items"][0]["name"], "QA tea")
+            if job.job_type == "customer_receipt":
+                self.assertEqual(job.payload["total_cents"], 1280)
+        self.assertEqual(self._take_cash(oid, total=1280).status_code, 200)
+        self.assertEqual(self.client.post(f"/orders/{oid}/clear-unpaid", headers=self.headers,
+                         json={"reason": "stale dialog", "expected_item_ids": ids[:1]}).status_code, 409)
+        self.assertEqual(self.client.delete(f"/orders/{oid}/items/{ids[0]}", headers=self.headers).status_code, 409)
+        self.assertEqual(len([j for j in self._all_print_jobs(oid) if j.job_type == "kitchen_receipt"]), 1)
+
+    def test_clear_unpaid_checks_reviewed_lines_and_staff_then_cancels_pending_prints(self):
+        oid, ids, _ = self._counter_override_bill()
+        url = f"/orders/{oid}/clear-unpaid"
+        body = {"reason": "Guest left", "expected_item_ids": ids}
+        self.assertIn(self.client.post(url, json=body).status_code, (401, 403))
+        self.assertEqual(self.client.post(url, headers=self.headers, json={**body, "expected_item_ids": ids[:1]}).status_code, 409)
+        self.assertEqual(len(self._all_print_jobs(oid)), 2)
+        result = self.client.post(url, headers=self.headers, json=body)
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertTrue(result.json()["order_cancelled"])
+        self.session.expire_all()
+        self.assertFalse(self._all_print_jobs(oid))
+        order = self.session.get(models.Order, oid)
+        self.assertEqual(order.status, models.OrderStatus.cancelled)
+        self.assertTrue(all(i.removed_by_user_id and i.removed_reason == "Guest left" for i in order.items))
+        self.assertNotEqual(oid, self._draft("new-guest", owner="phone"))
+
+    def test_waiter_removes_last_delivered_line_without_disturbing_another_bill(self):
+        self._permanent_qr()
+        self._set_online_payment(False)
+        first = self._draft(owner="first")
+        self.assertEqual(self._request_counter_payment(first, owner="first").status_code, 200)
+        second = self._draft("second", owner="second")
+        self.assertEqual(self._request_counter_payment(second, owner="second").status_code, 200)
+        item = self.session.get(models.Order, first).items[0]
+        item.status = models.OrderItemStatus.delivered
+        user = self.session.exec(select(models.User).where(models.User.tenant_id == item.order.tenant_id)).first()
+        user.role = models.UserRole.waiter
+        self.session.commit()
+        url = f"/orders/{first}/items/{item.id}"
+        self.assertEqual(self.client.delete(url, headers=self.headers).status_code, 400)
+        result = self.client.delete(url, headers=self.headers, params={"reason": "Duplicate round"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertTrue(result.json()["order_cancelled"])
+        self.session.expire_all()
+        self.assertTrue(self.session.get(models.Table, self.table_id).is_active)
+        self.assertEqual(self.session.get(models.Table, self.table_id).active_order_id, second)
+        self.assertEqual(len(self._all_print_jobs(second)), 3)
+        self.assertEqual(self._take_cash(second).status_code, 200)
+
+    def test_staff_override_preserves_printed_tickets_and_holds_stale_lease(self):
+        oid, ids, _ = self._counter_override_bill()
+        jobs = self._all_print_jobs(oid)
+        kitchen = next(j for j in jobs if j.job_type == "kitchen_receipt")
+        kitchen.status = models.PrintJobStatus.completed
+        bill = next(j for j in jobs if j.job_type == "customer_receipt")
+        bill.status = models.PrintJobStatus.leased
+        self.session.commit()
+        result = self.client.post(f"/orders/{oid}/clear-unpaid", headers=self.headers,
+                                  json={"reason": "Duplicate round", "expected_item_ids": ids})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.session.expire_all()
+        self.assertTrue(bill.held_for_review)
+        self.assertEqual(kitchen.status, models.PrintJobStatus.completed)
+        self.assertEqual(len(kitchen.payload["items"]), 2)
+        self.assertEqual(len(self._all_print_jobs(oid)), 2)
+
+    def test_staff_clear_terminal_handoff_preserves_late_hitpay_for_review(self):
+        self._permanent_qr()
+        oid = self._draft(owner="phone")
+        provider = self._provider_payment(oid)
+        line = self.session.get(models.Order, oid).items[0]
+        with (patch.object(main, "_hitpay_create_payment_request", return_value={"id": provider["id"], "url": HOSTED_URL}),
+              patch.object(main, "_close_cancelled_hitpay_link"), patch.object(main, "_close_archived_hitpay_link")):
+            result = self.client.post(f"/orders/{oid}/create-hitpay-payment-request",
+                params={"table_token": self.token}, json={"session_id": "phone", "qr_access": self.qr})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(self.client.post(f"/orders/{oid}/prepare-terminal-payment", headers=self.headers).status_code, 200)
+            result = self.client.post(f"/orders/{oid}/clear-unpaid", headers=self.headers,
+                                      json={"reason": "No payment", "expected_item_ids": [line.id]})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.session.expire_all()
+        self._assert_late_hitpay_needs_review(oid, provider)
+        self.assertFalse(self._all_print_jobs(oid))
+        self.assertEqual(self.session.get(models.Order, oid, populate_existing=True).status, models.OrderStatus.cancelled)
 
     def test_link_limit_counts_only_new_links_for_the_current_basket(self):
         order_id, path = self._two_line_draft()
@@ -1516,6 +1622,11 @@ class TestPaidFirstOrders(PgClientTestCase):
         order = self.session.get(models.Order, order_id, populate_existing=True)
         self.assertTrue(order.staff_terminal_checkout)
         self.assertIsNone(order.paid_at)
+        with patch.object(main, "is_morinaga", return_value=True):
+            result = self.client.post(f"/orders/{order_id}/clear-unpaid", headers=self.headers,
+                json={"reason": "Bill looks unpaid", "expected_item_ids": [i.id for i in order.items]})
+        self.assertEqual(result.status_code, 409)
+        self.assertIn("earlier link", result.json()["detail"])
         self.assertEqual(self._all_print_jobs(order_id), [])
 
     def test_sakorio_confirmed_online_payment_cannot_switch_to_terminal(self):

@@ -286,10 +286,24 @@ async function verifyReceiptFilters(browser) {
       [count, total, id]);
   };
   await check('', 3, '13.19', '000041');
+  assert.equal(await page.getByText('Clear unpaid order').count(), 0);
   await check('T09', 2, '13.19', '000041');
   await check('2026-12-16', 2, '13.19', '000041');
   await check('#42', 1, '6.00', '000042');
   await check('T10', 1, '0.00', '000043');
+  let cleared = false;
+  await page.route('**/api/orders/43/clear-unpaid', route => {
+    assert.deepEqual(route.request().postDataJSON(), { reason: 'Abandoned order', expected_item_ids: [1] });
+    cleared = true;
+    rows.pop();
+    return route.fulfill({ json: { order_cancelled: true } });
+  });
+  await page.getByRole('button', { name: 'Clear unpaid order' }).click();
+  const modal = page.getByRole('dialog');
+  await modal.locator('textarea').fill('Abandoned order');
+  await modal.getByRole('button', { name: 'Clear unpaid order' }).click();
+  await page.locator('.receipt-row').waitFor({ state: 'detached' });
+  assert.equal(cleared, true);
   console.log('PASS receipt search, matching detail, Singapore dates and paid-only collection');
   await page.close();
 }
@@ -640,6 +654,49 @@ async function verifyStaffPaymentReturn(browser) {
   await page.close();
 }
 
+async function verifyStaffUnpaidRemoval(browser) {
+  const page = await pageFor(browser, { width: 1024, height: 768 });
+  let bill = { ...pendingBill, table_name: table.name, requires_hitpay: false, online_checkout_started: false,
+    prep_released_at: new Date().toISOString(), counter_payment_requested: true, total_cents: 1055,
+    items: [...pendingBill.items, { id: 2, product_name: tea.name, quantity: 1, price_cents: 280 }] };
+  const calls = [];
+  await page.route('**/api/tables/with-status', route => route.fulfill({ json: [{
+    ...table, active_order_id: bill?.id ?? null, always_open: true,
+  }] }));
+  await page.route('**/api/orders', route => route.fulfill({ json: bill ? [bill] : [] }));
+  await page.route('**/api/orders/41/items/2?*', route => {
+    calls.push([route.request().method(), new URL(route.request().url()).searchParams.get('reason')]);
+    bill = { ...bill, items: bill.items.slice(0, 1), total_cents: 719 };
+    return route.fulfill({ json: { order_cancelled: false, new_total_cents: 719 } });
+  });
+  await page.route('**/api/orders/41/clear-unpaid', route => {
+    calls.push([route.request().method(), route.request().postDataJSON()]);
+    bill = null;
+    return route.fulfill({ json: { order_cancelled: true, new_total_cents: 0 } });
+  });
+  await page.goto(new URL('/pos?tableId=9&orderId=41', base).href);
+  const drawer = page.locator('.pos-service-drawer');
+  await drawer.waitFor();
+  await drawer.getByRole('button', { name: /^Cart/ }).click();
+  const remove = drawer.locator('.pos-service-cart-line').filter({ hasText: tea.name }).getByText('Remove');
+  await remove.click();
+  const dialog = page.locator('.modal-card:visible');
+  await dialog.getByText('Cancel').click();
+  assert.equal(calls.length, 0);
+  await remove.click();
+  await dialog.getByLabel('Removal reason').fill('No tea');
+  await dialog.getByRole('button', { name: 'Remove item' }).click();
+  await remove.waitFor({ state: 'detached' });
+  await drawer.locator('.pos-service-live-bill').getByText(/7\.19/).waitFor();
+  await drawer.getByText('Clear unpaid order').click();
+  await dialog.getByLabel('Removal reason').fill('Guest left');
+  await dialog.getByRole('button', { name: 'Clear unpaid order' }).click();
+  await drawer.getByText('Clear unpaid order').waitFor({ state: 'detached' });
+  assert.deepEqual(calls, [['DELETE', 'No tea'], ['POST', { reason: 'Guest left', expected_item_ids: [1] }]]);
+  await page.close();
+  console.log('PASS staff tablet: cancel dialog, remove one released item, reprice bill, clear remainder');
+}
+
 async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offline = false) {
   const page = await pageFor(browser, { width: 390, height: 844 });
   let bill = pendingBill;
@@ -721,6 +778,8 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offl
   const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH });
   try {
     if (process.env.COUNTER_ONLY === '1') {
+      await verifyStaffUnpaidRemoval(browser);
+      await verifyReceiptFilters(browser);
       await verifyCounterCheckout(browser);
       await verifyCounterCheckout(browser, true);
       return;
@@ -742,6 +801,7 @@ async function verifyStaffTerminalAndNavigation(browser, loseReply = false, offl
     }
     await verifyPendingCustomerOrder(browser);
     await verifyMobileCartPage(browser);
+    await verifyStaffUnpaidRemoval(browser);
     await verifyReceiptFilters(browser);
     await verifyFreshCustomerCheckout(browser);
     await verifyCounterCheckout(browser);

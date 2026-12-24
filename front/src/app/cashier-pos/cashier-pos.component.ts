@@ -11,6 +11,7 @@ import {
   GuestQueueEntry,
   LunchMode,
   Order,
+  OrderItem,
   Product,
   ProductQuestion,
   TablePaymentStatus,
@@ -20,6 +21,7 @@ import {
 import { tableMenuUrl } from '../shared/host-portal.util';
 import { TableQrPrintComponent } from '../shared/table-qr-print.component';
 import { StaffLayoutService } from '../services/staff-layout.service';
+import { PermissionService } from '../services/permission.service';
 import { SidebarComponent } from '../shared/sidebar.component';
 import { StaffPosToolbarComponent } from '../shared/staff-pos-toolbar.component';
 import { isMenuPriceChanged, MenuPriceBoundaryRefresh } from '../shared/scheduled-menu-price.util';
@@ -773,6 +775,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       <button type="button" class="btn btn-secondary btn-sm" (click)="focusLiveBillForItems()">Add items</button>
                       <button type="button" class="btn btn-primary btn-sm" (click)="focusLiveBillForSettlement()">Pay now</button>
                     </div>
+                    @if (canRemoveUnpaid()) {
+                      <button type="button" class="unpaid-remove" (click)="reviewRemoval(liveBill)" [disabled]="tableActionBusy()">Clear unpaid order</button>
+                    }
                     <div class="line-list line-list--readonly line-list--live-bill">
                       @for (item of liveBill.items; track $index) {
                         <div class="line-row line-row--readonly">
@@ -785,7 +790,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                               <small class="line-customization">{{ item.notes }}</small>
                             }
                           </div>
-                          <strong class="line-total">{{ formatPrice((item.price_cents || 0) * (item.quantity || 0)) }}</strong>
+                          <div class="unpaid-line-end">
+                            <strong class="line-total">{{ formatPrice((item.price_cents || 0) * (item.quantity || 0)) }}</strong>
+                            @if (canRemoveUnpaid() && item.id) {
+                              <button type="button" class="unpaid-remove" (click)="reviewRemoval(liveBill, item)" [disabled]="tableActionBusy()">Remove</button>
+                            }
+                          </div>
                         </div>
                       }
                     </div>
@@ -1406,6 +1416,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                               </div>
                             </div>
                           }
+                          @if (canRemoveUnpaid()) {
+                            <button type="button" class="unpaid-remove" (click)="reviewRemoval(liveBill)" [disabled]="tableActionBusy()">Clear unpaid order</button>
+                          }
                           <div class="pos-service-cart-lines pos-service-cart-lines--readonly">
                             @for (item of liveBill.items; track $index) {
                               <article class="pos-service-cart-line">
@@ -1417,7 +1430,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                                     <small>{{ item.notes }}</small>
                                   }
                                 </div>
-                                <span>{{ formatPrice((item.price_cents || 0) * (item.quantity || 0)) }}</span>
+                                <div class="unpaid-line-end">
+                                  <span>{{ formatPrice((item.price_cents || 0) * (item.quantity || 0)) }}</span>
+                                  @if (canRemoveUnpaid() && item.id) {
+                                    <button type="button" class="unpaid-remove" (click)="reviewRemoval(liveBill, item)" [disabled]="tableActionBusy()">Remove</button>
+                                  }
+                                </div>
                               </article>
                             }
                           </div>
@@ -1736,6 +1754,28 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
           }
         }
 
+        @if (removal(); as target) {
+          <div class="modal-backdrop"></div>
+          <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="remove-unpaid-title">
+            <p class="pos-service-eyebrow">{{ target.order.table_name }} · Bill #{{ target.order.id }}</p>
+            <h2 id="remove-unpaid-title">{{ target.item ? 'Remove item?' : 'Clear unpaid order?' }}</h2>
+            @if (target.item; as line) {
+              <strong>{{ line.quantity }} × {{ line.product_name }} · {{ formatPrice(line.quantity * line.price_cents) }}</strong>
+              @if (line.customization_summary) { <span>{{ line.customization_summary }}</span> }
+            } @else {
+              <strong>All items · {{ formatPrice(target.order.total_cents || 0) }}</strong>
+            }
+            <p>Confirm no payment was taken. If a ticket has printed, tell the kitchen.</p>
+            <input class="form-input" aria-label="Removal reason" placeholder="Reason, e.g. Guest changed order"
+              maxlength="500" [(ngModel)]="removalReason" [disabled]="removing()" />
+            <div class="modal-actions-buttons">
+              <button class="btn btn-secondary" type="button" (click)="removal.set(null)" [disabled]="removing()">Cancel</button>
+              <button class="btn btn-primary" type="button" (click)="confirmRemoval()" [disabled]="removing() || removalReason.trim().length < 3">
+                {{ removing() ? 'Saving…' : target.item ? 'Remove item' : 'Clear unpaid order' }}
+              </button>
+            </div>
+          </section>
+        }
         @if (pendingClearTable(); as tableToClear) {
           <div class="modal-backdrop" (click)="cancelClearTable()"></div>
           <section
@@ -5602,6 +5642,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       }
     }
 
+    .unpaid-line-end { display: grid; justify-items: end; }
+    .unpaid-remove {
+      color: #b42318; background: transparent; font-weight: 600; border: 0;
+      min-height: 40px; padding: 0 0.5rem; cursor: pointer;
+    }
+    .unpaid-remove:hover { background: #fff1ef; border-radius: 8px; }
     .modal-backdrop {
       position: fixed;
       inset: 0;
@@ -6220,6 +6266,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 })
 export class CashierPosComponent {
   private api = inject(ApiService);
+  private permissions = inject(PermissionService);
+  canRemoveUnpaid = computed(() => this.permissions.hasPermission(this.api.getCurrentUser(), 'order:remove_item'));
+  removal = signal<{ order: Order; item?: OrderItem } | null>(null);
+  removing = signal(false);
+  removalReason = '';
   private readonly checkoutTranslation = inject(TranslateService);
   staffLayout = inject(StaffLayoutService);
   private route = inject(ActivatedRoute);
@@ -7071,7 +7122,7 @@ export class CashierPosComponent {
       takeUntilDestroyed(this.destroyRef),
     ).subscribe(() => void this.refreshDraftPrices());
     this.api.orderUpdates$.pipe(
-      filter(event => event.type === 'payment_requested'),
+      filter(event => ['payment_requested', 'item_removed', 'order_cancelled'].includes(event.type)),
       auditTime(200),
       takeUntilDestroyed(this.destroyRef),
     ).subscribe(() => void this.refreshPosData({
@@ -7105,6 +7156,10 @@ export class CashierPosComponent {
 
   @HostListener('document:keydown', ['$event'])
   handleCashierShortcut(event: KeyboardEvent): void {
+    if (this.removal()) {
+      if (event.key === 'Escape' && !this.removing()) this.removal.set(null);
+      return;
+    }
     if (event.defaultPrevented) {
       return;
     }
@@ -8879,8 +8934,40 @@ export class CashierPosComponent {
     );
   }
 
+  reviewRemoval(order: Order, item?: OrderItem): void {
+    if (this.tableActionBusy() || !this.canRemoveUnpaid()) return;
+    this.removalReason = '';
+    this.removal.set({ order, item });
+  }
+
+  async confirmRemoval(): Promise<void> {
+    const target = this.removal();
+    const reason = this.removalReason.trim();
+    if (!target || this.removing() || reason.length < 3) return;
+    const { order, item } = target;
+    this.removing.set(true);
+    this.error.set(null);
+    this.notice.set(null);
+    try {
+      const result = await firstValueFrom(item
+        ? this.api.removeOrderItemStaff(order.id, item.id!, reason)
+        : this.api.clearUnpaidOrder(order, reason));
+      if (result.order_cancelled && this.selectedOrderId() === order.id) {
+        this.selectedOrderId.set(null);
+        this.syncSelectionToQuery(order.table_id ?? null, null);
+      }
+      this.notice.set(result.order_cancelled ? 'Unpaid order cleared.' : 'Item removed. Bill updated.');
+    } catch (err) {
+      this.error.set(this.getErrorMessage(err, 'Check your connection and refresh the bill to verify the change.'));
+    } finally {
+      await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+      this.removal.set(null);
+      this.removing.set(false);
+    }
+  }
+
   tableActionBusy(): boolean {
-    return this.pendingTableId() != null || this.processingCheckout() || !!this.pendingClearTable();
+    return this.pendingTableId() != null || this.processingCheckout() || !!this.pendingClearTable() || !!this.removal();
   }
 
   hasUnsentTableCart(table: CanvasTable): boolean {

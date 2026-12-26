@@ -170,7 +170,7 @@ class TestLunchOrders(PgClientTestCase):
         assert staff[0]["effective_price_cents"] == 200
         assert staff[0]["price_cents"] == 280
 
-    def test_lunch_menu_catalog_and_checkout(self):
+    def _use_morinaga_menu(self):
         def active(tenant, _now):
             return lunch.lunch_menu_active(tenant.model_copy(update={
                 "id": 3, "name": "Morinaga Ramen Izakaya", "is_demo": False,
@@ -181,6 +181,31 @@ class TestLunchOrders(PgClientTestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_aburi_chashu_lunch_qr_and_staff(self):
+        self._use_morinaga_menu()
+        dish = self.session.get(models.Product, self.product_id)
+        dish.name, dish.category, dish.subcategory = "Aburi Chashu (Seared)", "Izakaya Menu", None
+        dish.price_cents = 800
+        self.session.add(models.Product(tenant_id=self.tenant_id, name="A16 Aburi (Seared) Chashu (5 Slices)",
+                                        category="Quick Bites", price_cents=800))
+        self.session.commit()
+        qr = self.client.get(self.menu_url, params={"qr_access": self.qr_access}).json()["products"]
+        public = self.client.get(f"/public/tenants/{self.tenant_id}/menu").json()["categories"]
+        for rows in (qr, [p for group in public for p in group["products"]]):
+            assert [(p["id"], p["category"], p["price_cents"]) for p in rows] == [
+                (self.product_id, "Izakaya Menu", 800)
+            ]
+        staff = self.client.get("/products", headers=self.headers).json()
+        assert [p["id"] for p in staff if p["ordering_category"] == "Izakaya Menu"] == [self.product_id]
+        for is_staff in (False, True):
+            response = self._submit(800, staff=is_staff)
+            assert response.status_code == 200, response.text
+        self.now += timedelta(seconds=1)
+        dinner = self.client.get(self.menu_url, params={"qr_access": self.qr_access}).json()["products"]
+        assert sorted(p["category"] for p in dinner) == ["Izakaya Menu", "Quick Bites"]
+
+    def test_lunch_menu_catalog_and_checkout(self):
+        self._use_morinaga_menu()
         hidden = self.session.get(models.Product, self.product_id)
         hidden.category, hidden.name = "Izakaya Menu", "D5 Sausages"
         chicken = models.Product(tenant_id=self.tenant_id, name="C1 Chicken",

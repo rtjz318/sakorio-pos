@@ -65,9 +65,11 @@ def lunch_category(category: str | None, name: str | None) -> str | None:
     section = (category or "").strip().casefold()
     if section in {"ramen", "dry noodle menu", "dry ramen", "drinks"}:
         return category
-    code = (name or "").strip().partition(" ")[0].upper()
-    if ((section == "izakaya menu" and code in _IZAKAYA_CODES)
-            or (section == "deep fried menu" and code in {"C1", "C3"})):
+    dish = (name or "").strip()
+    code = dish.partition(" ")[0].upper()
+    if section == "izakaya menu" and (code in _IZAKAYA_CODES or dish.casefold() == "aburi chashu (seared)"):
+        return "Izakaya Menu"
+    if section == "deep fried menu" and code in {"C1", "C3"}:
         return "Izakaya Menu"
     return None
 

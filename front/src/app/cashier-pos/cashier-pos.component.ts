@@ -1345,7 +1345,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             }
                           </span>
                         </label>
-                        <button type="button" class="btn btn-secondary" [disabled]="!canAddSelectedProduct()"
+                        <button type="button" class="btn open-item-button" [disabled]="!canAddSelectedProduct()"
                           (click)="openItemName = ''; openItemPrice = ''; openItemDialog.showModal()">
                           <span aria-hidden="true">＋</span> Open Item
                         </button>
@@ -2466,6 +2466,13 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       gap: .55rem;
     }
     .pos-item-tools button { min-height: 2.85rem; white-space: nowrap; }
+    .open-item-button {
+      background: #c44b00;
+      color: white;
+      font-weight: 700;
+    }
+    .open-item-button:hover:not(:disabled),
+    .open-item-button:active:not(:disabled) { background: #a83e00; }
     .open-item-dialog {
       margin: auto;
       padding: 1.3rem;

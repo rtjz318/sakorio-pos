@@ -97,11 +97,17 @@ class TestPaidFirstOrders(PgClientTestCase):
             "payment_method": "cash", "expected_total_cents": total,
         }, headers=self.headers)
 
-    def test_staff_open_item_uses_default_gst_and_service_and_prints_once(self):
+    def test_staff_open_item_lunch_checkout(self):
+        self._check_staff_open_item_checkout(lunch=True)
+
+    def test_staff_open_item_dinner_checkout(self):
+        self._check_staff_open_item_checkout(lunch=False)
+
+    def _check_staff_open_item_checkout(self, *, lunch):
         from app.printing_service import EPSON_STATION, XPRINTER_STATION
         tenant = self.session.get(models.Tenant, self.session.get(models.Table, self.table_id).tenant_id)
         self.enterContext(patch("app.printing_service.MORINAGA_TENANT_ID", tenant.id))
-        self.enterContext(patch.object(main, "lunch_menu_active", return_value=True))
+        self.enterContext(patch.object(main, "lunch_menu_active", return_value=lunch))
         tenant.name = "Morinaga Ramen Izakaya"
         tenant.prices_include_tax, tenant.service_charge_percent = False, 10
         gst = models.Tax(tenant_id=tenant.id, name="GST", rate_percent=9, valid_from=datetime(2025, 1, 1).date())
@@ -128,11 +134,11 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert self._take_cash(oid, 1894).status_code >= 400
         jobs = self._all_print_jobs(oid)
         assert len(jobs) == 3
-        assert {j.payload["station_name"] for j in jobs} == {"FRIED FOOD", "Customer Copy", "Restaurant Copy"}
+        assert {j.payload["station_name"] for j in jobs} == {XPRINTER_STATION, "Customer Copy", "Restaurant Copy"}
         for job in jobs:
             assert job.payload["items"][0]["name"] == "Daily special"
             if job.job_type == "kitchen_receipt":
-                assert job.kitchen_station_id == epson.id
+                assert job.kitchen_station_id == xp.id
             else:
                 assert [job.payload[k] for k in ("subtotal_cents", "service_charge_cents", "tax_cents", "total_cents")] == [1580, 158, 156, 1894]
         assert len(self.session.exec(select(models.Product).where(models.Product.tenant_id == tenant.id)).all()) == 1
@@ -589,15 +595,17 @@ class TestPaidFirstOrders(PgClientTestCase):
         drink.kitchen_station_id = None
         dry.kitchen_station_id = old_epson.id
         self.session.commit()
+        lines = [{"product_id": p.id, "quantity": qty}
+                 for p, qty in [(drink, 2), (ramen, 1), (dry, 1), (food, 1)]]
+        lines.append({"source": "open_item", "name": "Special", "quantity": 1, "price_cents": 500})
         result = self.client.post("/orders/staff", headers=self.headers, json={
-            "table_id": self.table_id, "items": [{"product_id": p.id, "quantity": qty}
-                for p, qty in [(drink, 2), (ramen, 1), (dry, 1), (food, 1)]],
+            "table_id": self.table_id, "items": lines,
         })
         order_id = result.json()["order_id"]
         assert self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers, json={
-            "payment_method": "card_terminal", "expected_total_cents": 5280,
+            "payment_method": "card_terminal", "expected_total_cents": 5780,
         }).status_code == 200
-        for index, expected in [(0, [[("C1", 1)], [("Tea", 2)]]), (1, [[("QA ramen", 1), ("T4", 1)]]),
+        for index, expected in [(0, [[("C1", 1)], [("Tea", 2)]]), (1, [[("QA ramen", 1), ("T4", 1), ("Special", 1)]]),
                                 (0, []), (1, ["Restaurant Copy", "Customer Copy"]), (1, []), (0, [])]:
             jobs = self.client.post(lease, headers=auth[index]).json()
             if expected and isinstance(expected[0], list):

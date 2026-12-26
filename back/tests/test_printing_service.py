@@ -92,6 +92,35 @@ def test_morinaga_epson_groups_food_and_drinks_per_submission():
                for job in jobs)
 
 
+def test_morinaga_open_items_share_xprinter_slip_with_ramen_not_epson():
+    tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False)
+    stations = [models.KitchenStation(id=i, tenant_id=3, name=name)
+                for i, name in [(10, EPSON_STATION), (20, XPRINTER_STATION)]]
+    products = [models.Product(id=i, tenant_id=3, name=name, category=category, price_cents=500)
+                for i, name, category in [(1, "Tea", "Drinks"), (2, "Chicken", "Deep Fried Menu"),
+                                          (3, "Mazesoba", "Dry Ramen")]]
+    special = {"product_id": None, "name": "Special drink", "quantity": 2}
+
+    def send(stations, lines):
+        return enqueue_kitchen_receipts(
+            _Session(stations, products), tenant=tenant, table=models.Table(id=7, tenant_id=3, name="C10"),
+            order=models.Order(id=55, tenant_id=3, table_id=7), lines=lines,
+        )
+
+    menu = [{"name": p.name, "product_id": p.id, "quantity": 1} for p in products]
+    jobs = send(stations, [*menu, special])
+    assert len(jobs) == 3
+    assert {(j.kitchen_station_id, j.payload["station_name"]): [
+        (i["name"], i["quantity"]) for i in j.payload["items"]
+    ] for j in jobs} == {
+        (10, "DRINKS"): [("Tea", 1)],
+        (10, "FRIED FOOD"): [("Chicken", 1)],
+        (20, XPRINTER_STATION): [("Mazesoba", 1), ("Special drink", 2)],
+    }
+    standalone, = send(stations[1:], [special])
+    assert standalone.kitchen_station_id == 20
+
+
 def test_morinaga_groups_only_new_lines_and_keeps_distinct_bowl_instructions():
     tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False)
     order = models.Order(id=55, tenant_id=3, table_id=7)

@@ -201,13 +201,16 @@ def enqueue_kitchen_receipts(
     grouped: dict[tuple[int | None, str, str], list[dict]] = defaultdict(list)
     for line in lines:
         product = product_by_id.get(line.get("product_id"))
+        # Staff Open Items have an explicit null product ID, regardless of name or service.
+        # Keep them on the Xprinter even if the Epson station is being reconfigured.
+        open_item = "product_id" in line and line["product_id"] is None
+        if (open_item and XPRINTER_STATION in lanes) or (split and product and product.id in noodles):
+            grouped[(lanes[XPRINTER_STATION].id, XPRINTER_STATION, "kitchen")].append(line)
+            continue
         if split:
             # Separate cuts on the same Epson agent, not a new bar station.
-            if product and product.id in noodles:
-                grouped[(lanes[XPRINTER_STATION].id, XPRINTER_STATION, "kitchen")].append(line)
-            else:
-                label = "DRINKS" if product_uses_bar_route(product) else "FRIED FOOD"
-                grouped[(lanes[EPSON_STATION].id, label, "kitchen")].append(line)
+            label = "DRINKS" if product_uses_bar_route(product) else "FRIED FOOD"
+            grouped[(lanes[EPSON_STATION].id, label, "kitchen")].append(line)
             continue
         station_id, station_name, route = resolve_order_item_kds(product, tenant, station_by_id)
         if (ramen and product and product.id in noodles and route == "kitchen"

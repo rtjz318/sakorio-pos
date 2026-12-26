@@ -177,11 +177,21 @@ async function main(){
    }
    const expected=[...new Set(v.basket)].map(k=>[menus[k][0],[...v.basket].filter(z=>z===k).length]);
    assert.deepEqual(due.items.sort(),expected.slice().sort());
-   for(let i=0;i<2;i++){
-    const items=expected.filter(([name])=>Number(!/^(R3|T2|M1) /.test(name))===i);
-    const slips=tickets.filter(j=>j.lane===i&&j!==due);
+   const groups=[
+    [0,'P2 Xprinter - Ramen & Dry Ramen','RULXTMYZEBN'],
+    [1,'FRIED FOOD','CKDG'],
+    [1,'DRINKS','AHSP'],
+   ];
+   const prepSlips=tickets.filter(j=>j!==due);
+   assert.equal(prepSlips.length,groups.filter(([, ,keys])=>[...v.basket].some(k=>keys.includes(k))).length);
+   for(const [lane,station,keys] of groups){
+    const items=expected.filter(([name])=>[...keys].some(k=>menus[k][0]===name));
+    const slips=prepSlips.filter(j=>j.lane===lane&&j.station===station);
     assert.equal(slips.length,Number(items.length>0));
-    if(items.length)assert.deepEqual(slips[0].items.sort(),items.sort());
+    if(items.length){
+     assert.equal(slips[0].kind,'KITCHEN');
+     assert.deepEqual(slips[0].items.sort(),items.sort());
+    }
    }
   }
   assert.equal(events.length,n);assert.equal(new Set(events).size,n);

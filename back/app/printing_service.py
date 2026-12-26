@@ -9,7 +9,7 @@ from uuid import uuid4
 from sqlmodel import Session, select
 
 from . import models
-from .kitchen_stations_util import resolve_order_item_kds
+from .kitchen_stations_util import product_uses_bar_route, resolve_order_item_kds
 from .order_pricing import calculate_order_totals
 
 
@@ -201,11 +201,16 @@ def enqueue_kitchen_receipts(
     grouped: dict[tuple[int | None, str, str], list[dict]] = defaultdict(list)
     for line in lines:
         product = product_by_id.get(line.get("product_id"))
-        station_id, station_name, route = resolve_order_item_kds(product, tenant, station_by_id)
         if split:
-            target = lanes[XPRINTER_STATION if product and product.id in noodles else EPSON_STATION]
-            station_id, station_name, route = target.id, target.name, "kitchen"
-        elif (ramen and product and product.id in noodles and route == "kitchen"
+            # Separate cuts on the same Epson agent, not a new bar station.
+            if product and product.id in noodles:
+                grouped[(lanes[XPRINTER_STATION].id, XPRINTER_STATION, "kitchen")].append(line)
+            else:
+                label = "DRINKS" if product_uses_bar_route(product) else "FRIED FOOD"
+                grouped[(lanes[EPSON_STATION].id, label, "kitchen")].append(line)
+            continue
+        station_id, station_name, route = resolve_order_item_kds(product, tenant, station_by_id)
+        if (ramen and product and product.id in noodles and route == "kitchen"
                 and (station_id is None or (station_name or "").strip().casefold() == "kitchen")):
             station_id, station_name = ramen.id, ramen.name
         label = station_name or ("Bar" if route == "bar" else "Kitchen")
@@ -215,7 +220,10 @@ def enqueue_kitchen_receipts(
     created_at = datetime.now(timezone.utc)
     jobs: list[models.PrintJob] = []
     sequence = 0
-    for (station_id, station_name, route), station_lines in grouped.items():
+    # Keep food ahead of drinks even when the guest selected drinks first.
+    groups = sorted(grouped, key=lambda key: key[1] == "DRINKS") if split else grouped
+    for station_id, station_name, route in groups:
+        station_lines = grouped[(station_id, station_name, route)]
         for items in _prep_slips(station_lines, grouped=is_morinaga(tenant)):
             sequence += 1
             job = models.PrintJob(

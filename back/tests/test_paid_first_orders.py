@@ -528,19 +528,20 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.session.commit()
         result = self.client.post("/orders/staff", headers=self.headers, json={
             "table_id": self.table_id, "items": [{"product_id": p.id, "quantity": qty}
-                for p, qty in [(ramen, 1), (dry, 1), (food, 1), (drink, 2)]],
+                for p, qty in [(drink, 2), (ramen, 1), (dry, 1), (food, 1)]],
         })
         order_id = result.json()["order_id"]
         assert self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers, json={
             "payment_method": "card_terminal", "expected_total_cents": 5280,
         }).status_code == 200
-        for index, expected in [(0, [("C1", 1), ("Tea", 2)]), (1, [("QA ramen", 1), ("T4", 1)]),
+        for index, expected in [(0, [[("C1", 1)], [("Tea", 2)]]), (1, [[("QA ramen", 1), ("T4", 1)]]),
                                 (0, []), (1, ["Restaurant Copy", "Customer Copy"]), (1, []), (0, [])]:
             jobs = self.client.post(lease, headers=auth[index]).json()
-            if expected and isinstance(expected[0], tuple):
-                slip, = jobs
-                assert slip["job_type"] == "kitchen_receipt"
-                assert [(i["name"], i["quantity"]) for i in slip["payload"]["items"]] == expected
+            if expected and isinstance(expected[0], list):
+                assert all(j["job_type"] == "kitchen_receipt" for j in jobs)
+                assert [[(i["name"], i["quantity"]) for i in j["payload"]["items"]] for j in jobs] == expected
+                if index == 0:
+                    assert [j["payload"]["station_name"] for j in jobs] == ["FRIED FOOD", "DRINKS"]
             else:
                 assert [j["payload"]["station_name"] for j in jobs] == expected
             for job in jobs:
@@ -562,8 +563,12 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert self.client.post(f"/printer-agent/jobs/{xp['id']}/complete", headers=auth[1],
                                 json={"lease_token": xp["lease_token"]}).status_code == 200
         assert self.client.post(lease, headers=auth[1]).json() == []
-        epson, = self.client.post(lease, headers=auth[0]).json()
-        assert [i["name"] for i in epson["payload"]["items"]] == ["C1", "Tea"]
+        fried, epson = self.client.post(lease, headers=auth[0]).json()
+        assert [i["name"] for i in fried["payload"]["items"]] == ["C1"]
+        assert [i["name"] for i in epson["payload"]["items"]] == ["Tea"]
+        assert self.client.post(f"/printer-agent/jobs/{fried['id']}/complete", headers=auth[0],
+                                json={"lease_token": fried["lease_token"]}).status_code == 200
+        assert self.client.post(lease, headers=auth[1]).json() == []
         assert self.client.post(f"/printer-agent/jobs/{epson['id']}/fail", headers=auth[0],
                                 json={"lease_token": epson["lease_token"], "error": "Broken pipe"}).status_code == 200
         failed = self.session.get(models.PrintJob, epson["id"], populate_existing=True)

@@ -2,7 +2,9 @@ from datetime import datetime, timezone
 
 from app import models
 from app.printing_service import (
+    EPSON_STATION,
     MAX_RECEIPT_ITEMS,
+    XPRINTER_STATION,
     enqueue_customer_receipt,
     enqueue_kitchen_receipts,
     validate_receipt_payload,
@@ -55,6 +57,39 @@ def test_morinaga_noodle_lane_preserves_other_products_custom_stations_and_tenan
         assert {j.payload["items"][0]["name"]: j.kitchen_station_id for j in jobs} == {
             "R9": expected, "T4": 30, "C1": 10,
         }
+
+
+def test_morinaga_epson_groups_food_and_drinks_per_submission():
+    tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False)
+    table = models.Table(id=7, tenant_id=3, name="C10")
+    order = models.Order(id=55, tenant_id=3, table_id=7)
+    stations = [models.KitchenStation(id=i, tenant_id=3, name=name)
+                for i, name in [(10, EPSON_STATION), (20, XPRINTER_STATION)]]
+    products = [models.Product(id=i, tenant_id=3, name=name, category=category,
+                               price_cents=1000, kitchen_station_id=10)
+                for i, name, category in [(1, "Coca-Cola", "Drinks"), (2, "C1 Chicken", "Deep Fried Menu"),
+                                          (3, "Plum Wine", "Drinks"), (4, "D1 Fries", "Izakaya Menu")]]
+    def send(*lines):
+        return enqueue_kitchen_receipts(_Session(stations, products), tenant=tenant, table=table,
+                                        order=order, lines=list(lines))
+
+    coke, chicken, wine, fries = [{"name": p.name, "product_id": p.id, "quantity": 1} for p in products]
+    wine.update(quantity=2, customization="Serving: Soda")
+    food, drinks = send(coke, chicken, wine, fries)
+    assert [j.payload["station_name"] for j in (food, drinks)] == ["FRIED FOOD", "DRINKS"]
+    assert [i["name"] for i in food.payload["items"]] == ["C1 Chicken", "D1 Fries"]
+    assert [i["name"] for i in drinks.payload["items"]] == ["Coca-Cola", "Plum Wine"]
+    assert drinks.payload["items"][1]["quantity"] == 2
+    assert drinks.payload["items"][1]["customization"] == "Serving: Soda"
+    extra_drink, = send(wine)
+    extra_food, = send(fries)
+    assert extra_drink.payload["items"] == drinks.payload["items"][1:]
+    assert extra_food.payload["items"] == food.payload["items"][1:]
+    jobs = [food, drinks, extra_drink, extra_food]
+    assert len({job.dedupe_key for job in jobs}) == 4
+    assert all(job.kitchen_station_id == 10 and job.job_type == "kitchen_receipt"
+               and job.payload["table_name"] == "C10" and job.payload["order_number"] == "#3-55"
+               for job in jobs)
 
 
 def test_morinaga_groups_only_new_lines_and_keeps_distinct_bowl_instructions():

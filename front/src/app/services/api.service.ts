@@ -1707,7 +1707,7 @@ export interface OrderCreate {
 
 export interface StaffOrderCreate {
   table_id: number;
-  items: OrderItemCreate[];
+  items: (OrderItemCreate | { source: 'open_item'; name: string; price_cents: number; quantity: number; notes?: string })[];
   notes?: string;
   customer_name?: string;
   latitude?: number | null;
@@ -1766,7 +1766,7 @@ export interface SalesReport {
     share_of_collected_sales_pct?: number;
     order_count: number;
   }[];
-  by_product: { product_id: number; product_name: string; category?: string; quantity: number; revenue_cents: number; cost_cents?: number; profit_cents?: number }[];
+  by_product: { product_id: number | null; product_name: string; category?: string; quantity: number; revenue_cents: number; cost_cents?: number; profit_cents?: number }[];
   by_category: { category: string; quantity: number; revenue_cents: number; cost_cents?: number; profit_cents?: number }[];
   by_table: { table_name: string; revenue_cents: number; cost_cents?: number; profit_cents?: number; order_count: number }[];
   by_waiter: {

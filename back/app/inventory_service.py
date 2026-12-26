@@ -193,6 +193,8 @@ def deduct_inventory_for_order(
     all_transactions = []
     
     for order_item in order.items if items is None else items:
+        if order_item.product_id is None:
+            continue
         # Get recipe for this product
         recipe_items = get_recipe_for_product(
             session, order_item.product_id, tenant.id

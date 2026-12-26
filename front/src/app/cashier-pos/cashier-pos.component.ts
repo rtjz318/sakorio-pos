@@ -14,6 +14,7 @@ import {
   OrderItem,
   Product,
   ProductQuestion,
+  StaffOrderCreate,
   TablePaymentStatus,
   TenantProduct,
   TenantSettings,
@@ -37,7 +38,7 @@ import {
 
 type PosCheckoutMode = 'cash' | 'card_terminal' | 'hitpay';
 type PosSettlementMode = 'cash' | 'card_terminal' | 'hitpay';
-type PosProductSource = 'tenant_product' | 'product';
+type PosProductSource = 'tenant_product' | 'product' | 'open_item';
 
 interface PosSellableProduct {
   id: number;
@@ -1323,6 +1324,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   <div class="pos-service-workspace" [class.pos-service-workspace--cart]="posDrawerView() === 'cart'">
                     <div class="pos-service-menu-pane">
                       <div class="pos-service-toolbar">
+                        <div class="pos-item-tools">
                         <label class="pos-service-search">
                           <span>Search menu</span>
                           <span style="display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.45rem; align-items: center;">
@@ -1343,6 +1345,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             }
                           </span>
                         </label>
+                        <button type="button" class="btn btn-secondary" [disabled]="!canAddSelectedProduct()"
+                          (click)="openItemName = ''; openItemPrice = ''; openItemDialog.showModal()">
+                          <span aria-hidden="true">＋</span> Open Item
+                        </button>
+                        </div>
                         <div class="pos-service-categories" role="region" aria-label="Scrollable menu categories" tabindex="0">
                           <button type="button" [class.active]="!selectedCategory()" (click)="selectedCategory.set('')">
                             All <span>{{ activeProducts().length }}</span>
@@ -1754,6 +1761,30 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
           }
         }
 
+        <dialog #openItemDialog class="open-item-dialog" aria-labelledby="open-item-title">
+          <form (ngSubmit)="addOpenItem(openItemDialog)">
+            <div>
+              <p class="pos-service-eyebrow">Table {{ effectiveCheckoutTable()?.name }}</p>
+              <h2 id="open-item-title">Open Item</h2>
+            </div>
+            <label>Menu Item
+              <input class="form-input" name="itemName" [(ngModel)]="openItemName" required
+                maxlength="80" autocomplete="off" autofocus placeholder="Item name" />
+            </label>
+            <label>Price
+              <input class="form-input" name="itemPrice" [(ngModel)]="openItemPrice" required
+                inputmode="decimal" autocomplete="off" placeholder="0.00" />
+            </label>
+            @if (openItemPrice && !openItemCents()) {
+              <small role="alert">Enter a price from 0.01 to 9,999.99 with up to two decimal places.</small>
+            }
+            <div class="modal-actions-buttons">
+              <button type="button" class="btn btn-secondary" (click)="openItemDialog.close()">Cancel</button>
+              <button type="submit" class="btn btn-primary"
+                [disabled]="!openItemName.trim() || !openItemCents() || !canAddSelectedProduct()">Add to cart</button>
+            </div>
+          </form>
+        </dialog>
         @if (removal(); as target) {
           <div class="modal-backdrop"></div>
           <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="remove-unpaid-title">
@@ -2427,6 +2458,30 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       padding-bottom: 0.75rem;
       background: color-mix(in srgb, var(--color-bg) 76%, white);
     }
+
+    .pos-item-tools {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: end;
+      gap: .55rem;
+    }
+    .pos-item-tools button { min-height: 2.85rem; white-space: nowrap; }
+    .open-item-dialog {
+      margin: auto;
+      padding: 1.3rem;
+      width: min(25rem, calc(100vw - 2rem));
+      box-sizing: border-box;
+      border: 0;
+      border-radius: var(--radius-xl);
+      background: var(--color-surface);
+      color: var(--color-text);
+    }
+    .open-item-dialog::backdrop { background: rgba(15, 23, 42, .45); }
+    .open-item-dialog form { display: grid; gap: 1rem; }
+    .open-item-dialog label { display: grid; gap: .35rem; font-weight: 700; }
+    .open-item-dialog input { min-height: 3rem; font-size: 1rem; width: 100%; }
+    .open-item-dialog small { color: #ae3125; }
+    .open-item-dialog button { min-height: 2.8rem; }
 
     .pos-service-search {
       display: grid;
@@ -6380,6 +6435,8 @@ export class CashierPosComponent {
   productQuestionAnswers = signal<Record<string, string | number | string[]>>({});
 
   productSearch = signal('');
+  openItemName = '';
+  openItemPrice = '';
   selectedCategory = signal('');
   quickProductDraft: QuickProductDraft = {
     name: '',
@@ -7156,6 +7213,7 @@ export class CashierPosComponent {
 
   @HostListener('document:keydown', ['$event'])
   handleCashierShortcut(event: KeyboardEvent): void {
+    if (event.target instanceof Element && event.target.closest('.open-item-dialog')) return;
     if (this.removal()) {
       if (event.key === 'Escape' && !this.removing()) this.removal.set(null);
       return;
@@ -8032,6 +8090,33 @@ export class CashierPosComponent {
     return 'Open bill';
   }
 
+  openItemCents(): number {
+    const raw = this.openItemPrice.trim();
+    return /^(?:\d{1,4}(?:\.\d{0,2})?|\.\d{1,2})$/.test(raw) ? Math.round(Number(raw) * 100) : 0;
+  }
+
+  addOpenItem(dialog: HTMLDialogElement): void {
+    const name = this.openItemName.trim();
+    const priceCents = this.openItemCents();
+    if (!name || !priceCents || !this.canAddSelectedProduct()) return;
+    this.addProductToCart({
+      id: 0, source: 'open_item', name, priceCents, isActive: true,
+      category: null, description: null, ingredients: null, imageFilename: null, imageUrl: null,
+    });
+    dialog.close();
+  }
+
+  private staffCartItems(): StaffOrderCreate['items'] {
+    return this.cartLines().map(line => line.source === 'open_item' ? {
+      source: 'open_item' as const, name: line.name, price_cents: line.priceCents, quantity: line.quantity,
+      notes: line.notes?.trim() || undefined,
+    } : {
+      product_id: line.productId, quantity: line.quantity, source: line.source,
+      expected_base_price_cents: line.expectedBasePriceCents,
+      notes: line.notes?.trim() || undefined, customization_answers: line.customizationAnswers,
+    });
+  }
+
   addProduct(product: PosSellableProduct): void {
     this.lastCheckoutOutcome.set(null);
     if (this.hasProductQuestions(product)) {
@@ -8473,14 +8558,7 @@ export class CashierPosComponent {
       if (hasCartLines) {
         const handoffPrefill = this.activeHandoffPrefill();
         const payload = {
-          items: this.cartLines().map((line) => ({
-            product_id: line.productId,
-            quantity: line.quantity,
-            source: line.source,
-            expected_base_price_cents: line.expectedBasePriceCents,
-            notes: line.notes?.trim() || undefined,
-            customization_answers: line.customizationAnswers,
-          })),
+          items: this.staffCartItems(),
           customer_name: handoffPrefill?.guestName?.trim() || undefined,
           notes: handoffPrefill?.note?.trim() || undefined,
         };
@@ -8654,14 +8732,7 @@ export class CashierPosComponent {
       await this.ensureTableReady(table);
       const handoffPrefill = this.activeHandoffPrefill();
       const payload = {
-        items: this.cartLines().map((line) => ({
-          product_id: line.productId,
-          quantity: line.quantity,
-          source: line.source,
-          expected_base_price_cents: line.expectedBasePriceCents,
-          notes: line.notes?.trim() || undefined,
-          customization_answers: line.customizationAnswers,
-        })),
+        items: this.staffCartItems(),
         customer_name: handoffPrefill?.guestName?.trim() || undefined,
         notes: handoffPrefill?.note?.trim() || undefined,
       };
@@ -8725,6 +8796,7 @@ export class CashierPosComponent {
   private repriceDraft(lines: PosCartLine[]): PosCartLine[] {
     const menu = this.sellableProducts();
     return lines.map(line => {
+      if (line.source === 'open_item') return line;
       const product = menu.find(p => p.id === line.productId && p.source === line.source);
       return product ? {
         ...line,
@@ -10216,6 +10288,7 @@ export class CashierPosComponent {
     product: PosSellableProduct,
     customizationAnswers?: Record<string, string | number | string[]>,
   ): string {
+    if (product.source === 'open_item') return JSON.stringify(['open_item', product.name, product.priceCents]);
     return `${product.source}:${product.id}:${JSON.stringify(this.normalizeCustomizationAnswers(customizationAnswers))}`;
   }
 

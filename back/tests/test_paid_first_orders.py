@@ -97,6 +97,69 @@ class TestPaidFirstOrders(PgClientTestCase):
             "payment_method": "cash", "expected_total_cents": total,
         }, headers=self.headers)
 
+    def test_staff_open_item_uses_default_gst_and_service_and_prints_once(self):
+        from app.printing_service import EPSON_STATION, XPRINTER_STATION
+        tenant = self.session.get(models.Tenant, self.session.get(models.Table, self.table_id).tenant_id)
+        self.enterContext(patch("app.printing_service.MORINAGA_TENANT_ID", tenant.id))
+        self.enterContext(patch.object(main, "lunch_menu_active", return_value=True))
+        tenant.name = "Morinaga Ramen Izakaya"
+        tenant.prices_include_tax, tenant.service_charge_percent = False, 10
+        gst = models.Tax(tenant_id=tenant.id, name="GST", rate_percent=9, valid_from=datetime(2025, 1, 1).date())
+        epson, xp = [models.KitchenStation(tenant_id=tenant.id, name=n) for n in (EPSON_STATION, XPRINTER_STATION)]
+        self.session.add_all([gst, epson, xp])
+        self.session.flush()
+        tenant.default_tax_id = gst.id
+        self.session.commit()
+        item = {"name": "  Daily special  ", "source": "open_item", "quantity": 1, "price_cents": 1580}
+        result = self.client.post("/orders/staff", headers=self.headers, json={
+            "table_id": self.table_id, "items": [item],
+        })
+        assert result.status_code == 200, result.text
+        oid = result.json()["order_id"]
+        row = self.session.exec(select(models.OrderItem).where(models.OrderItem.order_id == oid)).one()
+        assert row.product_id is None and row.product_name == "Daily special" and row.tax_id == gst.id
+        assert not self._all_print_jobs(oid)
+        assert self._take_cash(oid, 1580).status_code == 409
+        assert not self._all_print_jobs(oid)
+        paid = self.client.put(f"/orders/{oid}/mark-paid", headers=self.headers, json={
+            "payment_method": "card_terminal", "expected_total_cents": 1894,
+        })
+        assert paid.status_code == 200, paid.text
+        assert self._take_cash(oid, 1894).status_code >= 400
+        jobs = self._all_print_jobs(oid)
+        assert len(jobs) == 3
+        assert {j.payload["station_name"] for j in jobs} == {"FRIED FOOD", "Customer Copy", "Restaurant Copy"}
+        for job in jobs:
+            assert job.payload["items"][0]["name"] == "Daily special"
+            if job.job_type == "kitchen_receipt":
+                assert job.kitchen_station_id == epson.id
+            else:
+                assert [job.payload[k] for k in ("subtotal_cents", "service_charge_cents", "tax_cents", "total_cents")] == [1580, 158, 156, 1894]
+        assert len(self.session.exec(select(models.Product).where(models.Product.tenant_id == tenant.id)).all()) == 1
+        assert "Daily special" not in self.client.get(f"/menu/{self.token}", params={"qr_access": self.qr}).text
+
+    def test_open_items_are_staff_only_and_cannot_override_a_catalog_price(self):
+        item = {"source": "open_item", "name": "Special", "quantity": 1, "price_cents": 100}
+        body = {"items": [item], "table_id": self.table_id}
+        assert self.client.post("/orders/staff", json=body).status_code in (401, 403)
+        for line in (item, {**item, "product_id": self.product_id}):
+            result = self.client.post(f"/menu/{self.token}/order", json={"qr_access": self.qr, "items": [line]})
+            assert result.status_code == 422, result.text
+        for invalid in ({"name": "  "}, {"name": "A\nB"}, {"name": "x"*81}, {"price_cents": -1},
+                        {"price_cents": 0}, {"price_cents": 1.5}, {"quantity": 0}, {"product_id": self.product_id}):
+            rejected = self.client.post("/orders/staff", headers=self.headers, json={
+                **body, "items": [{**item, **invalid}],
+            })
+            assert rejected.status_code == 422, rejected.text
+        result = self.client.post("/orders/staff", headers=self.headers, json={
+            **body, "items": [item, {**item, "name": "Second"}, {**item, "price_cents": 150},
+                              {"product_id": self.product_id, "quantity": 1}],
+        })
+        assert result.status_code == 200, result.text
+        oid = result.json()["order_id"]
+        assert self._take_cash(oid, 1630).status_code == 200
+        assert len(self._prep_jobs(oid)) == 4
+
     def test_unavailable_item_rejects_whole_stale_cart_for_guest_and_staff(self):
         product = self.session.get(models.Product, self.product_id)
         available = models.Product(tenant_id=product.tenant_id, name="Still available", price_cents=500)
@@ -852,6 +915,21 @@ class TestPaidFirstOrders(PgClientTestCase):
             self.assertEqual(self._checkout(order_id).json()["checkout_url"], HOSTED_URL)
             create.assert_called_once()
         self.assertEqual(self._all_print_jobs(order_id), [])
+
+    def test_open_item_checkout_beside_unpaid_qr_retries_without_reprinting(self):
+        phone = self._draft()
+        sale = {"table_id": self.table_id, "qr_order_id": phone, "checkout_id": str(uuid4()),
+                "payment_method": "cash", "expected_total_cents": 750,
+                "items": [{"source": "open_item", "name": "Staff special", "quantity": 2, "price_cents": 375}]}
+        paid = self.client.post("/orders/staff/checkout", headers=self.headers, json=sale)
+        assert paid.status_code == 200, paid.text
+        oid = paid.json()["order_id"]
+        assert oid != phone
+        replay = self.client.post("/orders/staff/checkout", headers=self.headers, json=sale)
+        assert replay.json()["order_id"] == oid and replay.json()["duplicate"]
+        assert len(self._all_print_jobs(oid)) == 4  # Non-Morinaga fixture: two units, two paid copies.
+        assert not self._all_print_jobs(phone)
+        assert self.session.get(models.Order, phone).paid_at is None
 
     def test_tablet_checkout_keeps_pending_phone_link_and_releases_each_order_once(self):
         phone = self._draft()

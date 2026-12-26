@@ -14489,7 +14489,9 @@ def _create_table_order(
     lunch_only = lunch_menu_active(tenant, price_time)
     service_day = price_time.astimezone(_tenant_timezone(tenant)).date()
     hidden_catalog_sources = None
-    for item in order_data.items:
+
+    def catalog_line(item: models.OrderItemCreate):
+        nonlocal hidden_catalog_sources
         # Use source indicator if provided, otherwise try TenantProduct first, then legacy Product
         product_name = None
         price_cents = None
@@ -14673,6 +14675,18 @@ def _create_table_order(
         price_cents += customization_price_cents(
             session, table.tenant_id, effective_product_id, item_answers, scheduled_price
         )
+        return effective_product_id, product_name, price_cents, cost_cents, product_tax_id, item_answers, cust_summary
+
+    for item in order_data.items:
+        if isinstance(item, models.StaffOpenItem):
+            if not from_staff_pos:
+                raise HTTPException(403, "Open items require a staff checkout")
+            product_name, price_cents = item.name, item.price_cents
+            effective_product_id = cost_cents = product_tax_id = None
+            item_answers = cust_summary = None
+        else:
+            (effective_product_id, product_name, price_cents, cost_cents,
+             product_tax_id, item_answers, cust_summary) = catalog_line(item)
 
         # Resolve tax for this line (product override or tenant default)
         effective_tax = _get_effective_tax(session, table.tenant_id, product_tax_id, order_date)
@@ -14705,6 +14719,8 @@ def _create_table_order(
             ei_answers = ei.customization_answers or {}
             if (
                 ei.price_cents == price_cents
+                and (effective_product_id is not None or ei.product_name == product_name)
+                and _order_item_is_active(ei)
                 and customization_dicts_equal(ei_answers, item_answers or {})
                 and line_modifiers_equal(getattr(ei, "line_modifiers", None), norm_modifiers)
             ):
@@ -14844,7 +14860,7 @@ def checkout_separate_staff_sale(
     table = session.get(models.Table, checkout.table_id)
     if not table or table.tenant_id != current_user.tenant_id:
         raise HTTPException(404, "Table not found")
-    return _create_table_order(table.token, models.OrderCreate(
+    return _create_table_order(table.token, models.StaffTableOrder(
         items=checkout.items, notes=checkout.notes, customer_name=checkout.customer_name,
         staff_access=_sign_staff_menu_token(table.token),
     ), session, from_staff_pos=True, separate_sale=(checkout, current_user))
@@ -14877,7 +14893,7 @@ def create_staff_order(
             detail="Table is not accepting orders. Activate the table before creating a ticket.",
         )
 
-    shared_order = models.OrderCreate(
+    shared_order = models.StaffTableOrder(
         items=order_data.items,
         notes=order_data.notes,
         customer_name=order_data.customer_name,
@@ -15378,7 +15394,7 @@ def list_orders(
             models.OrderItem.order_id.in_(order_ids[offset:offset + 1000])
         ).order_by(models.OrderItem.removed_by_customer, models.OrderItem.id)):
             items_by_order.setdefault(item.order_id, []).append(item)
-    product_ids = {item.product_id for items in items_by_order.values() for item in items}
+    product_ids = {item.product_id for items in items_by_order.values() for item in items if item.product_id is not None}
     product_map = {p.id: p for p in session.exec(select(models.Product).where(
         models.Product.tenant_id == current_user.tenant_id, models.Product.id.in_(product_ids)
     ))}

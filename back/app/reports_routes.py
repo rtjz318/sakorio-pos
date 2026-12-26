@@ -238,8 +238,8 @@ def _get_revenue_items(
             )
             if effective_quantity == 0:
                 continue
-            product = session.get(models.Product, item.product_id)
-            category = (product.category or "Uncategorized") if product else "Uncategorized"
+            product = session.get(models.Product, item.product_id) if item.product_id is not None else None
+            category = "Open Item" if item.product_id is None else getattr(product, "category", None) or "Uncategorized"
             subcategory = (product.subcategory or "") if product else ""
             unit_cost = getattr(item, "cost_cents", None) or 0
             revenue_cents = effective_quantity * item.price_cents
@@ -397,7 +397,7 @@ def _build_report_payload(tenant_id: int, session: Session, from_date: date, to_
     total_orders = len(set(r["order_id"] for r in rows))
 
     # By product
-    by_product: dict[tuple[int, str], dict] = defaultdict(
+    by_product: dict[tuple[int | None, str], dict] = defaultdict(
         lambda: {"quantity": 0, "revenue_cents": 0, "cost_cents": 0, "profit_cents": 0, "category": ""}
     )
     for r in rows:

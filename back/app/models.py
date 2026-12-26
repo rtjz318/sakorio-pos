@@ -1,9 +1,10 @@
 from datetime import date, datetime, time, timezone
 from enum import Enum
 import secrets
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
+from pydantic import BaseModel, ConfigDict, StrictInt, field_validator
 from sqlalchemy import JSON, Column, Date, DateTime, Enum as SAEnum, LargeBinary, Text, Time, UniqueConstraint
 from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlmodel import Field, Relationship, SQLModel
@@ -1093,7 +1094,8 @@ class OrderItemStatus(str, Enum):
 class OrderItem(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
     order_id: int = Field(foreign_key="order.id")
-    product_id: int = Field(foreign_key="product.id")
+    # Staff open items exist only on the bill, without a catalogue record.
+    product_id: int | None = Field(default=None, foreign_key="product.id")
     product_name: str  # Snapshot of product name at order time
     quantity: int
     price_cents: int  # Snapshot of price at order time (tax-inclusive)
@@ -1452,6 +1454,13 @@ class OrderItemCreate(SQLModel):
     # Structured remove/add/substitute (validated in API); optional extra on top of product questions
     line_modifiers: dict[str, Any] | None = None
 
+    @field_validator("source")
+    @classmethod
+    def catalog_source_only(cls, value):
+        if value == "open_item":
+            raise ValueError("Open items require a staff checkout")
+        return value
+
 
 class OrderCreate(SQLModel):
     counter_checkout: bool = False
@@ -1469,9 +1478,31 @@ class OrderCreate(SQLModel):
     longitude: float | None = None  # Optional GPS longitude for location verification
 
 
+class StaffOpenItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    source: Literal["open_item"]
+    name: str
+    price_cents: StrictInt = Field(ge=1, le=999999)
+    quantity: StrictInt = Field(ge=1, le=999)
+    notes: str | None = Field(default=None, max_length=160)
+
+    @field_validator("name")
+    @classmethod
+    def printable_name(cls, value: str) -> str:
+        name = value.strip()
+        if not name or len(name) > 80 or not name.isprintable():
+            raise ValueError("Enter a single-line item name of up to 80 characters")
+        return name
+
+
+class StaffTableOrder(OrderCreate):
+    """Internal order data, constructed only after authenticating a staff request."""
+    items: list[OrderItemCreate | StaffOpenItem]
+
+
 class StaffOrderCreate(SQLModel):
     table_id: int
-    items: list[OrderItemCreate]
+    items: list[OrderItemCreate | StaffOpenItem]
     notes: str | None = None
     customer_name: str | None = None
     latitude: float | None = None

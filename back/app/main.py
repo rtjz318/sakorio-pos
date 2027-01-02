@@ -56,7 +56,7 @@ from .delivery_integration_routes import (
 from .social_routes import router as social_router
 from .printing_routes import router as printing_router
 from .printing_service import (
-    MORINAGA_TENANT_ID, enqueue_customer_receipt, enqueue_kitchen_receipts, is_morinaga,
+    MAX_RECEIPT_ITEMS, MORINAGA_TENANT_ID, enqueue_customer_receipt, enqueue_kitchen_receipts, is_morinaga,
     revise_unpaid_print_queue,
 )
 from .public_tenant_menu import sort_menu_drinks
@@ -15643,6 +15643,7 @@ def list_orders(
             "payment_before_prep": order.payment_before_prep,
             "requires_hitpay": order.requires_hitpay,
             "counter_payment_requested": _counter_payment_requested(order),
+            "counter_payment_group": order.counter_payment_group,
             "staff_bill_held": _staff_bill_held(order),
             "prep_released_at": order.prep_released_at.isoformat() if order.prep_released_at else None,
             "online_checkout_started": bool(order.hitpay_checkout_started_at and not order.staff_terminal_checkout),
@@ -15805,6 +15806,72 @@ def prepare_terminal_payment(
     return {"order_id": order_id, "total_cents": total_cents, "status": "terminal_ready"}
 
 
+@app.put("/tables/{table_id}/counter-payment")
+def record_counter_payment(
+    table_id: int,
+    payment: models.CounterBillPayment,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_MARK_PAID))],
+    session: Session = Depends(get_session),
+) -> dict:
+    """Settle exactly the QR counter rounds reviewed by the cashier, in one transaction."""
+    tenant_id = current_user.tenant_id
+    tenant = session.get(models.Tenant, tenant_id)
+    table = session.exec(select(models.Table).where(
+        models.Table.id == table_id, models.Table.tenant_id == tenant_id,
+    ).with_for_update()).first()
+    if not table or not _always_open(tenant):
+        raise HTTPException(404, "Table not found.")
+    expected = {part.order_id: part.total_cents for part in payment.orders}
+    if len(expected) != len(payment.orders) or sum(expected.values()) != payment.expected_total_cents:
+        raise HTTPException(409, "Review the selected orders and combined amount.")
+    method = _normalize_order_payment_method(payment.payment_method)
+    group = str(payment.checkout_id)
+    orders = session.exec(select(models.Order).where(
+        models.Order.tenant_id == tenant_id, models.Order.table_id == table_id,
+        models.Order.id.in_(list(expected)) | (models.Order.counter_payment_group == group),
+    ).order_by(models.Order.id).with_for_update().execution_options(populate_existing=True)).all()
+    changed = "The selected bills changed. Check Receipts before collecting again."
+    if {o.id for o in orders} != set(expected):
+        raise HTTPException(409, changed)
+    result = {"status": "paid", "order_ids": sorted(expected), "payment_method": method,
+              "total_cents": payment.expected_total_cents, "checkout_id": group}
+    if any(o.counter_payment_group for o in orders):
+        if all(o.counter_payment_group == group and o.paid_at and o.payment_method == method
+               and (o.refund_basis or {}).get("paid_cents") == expected[o.id] for o in orders):
+            return {**result, "duplicate": True}
+        raise HTTPException(409, changed)
+    item_count = 0
+    for order in orders:
+        if (not _counter_payment_requested(order) or not order.prep_released_at
+                or not _is_order_in_current_table_session(order, table) or order.deleted_at
+                or order.staff_terminal_checkout or order.hitpay_checkout_started_at
+                or order.hitpay_payment_request_id or order.hitpay_charge_id or order.staff_hold_rounds):
+            raise HTTPException(409, changed)
+        totals = calculate_order_totals(order.items, tenant=tenant, order=order)
+        if totals.total_cents != expected[order.id] or totals.tip_cents:
+            raise HTTPException(409, changed)
+        item_count += sum(_order_item_is_active(i) for i in order.items)
+    if item_count > MAX_RECEIPT_ITEMS:
+        raise HTTPException(409, "Too many receipt lines. Select fewer orders for this payment.")
+
+    paid_at = datetime.now(timezone.utc)
+    for order in orders:
+        order.counter_payment_group = group
+        _apply_manual_tender(session, tenant, order, current_user, method, paid_at, None, 0)
+    job = enqueue_customer_receipt(session, tenant=tenant, table=table, order=orders[0], combined_orders=orders)
+    if not job or job.payload["total_cents"] != payment.expected_total_cents or len(job.payload["items"]) != item_count:
+        session.rollback()
+        raise HTTPException(409, changed)
+    table_name = table.name
+    session.commit()
+    for oid in result["order_ids"]:
+        publish_order_update(tenant_id, {
+            "type": "order_paid", "order_id": oid, "table_name": table_name, "table_id": table_id,
+            "prep_released": False, "payment_method": method,
+        }, table_id=table_id)
+    return result
+
+
 @app.put("/orders/{order_id}/mark-paid")
 def mark_order_paid(
     order_id: int,
@@ -15859,19 +15926,7 @@ def _record_manual_payment(
         session, tenant, order_id, payment_data
     )
 
-    # Allow pre-pay: staff can mark as paid even when not all items are delivered (e.g. customer pays before food is ready).
-    # Do not clear bill_requested_at here — unmark-paid needs it for /tables/with-status payment_pending (GitHub #190).
-    order.status = models.OrderStatus.paid
-    order.paid_at = datetime.now(timezone.utc)
-    order.paid_by_user_id = current_user.id
-    order.payment_method = method
-    order.tip_percent_applied = tip_pct
-    order.tip_amount_cents = tip_amt if tip_amt else None
-    order.tip_attributed_user_id = _effective_waiter_for_tip(session, order)
-
-    if order.payment_method in {"cash", "terminal"} and (order.payment_before_prep or verified_refunds_enabled(order.tenant_id)):
-        snapshot_refund_basis(order, tenant, order.items)
-    session.add(order)
+    _apply_manual_tender(session, tenant, order, current_user, method, datetime.now(timezone.utc), tip_pct, tip_amt)
     table = session.get(models.Table, order.table_id) if order.table_id else None
     releasing_prep = _awaiting_prep_release(order)
     _release_paid_first_order(session, tenant, order, table, alongside_qr_id=alongside_qr_id)
@@ -15900,6 +15955,22 @@ def _record_manual_payment(
         "tip_percent_applied": order.tip_percent_applied,
         "tip_amount_cents": order.tip_amount_cents,
     }
+
+
+def _apply_manual_tender(session: Session, tenant: models.Tenant, order: models.Order,
+                         current_user: models.User, method: str, paid_at: datetime,
+                         tip_pct: int | None, tip_amt: int) -> None:
+    # Preserve bill_requested_at and the original per-order refund basis, even for grouped cash/card.
+    order.status = models.OrderStatus.paid
+    order.paid_at = paid_at
+    order.paid_by_user_id = current_user.id
+    order.payment_method = method
+    order.tip_percent_applied = tip_pct
+    order.tip_amount_cents = tip_amt or None
+    order.tip_attributed_user_id = _effective_waiter_for_tip(session, order)
+    if method in {"cash", "terminal"} and (order.payment_before_prep or verified_refunds_enabled(order.tenant_id)):
+        snapshot_refund_basis(order, tenant, order.items)
+    session.add(order)
 
 
 @app.put("/orders/{order_id}/finish")

@@ -1,12 +1,12 @@
 // Local Docker bridge, real staff API + PostgreSQL. Run with production-static or extracted APK assets/public.
-// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android]
+// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined]
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
 const { createInterface } = require('node:readline');
 const path = require('node:path');
 
-const db = 'dinnerqa' + Date.now();
+const db = 'dinnerqa' + Date.now() + process.pid;
 assert.match(db, /^dinnerqa\d+$/);
 const proc = spawn('docker', [
   'exec', '-i', '-e', 'PYTHONPATH=/app', '-e', 'DB_NAME=' + db,
@@ -37,7 +37,7 @@ proc.on('exit', () => {
 
 (async () => {
   console.log('Test database:', db);
-  await rpc({init:true});
+  const tables = await rpc({init:true});
   created = true;
   const root = path.resolve(process.argv[2]);
   const native = process.argv.includes('--android');
@@ -71,6 +71,10 @@ proc.on('exit', () => {
         if (orders.length === 1 && ans.status === 200) return route.abort('connectionreset');
       }
       if (endpoint.endsWith('/mark-paid')) payments.push(req.postDataJSON());
+      if (endpoint.endsWith('/counter-payment')) {
+        payments.push(req.postDataJSON());
+        if (payments.length === 1 && ans.status === 200) return route.abort('connectionreset');
+      }
       await route.fulfill({status:ans.status,body:ans.body,contentType:ans.type});
     });
     try {
@@ -79,6 +83,10 @@ proc.on('exit', () => {
         await page.goto('https://staff.sakorio.com/pos');
         await page.locator('.table-card-main').filter({hasText:'C20'}).click();
       };
+      if (process.argv.includes('--combined')) {
+        await testCombined(browser, tables[19], page, open, payments, errors);
+        return;
+      }
       const round = async (name, price, action) => {
         await button('Open Item').click();
         const dialog=page.locator('dialog[open]');
@@ -131,3 +139,83 @@ proc.on('exit', () => {
     } catch(e) { console.error((await page.locator('body').innerText()).slice(-900), errors); throw e; }
   } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>proc.stdin.end());
+
+async function testCombined(browser, table, staff, open, payments, errors) {
+  const web = path.resolve('front/dist/front/browser');
+  async function phoneRound(name) {
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
+    phone.setDefaultTimeout(10000);
+    phone.on('pageerror', e => errors.push(e.message));
+    await phone.routeWebSocket(/.*/, () => {});
+    await phone.route('**/*', async route => {
+      const req = route.request(), url = new URL(req.url());
+      if (!['phone.invalid', 'api.sakorio.com'].includes(url.hostname)) return route.abort();
+      if (url.hostname === 'phone.invalid' && !url.pathname.startsWith('/api/')) {
+        const file = path.resolve(web, url.pathname.startsWith('/menu/') ? 'index.html' : url.pathname.slice(1));
+        return file.startsWith(web + path.sep) && require('node:fs').existsSync(file)
+          ? route.fulfill({path: file}) : route.fulfill({status:404, body:''});
+      }
+      const endpoint = url.pathname.replace(/^\/api\//, '/') + url.search;
+      if (endpoint.startsWith('/ws-token')) return route.fulfill({json:{}});
+      const result = await rpc({method:req.method(), path:endpoint, body:req.postData()});
+      await route.fulfill({status:result.status, body:result.body, contentType:result.type});
+    });
+    await phone.goto('https://phone.invalid/menu/' + table.token + '?qr_access=' + table.qr);
+    await phone.getByRole('button', {name:'Add ' + name + ' to cart', exact:true}).first().click();
+    await phone.getByRole('button', {name:'Review current cart'}).click();
+    await phone.getByRole('button', {name:'Pay at counter', exact:true}).first().click();
+    await phone.getByText(/Your order has been sent to the kitchen/).waitFor();
+    await phone.close();
+  }
+  for (const name of ['Sprite', 'D1 French Fries', 'Coca-Cola']) await phoneRound(name);
+  await open();
+  const combine = staff.getByRole('button', {name:/Pay together/});
+  await combine.click();
+  const boxes = staff.locator('.combined-rounds input');
+  await boxes.last().waitFor();
+  assert.equal(await boxes.count(), 3);
+  await boxes.last().uncheck();
+  const pay = staff.locator('#combined-submit');
+  await pay.filter({hasText:/9\.36/}).waitFor();
+  assert.match(await pay.innerText(), /9\.36/);
+  await staff.getByRole('button', {name:'Cash', exact:true}).click();
+  await pay.click();
+  await staff.getByRole('status').filter({hasText:'recorded by cash'}).waitFor();
+  assert.equal(payments.length, 2);
+  assert.deepEqual(payments[0], payments[1]);
+  const audit = await rpc({audit:true});
+  assert.equal(audit.cents, 936);
+  assert.equal(audit.orders.filter(o => o.paid).length, 2);
+  assert.equal(audit.orders.filter(o => !o.paid).length, 1);
+  assert.equal(audit.jobs.length, 8);
+  await phoneRound('Sprite');
+  await open();
+  await staff.getByRole('button', {name:/Bill \/ Pay/}).click();
+  await combine.click();
+  await pay.waitFor();
+  assert.match(await pay.innerText(), /6\.72/);
+  const other = audit.orders.find(o => !o.paid);
+  const elsewhere = await rpc({staff:true, method:'PUT', path:'/orders/' + other.id + '/mark-paid',
+    body:JSON.stringify({payment_method:'cash',expected_total_cents:336})});
+  assert.equal(elsewhere.status, 200);
+  await pay.click();
+  await staff.getByRole('alert').filter({hasText:/changed/}).first().waitFor();
+  const after = await rpc({audit:true});
+  assert.equal(after.orders.filter(o => !o.paid).length, 1);
+  assert.equal(after.cents, 1272);
+  await phoneRound('Coca-Cola');
+  await open();
+  await combine.click();
+  await pay.filter({hasText:/Record terminal payment.*6\.72/}).click();
+  await staff.getByRole('status').filter({hasText:'recorded by terminal'}).waitFor();
+  const done = await rpc({audit:true});
+  assert.equal(done.cents, 1944);
+  assert.equal(done.orders.length, 5);
+  assert(done.orders.every(o => o.paid));
+  assert.equal(done.jobs.filter(j => j.kind === 'CUSTOMER RECEIPT').length, 6);
+  assert.equal(done.jobs.filter(j => j.kind === 'UNPAID BILL').length, 5);
+  assert.equal(done.jobs.length, 16);
+  assert.equal(await combine.count(), 0);
+  assert.deepEqual(errors, []);
+  console.log('PASS QR to combined cashier: cash, terminal, partial selection, exact tax, lost reply, stale second cashier, print queue');
+}

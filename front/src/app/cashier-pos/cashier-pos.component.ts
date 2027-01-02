@@ -115,7 +115,7 @@ interface PosCheckoutBreakdown {
   estimated: boolean;
 }
 
-type PosDrawerView = 'menu' | 'cart' | 'checkout' | 'orders' | 'history';
+type PosDrawerView = 'menu' | 'cart' | 'checkout' | 'orders' | 'history' | 'combined';
 type QueueResolutionAction = 'cancelled' | 'no_show';
 
 @Component({
@@ -1298,7 +1298,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     {{ 'MENU.CART' | translate }} <span>{{ cartItemCount() }}</span>
                   </button>
                   <button type="button" [class.active]="posDrawerView() === 'checkout'" [attr.aria-pressed]="posDrawerView() === 'checkout'" (click)="setPosDrawerView('checkout')">
-                    Bill / Pay <span class="pos-service-tab-amount">{{ pendingPhoneBill() && !hasCheckoutWork() ? 'QR pending' : checkoutSummaryTotalCopy() }}</span>
+                    Bill / Pay <span class="pos-service-tab-amount">{{ canCombine() ? formatPrice(counterTotal()) : pendingPhoneBill() && !hasCheckoutWork() ? 'QR pending' : checkoutSummaryTotalCopy() }}</span>
                   </button>
                   <button type="button" [class.active]="posDrawerView() === 'orders'" [attr.aria-pressed]="posDrawerView() === 'orders'" (click)="setPosDrawerView('orders')">
                     Orders <span>{{ posCurrentSessionOrders().length }}</span>
@@ -1491,8 +1491,13 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
 
                       @if (hasCheckoutWork()) {
                       <div class="pos-service-cart-footer">
+                        @if (canCombine()) {
+                          <button type="button" class="pos-service-submit" (click)="reviewCombined()" [disabled]="processingCheckout()">
+                            Pay together · {{ counterRounds().length }} QR orders · {{ formatPrice(counterTotal()) }}
+                          </button>
+                        }
                         <div class="pos-service-cart-footer-total">
-                          <span>Amount due</span>
+                          <span>{{ canCombine() ? 'Single order #' + payableLiveBillOrder()?.id : 'Amount due' }}</span>
                           <strong>{{ checkoutSummaryTotalCopy() }}</strong>
                         </div>
                         <div class="pos-service-cart-actions">
@@ -1508,22 +1513,83 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <button
                             type="button"
                             class="pos-service-submit"
+                            [class.pos-service-submit--secondary]="canCombine()"
                             [attr.aria-label]="'Review bill and pay ' + checkoutSummaryTableCopy()"
                             (click)="heldBill() && cartItemCount() ? sendOrderToKitchen(true) : setPosDrawerView('checkout')"
                             [disabled]="!hasCheckoutWork() || processingCheckout() || needsReview()">
-                            {{ heldBill() && cartItemCount() ? 'Send & review bill' : 'Pay bill' }}
+                            {{ canCombine() ? 'Pay single order' : heldBill() && cartItemCount() ? 'Send & review bill' : 'Pay bill' }}
                           </button>
                         </div>
                       </div>
                       }
                     </aside>
                   </div>
-                } @else if (posDrawerView() === 'checkout') {
+                } @else if (posDrawerView() === 'combined') {
                   <div class="pos-service-checkout">
                     <div class="pos-service-checkout-main">
                       <div>
+                        <span class="pos-service-eyebrow">Table {{ serviceTable.name }} · Pay at counter</span>
+                        <h3>Combined bill</h3>
+                        <p>{{ selectedRounds().length }} of {{ counterRounds().length }} unpaid QR orders selected</p>
+                      </div>
+                      <button type="button" class="btn btn-secondary btn-sm" (click)="setPosDrawerView('orders')"
+                        [disabled]="processingCheckout()">Back to orders</button>
+                    </div>
+                    @if (combinedChanged()) {
+                      <div class="inline-hint inline-hint--warning" role="alert">
+                        Orders changed. Check the latest amounts before collecting payment.
+                        <button type="button" class="btn btn-secondary btn-sm" (click)="reviewCombined()" [disabled]="processingCheckout()">Review again</button>
+                      </div>
+                    }
+                    <div class="combined-rounds">
+                      @for (order of counterRounds(); track order.id) {
+                        <label>
+                          <input type="checkbox" [checked]="roundSelection().has(order.id)"
+                            [disabled]="processingCheckout() || combinedChanged()" (change)="toggleRound(order)" />
+                          <span>
+                            <strong>Order #{{ order.id }} · {{ order.created_at | date:'h:mm a':'+0800' }}</strong>
+                            <small>{{ roundItems(order) }}</small>
+                          </span>
+                          <b>{{ formatPrice(order.total_cents) }}</b>
+                        </label>
+                      }
+                    </div>
+                    @if (selectedRounds().length < 2) {
+                      <p>Select at least two orders, or go back to pay an individual order.</p>
+                    } @else if (!combinedChanged()) {
+                      <div class="pos-service-checkout-main">
+                        <div class="pos-service-payment-grid">
+                          <button type="button" class="mode-card" [class.mode-card--selected]="combinedMethod() === 'cash'"
+                            [disabled]="processingCheckout()" (click)="combinedMethod.set('cash')">Cash</button>
+                          <button type="button" class="mode-card" [class.mode-card--selected]="combinedMethod() === 'card_terminal'"
+                            [disabled]="processingCheckout()" (click)="combinedMethod.set('card_terminal')">Terminal</button>
+                        </div>
+                        <div class="pos-service-total-card">
+                          <div class="pos-service-bill-breakdown">
+                            <div><span>Subtotal</span><b>{{ formatPrice(combinedDue().subtotal) }}</b></div>
+                            <div><span>Service charge</span><b>{{ formatPrice(combinedDue().service) }}</b></div>
+                            <div><span>GST</span><b>{{ formatPrice(combinedDue().tax) }}</b></div>
+                            <div class="pos-service-bill-breakdown-total"><span>Amount due</span><strong>{{ formatPrice(combinedDue().total) }}</strong></div>
+                          </div>
+                        </div>
+                      </div>
+                      <button type="button" class="btn btn-primary btn-lg" id="combined-submit"
+                        [disabled]="processingCheckout()" (click)="payCombined()">
+                        {{ processingCheckout() ? 'Recording…' : (combinedMethod() === 'cash' ? 'Record cash received' : 'Record terminal payment') + ' · ' + formatPrice(combinedDue().total) }}
+                      </button>
+                    }
+                  </div>
+                } @else if (posDrawerView() === 'checkout') {
+                  <div class="pos-service-checkout">
+                    @if (canCombine()) {
+                      <button type="button" class="btn btn-primary btn-lg" (click)="reviewCombined()" [disabled]="processingCheckout()">
+                        Pay together · {{ counterRounds().length }} QR orders · {{ formatPrice(counterTotal()) }}
+                      </button>
+                    }
+                    <div class="pos-service-checkout-main">
+                      <div>
                         <span class="pos-service-eyebrow">Bill / Pay</span>
-                        <h3>{{ hasCheckoutWork() ? 'Collect payment' : checkoutIntroTitle() }}</h3>
+                        <h3>{{ canCombine() && payableLiveBillOrder() ? 'Single order #' + payableLiveBillOrder()?.id : hasCheckoutWork() ? 'Collect payment' : checkoutIntroTitle() }}</h3>
                         <p>{{ hasCheckoutWork() ? settlementSummaryCaption() : checkoutIntroCopy() }}</p>
                       </div>
                       @if (hasCheckoutWork()) {
@@ -1705,6 +1771,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   </div>
                 } @else if (posDrawerView() === 'orders') {
                   <div class="pos-service-orders">
+                    @if (combinedConfirmation(); as confirmation) {
+                      @if (confirmation.tableId === serviceTable.id) {
+                        <div class="pos-service-outcome" role="status">{{ confirmation.message }}</div>
+                      }
+                    }
                     <div class="pos-service-orders-heading">
                       <div>
                         <span class="pos-service-eyebrow">Current session</span>
@@ -1712,6 +1783,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       </div>
                       <button type="button" class="btn btn-secondary btn-sm" (click)="openOrdersForTable(serviceTable)">Full orders page</button>
                     </div>
+                    @if (canCombine()) {
+                      <button type="button" class="btn btn-primary btn-lg" (click)="reviewCombined()" [disabled]="processingCheckout()">
+                        Pay together · {{ counterRounds().length }} QR orders · {{ formatPrice(counterTotal()) }}
+                      </button>
+                    }
                     @if (posCurrentSessionOrders().length === 0) {
                       <div class="pos-service-empty">No orders for this visit.</div>
                     } @else {
@@ -2905,6 +2981,15 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       padding: 1rem;
     }
 
+    .combined-rounds { border-radius: 16px; background: white; }
+    .combined-rounds label {
+      display: grid; grid-template-columns: auto 1fr auto; align-items: center;
+      gap: 1rem; padding: 0.85rem 1rem; cursor: pointer;
+    }
+    .combined-rounds label + label { border-top: 1px solid var(--color-border); }
+    .combined-rounds input { width: 1.35rem; height: 1.35rem; accent-color: var(--color-primary); }
+    .combined-rounds small { display: block; margin-top: 0.2rem; color: var(--color-text-muted); }
+    .combined-rounds b { font-variant-numeric: tabular-nums; }
     .pos-service-total-card {
       min-width: 19rem;
       padding: 0.85rem;
@@ -6775,6 +6860,90 @@ export class CashierPosComponent {
       return this.isCurrentTableSessionOrder(order, table);
     });
   });
+  counterRounds = computed(() => this.posCurrentSessionOrders().filter(o =>
+    o.always_open && o.counter_payment_requested && o.prep_released_at && o.is_current_table_session &&
+    !o.requires_hitpay && !o.online_checkout_started && !o.staff_terminal_checkout &&
+    !o.staff_bill_held && !this.isPaid(o) && !this.isCancelledOrder(o) && o.total_cents > 0,
+  ).sort((a, b) => a.id - b.id));
+  canCombine = computed(() => !this.cartItemCount() && this.counterRounds().length >= 2);
+  counterTotal = computed(() => this.counterRounds().reduce((sum, o) => sum + o.total_cents, 0));
+  combinedMethod = signal<'cash' | 'card_terminal'>('card_terminal');
+  combinedConfirmation = signal<{tableId: number; message: string} | null>(null);
+  roundSelection = signal(new Set<number>());
+  private reviewedRounds = signal('');
+  private counterSnapshot = computed(() => JSON.stringify([this.effectiveCheckoutTable()?.id,
+    this.counterRounds().map(o => [o.id, o.total_cents, this.roundItems(o)])]));
+  combinedChanged = computed(() => this.reviewedRounds() !== this.counterSnapshot());
+  selectedRounds = computed(() => this.counterRounds().filter(o => this.roundSelection().has(o.id)));
+  combinedDue = computed(() => this.selectedRounds().reduce((sum, o) => ({
+    subtotal: sum.subtotal + (o.subtotal_cents ?? 0),
+    service: sum.service + (o.service_charge_cents ?? 0),
+    tax: sum.tax + (o.tax_cents ?? 0),
+    total: sum.total + o.total_cents,
+  }), { subtotal: 0, service: 0, tax: 0, total: 0 }));
+
+  roundItems(order: Order): string {
+    return order.items.filter(i => !i.removed_by_customer && !i.removed_by_user_id && i.status !== 'cancelled')
+      .map(i => `${i.quantity} × ${i.product_name}${i.customization_summary ? ' (' + i.customization_summary + ')' : ''}`).join(' · ');
+  }
+
+  reviewCombined(): void {
+    if (this.processingCheckout()) return;
+    if (!this.canCombine()) return this.setPosDrawerView('orders');
+    this.roundSelection.set(new Set(this.counterRounds().map(o => o.id)));
+    this.reviewedRounds.set(this.counterSnapshot());
+    this.combinedConfirmation.set(null);
+    this.combinedMethod.set('card_terminal');
+    this.dismissCheckoutOutcome();
+    this.setPosDrawerView('combined');
+  }
+
+  toggleRound(order: Order): void {
+    const ids = new Set(this.roundSelection());
+    if (ids.has(order.id)) ids.delete(order.id);
+    else ids.add(order.id);
+    this.roundSelection.set(ids);
+  }
+
+  async payCombined(): Promise<void> {
+    const table = this.effectiveCheckoutTable();
+    const rounds = this.selectedRounds();
+    if (!table?.id || this.processingCheckout() || this.combinedChanged() || !this.canCombine() || rounds.length < 2) return;
+    const tableId = table.id;
+    const mode = this.combinedMethod();
+    const amount = this.combinedDue().total;
+    const checkoutId = crypto.randomUUID();
+    const ids = rounds.map(o => o.id);
+    this.processingCheckout.set(true);
+    this.error.set(null);
+    this.notice.set(null);
+    try {
+      await firstValueFrom(this.api.payCounterOrders(tableId, {
+        checkout_id: checkoutId, payment_method: mode, expected_total_cents: amount,
+        orders: rounds.map(o => ({ order_id: o.id, total_cents: o.total_cents })),
+      }));
+    } catch (err) {
+      const ledger = await firstValueFrom(this.api.getOrders().pipe(timeout(8000), catchError(() => of([]))));
+      if (!ids.every(id => ledger.some(o => o.id === id && o.counter_payment_group === checkoutId && this.isPaid(o)))) {
+        this.error.set(this.getErrorMessage(err, `Check Receipts for ${table.name} before collecting again.`));
+        this.reviewedRounds.set('');
+        this.processingCheckout.set(false);
+        await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+        return;
+      }
+    }
+    try {
+      this.applyPaidOrderLocally(ids[0], tableId, mode, ids);
+      if (this.isViewingTable(tableId)) this.setPosDrawerView('orders');
+      const message = `${table.name} · ${this.formatPrice(amount)} recorded by ${mode === 'cash' ? 'cash' : 'terminal'} · Orders #${ids.join(', #')}`;
+      this.notice.set(message);
+      if (this.isViewingTable(tableId)) this.combinedConfirmation.set({ tableId, message });
+      await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+    } finally {
+      this.processingCheckout.set(false);
+    }
+  }
+
   posHistoryOrders = computed(() => {
     const currentIds = new Set(this.posCurrentSessionOrders().map((order) => order.id));
     return this.tableScopedOrders().filter((order) => !currentIds.has(order.id));
@@ -7208,7 +7377,7 @@ export class CashierPosComponent {
       filter(event => ['payment_requested', 'item_removed', 'order_cancelled'].includes(event.type) ||
         (!this.processingCheckout() && (
           (event.staff_bill_held && ['new_order', 'items_added'].includes(event.type)) ||
-          (event.type === 'order_paid' && this.orders().some(o => o.id === event.order_id && o.staff_bill_held))
+          (event.type === 'order_paid' && this.orders().some(o => o.id === event.order_id && (o.staff_bill_held || o.counter_payment_requested)))
         ))),
       auditTime(200),
       takeUntilDestroyed(this.destroyRef),
@@ -7467,6 +7636,7 @@ export class CashierPosComponent {
   }
 
   closeTableWorkspace(): void {
+    this.combinedConfirmation.set(null);
     // Leaving the workspace isn't closing the dining session or discarding its draft.
     const cartTableId = this.cartTableId();
     if (!this.processingCheckout() && cartTableId != null && this.cartLines().length) this.parkCart(cartTableId);
@@ -9009,12 +9179,12 @@ export class CashierPosComponent {
     }
   }
 
-  private applyPaidOrderLocally(orderId: number, tableId: number, mode: PosCheckoutMode): void {
+  private applyPaidOrderLocally(orderId: number, tableId: number, mode: PosCheckoutMode, ids = [orderId]): void {
     const paidAt = new Date().toISOString();
     const canonicalMethod = mode === 'card_terminal' ? 'terminal' : mode;
     this.orders.update((orders) =>
       orders.map((order) =>
-        order.id === orderId
+        ids.includes(order.id)
           ? {
               ...order,
               status: 'paid',
@@ -9030,7 +9200,7 @@ export class CashierPosComponent {
           ? (() => {
               const summaryOrderIds = table.payment_summary?.order_ids ?? [];
               const onlySettledOrder =
-                summaryOrderIds.length === 0 || summaryOrderIds.every((id) => id === orderId);
+                summaryOrderIds.length === 0 || summaryOrderIds.every((id) => ids.includes(id));
               return {
                 ...table,
                 payment_status: onlySettledOrder ? ('paid' as const) : table.payment_status,
@@ -9040,7 +9210,7 @@ export class CashierPosComponent {
                       method: canonicalMethod,
                       requested_at: table.payment_summary?.requested_at ?? null,
                       paid_at: paidAt,
-                      order_ids: [orderId],
+                      order_ids: ids,
                     }
                   : table.payment_summary,
                 active_order_id: orderId,
@@ -9286,6 +9456,10 @@ export class CashierPosComponent {
     this.selectTable(table);
     this.restoreParkedCart(table);
     const linkedOrder = this.tableCurrentOrder(table);
+    if (this.canCombine()) {
+      this.posDrawerView.set('orders');
+      return;
+    }
 
     if (linkedOrder && this.isPendingPhoneBill(linkedOrder)) {
       this.notice.set(`QR #${linkedOrder.id} is unpaid. New items will be billed separately.`);

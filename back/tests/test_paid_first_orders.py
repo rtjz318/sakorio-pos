@@ -960,6 +960,87 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(self._request_counter_payment(second).status_code, 409)
         self.assertEqual(self._take_cash(second).status_code, 409)
 
+    def _counter_round(self, key):
+        oid = self._draft(key=key, owner=key)
+        response = self._request_counter_payment(oid, owner=key)
+        assert response.status_code == 200, response.text
+        return oid
+
+    def _combined_body(self, ids, method="cash"):
+        return {"payment_method": method, "checkout_id": str(uuid4()),
+                "expected_total_cents": len(ids) * 2560,
+                "orders": [{"order_id": oid, "total_cents": 2560} for oid in ids]}
+
+    def test_combined_counter_one_tender_replay_and_later_round(self):
+        self._permanent_qr()
+        self._set_online_payment(False)
+        ids = [self._counter_round(key) for key in ("guest-a", "guest-b", "guest-c")]
+        body = self._combined_body(ids, "card_terminal")
+        url = f"/tables/{self.table_id}/counter-payment"
+        later = self._counter_round("guest-d")
+        for replay in (False, True):
+            response = self.client.put(url, json=body, headers=self.headers)
+            assert response.status_code == 200, response.text
+            assert bool(response.json().get("duplicate")) == replay
+            assert response.json()["total_cents"] == 7680
+        assert self.client.put(url, json=self._combined_body(ids), headers=self.headers).status_code == 409
+        self.session.expire_all()
+        parts = [self.session.get(models.Order, oid) for oid in ids]
+        assert len({o.paid_at for o in parts}) == 1
+        assert all(o.paid_at and o.counter_payment_group == body["checkout_id"] and
+                   o.payment_method == "terminal" and o.refund_basis["paid_cents"] == 2560 for o in parts)
+        assert not self.session.get(models.Order, later).paid_at
+        jobs = [j.payload for oid in ids for j in self._all_print_jobs(oid)]
+        assert sum(j["receipt_type"] == "KITCHEN" for j in jobs) == 6
+        copies = [j for j in jobs if j["receipt_type"] == "CUSTOMER RECEIPT"]
+        assert len(copies) == 2 and {j["station_name"] for j in copies} == {"Customer Copy", "Restaurant Copy"}
+        assert all(j["total_cents"] == 7680 and j["order_ids"] == ids and len(j["items"]) == 3 for j in copies)
+
+    def test_combined_counter_rejects_mixed_stale_and_double_paid_bills_atomically(self):
+        self._permanent_qr()
+        self._set_online_payment(False)
+        first, second = self._counter_round("one"), self._counter_round("two")
+        held = self._hold(self._hold_body())["order_id"]
+        self._set_online_payment(True)
+        online = self._draft(key="online", owner="phone")
+        url = f"/tables/{self.table_id}/counter-payment"
+        body = self._combined_body([first, second])
+        assert self.client.put(url, json=body).status_code in (401, 403)
+        for bad in (self._combined_body([first, first]), self._combined_body([first, held]),
+                    self._combined_body([first, online]), self._combined_body([first, 99999999]),
+                    {**body, "expected_total_cents": 1234},
+                    {**body, "orders": [{"order_id": first, "total_cents": 2561}, {"order_id": second, "total_cents": 2559}]}):
+            assert self.client.put(url, json=bad, headers=self.headers).status_code == 409
+        assert self.client.put(url, json={**body, "payment_method": "hitpay"}, headers=self.headers).status_code == 422
+        assert self._take_cash(second).status_code == 200
+        assert self.client.put(url, json=body, headers=self.headers).status_code == 409
+        assert not self.session.get(models.Order, first, populate_existing=True).paid_at
+        assert len(self._all_print_jobs(first)) == 3
+
+    def test_combined_counter_rejects_another_table_and_rolls_back_missing_receipt(self):
+        self._permanent_qr()
+        self._set_online_payment(False)
+        first, second = self._counter_round("one"), self._counter_round("two")
+        url = f"/tables/{self.table_id}/counter-payment"
+        body = self._combined_body([first, second])
+        table = self.session.get(models.Table, self.table_id)
+        other = models.Table(name="Other", tenant_id=table.tenant_id, floor_id=table.floor_id, is_active=True)
+        self.session.add(other)
+        self.session.flush()
+        order = self.session.get(models.Order, second)
+        order.table_id = other.id
+        self.session.commit()
+        assert self.client.put(url, json=body, headers=self.headers).status_code == 409
+        order.table_id = self.table_id
+        self.session.commit()
+        with patch.object(main, "enqueue_customer_receipt", return_value=None):
+            assert self.client.put(url, json=body, headers=self.headers).status_code == 409
+        self.session.expire_all()
+        for oid in (first, second):
+            order = self.session.get(models.Order, oid)
+            assert not order.paid_at and not order.counter_payment_group and not order.refund_basis
+            assert len(self._all_print_jobs(oid)) == 3
+
     def test_permanent_qr_counter_rounds_are_independent_until_staff_tallies(self):
         menu = self._permanent_qr()
         self._set_online_payment(False)

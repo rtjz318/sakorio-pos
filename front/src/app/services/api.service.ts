@@ -1453,6 +1453,7 @@ export interface Order {
   staff_terminal_checkout?: boolean;
   requires_hitpay?: boolean;
   counter_payment_requested?: boolean;
+  counter_payment_group?: string | null;
   table_name: string;
   table_id?: number | null;
   table_token?: string | null;
@@ -2728,6 +2729,22 @@ export class ApiService {
   prepareTerminalPayment(orderId: number): Observable<{ order_id: number; total_cents: number; status: 'terminal_ready' }> {
     return this.http.post<{ order_id: number; total_cents: number; status: 'terminal_ready' }>(
       `${this.apiUrl}/orders/${orderId}/prepare-terminal-payment`, {},
+    );
+  }
+
+  payCounterOrders(tableId: number, payment: {
+    checkout_id: string;
+    payment_method: 'cash' | 'card_terminal';
+    expected_total_cents: number;
+    orders: { order_id: number; total_cents: number }[];
+  }) {
+    return this.http.put<{ order_ids: number[]; total_cents: number }>(
+      `${this.apiUrl}/tables/${tableId}/counter-payment`, payment,
+    ).pipe(
+      timeout(15000),
+      retry({ count: 1, delay: err => err.status === 0 || err.status >= 500 || err.name === 'TimeoutError'
+        ? of(null) : throwError(() => err) }),
+      tap(result => this.printerWorker.wake(result.order_ids[0])),
     );
   }
 

@@ -975,6 +975,7 @@ class Order(TenantMixin, table=True):
     last_submission_key: str | None = Field(default=None, max_length=128, index=True)
     last_submission_at: datetime | None = None
     staff_hold_rounds: dict[str, str] | None = Field(default=None, sa_column=_json_column())
+    counter_payment_group: str | None = Field(default=None, max_length=36)
 
     # Payment tracking
     paid_at: datetime | None = None
@@ -1541,6 +1542,18 @@ class OrderItemUpdate(SQLModel):
 
 class OrderItemCancel(SQLModel):
     reason: str  # Required reason when cancelling ready items (for tax authorities)
+
+
+class CounterBillPart(SQLModel):
+    order_id: int = Field(gt=0)
+    total_cents: StrictInt = Field(gt=0)
+
+
+class CounterBillPayment(SQLModel):
+    checkout_id: UUID
+    payment_method: Literal["cash", "card_terminal", "terminal"]
+    expected_total_cents: StrictInt = Field(gt=0)
+    orders: list[CounterBillPart] = Field(min_length=2, max_length=100)
 
 
 class OrderMarkPaid(SQLModel):

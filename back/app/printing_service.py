@@ -10,7 +10,7 @@ from sqlmodel import Session, select
 
 from . import models
 from .kitchen_stations_util import product_uses_bar_route, resolve_order_item_kds
-from .order_pricing import calculate_order_totals
+from .order_pricing import OrderTotals, calculate_order_totals
 
 
 MAX_RECEIPT_TEXT_LENGTH = 500
@@ -265,6 +265,7 @@ def enqueue_customer_receipt(
     order: models.Order,
     unpaid_bill: bool = False,
     refresh_pending_bill: bool = False,
+    combined_orders: list[models.Order] | None = None,
 ) -> models.PrintJob | None:
     """Queue an unpaid bill or the tenant's paid copies on the customer printer route."""
     if order.id is None:
@@ -298,9 +299,12 @@ def enqueue_customer_receipt(
         add_restaurant_copy(customer_job)
         return customer_job
 
-    items = session.exec(
-        select(models.OrderItem).where(models.OrderItem.order_id == order.id).order_by(models.OrderItem.id)
-    ).all()
+    if combined_orders:
+        items = [item for part in combined_orders for item in sorted(part.items, key=lambda i: i.id)]
+    else:
+        items = session.exec(
+            select(models.OrderItem).where(models.OrderItem.order_id == order.id).order_by(models.OrderItem.id)
+        ).all()
     active_items = [
         item
         for item in items
@@ -311,7 +315,20 @@ def enqueue_customer_receipt(
     if not active_items:
         return None
 
-    totals = calculate_order_totals(active_items, tenant=tenant, order=order)
+    if combined_orders:
+        # Add the original rounded amounts. Repricing the merged lines can change GST by a cent.
+        parts = [calculate_order_totals(o.items, tenant=tenant, order=o) for o in combined_orders]
+        totals = OrderTotals(
+            subtotal_cents=sum(p.subtotal_cents for p in parts),
+            service_charge_percent=parts[0].service_charge_percent,
+            service_charge_cents=sum(p.service_charge_cents for p in parts),
+            tax_cents=sum(p.tax_cents for p in parts),
+            service_tax_cents=sum(p.service_tax_cents for p in parts),
+            tip_cents=sum(p.tip_cents for p in parts),
+            total_cents=sum(p.total_cents for p in parts),
+        )
+    else:
+        totals = calculate_order_totals(active_items, tenant=tenant, order=order)
     currency = (tenant.currency_code or "SGD").upper()
     submitted_at = (order.bill_requested_at if unpaid_bill else order.paid_at) or datetime.now(timezone.utc)
     job = models.PrintJob(
@@ -357,6 +374,9 @@ def enqueue_customer_receipt(
         ),
     )
     _apply_print_profile(job.payload, tenant, order)
+    if combined_orders:
+        job.payload["order_number"] = " + ".join(f"#{o.id}" for o in combined_orders)
+        job.payload["order_ids"] = [o.id for o in combined_orders]
     if job.payload.get("print_profile"):
         rates = {item.tax_rate_percent for item in active_items}
         job.payload.update(

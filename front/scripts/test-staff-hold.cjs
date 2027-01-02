@@ -1,5 +1,5 @@
 // Local Docker bridge, real staff API + PostgreSQL. Run with production-static or extracted APK assets/public.
-// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined | --clear | --menu | --stir-fry]
+// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined | --clear | --menu | --stir-fry | --tickets]
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
@@ -83,7 +83,7 @@ proc.on('exit', () => {
         await page.goto('https://staff.sakorio.com/pos');
         await page.locator('.table-card-main').filter({hasText:'C20'}).click();
       };
-      if (process.argv.includes('--combined') || process.argv.includes('--menu') || process.argv.includes('--stir-fry')) {
+      if (['--combined', '--menu', '--stir-fry', '--tickets'].some(flag => process.argv.includes(flag))) {
         await testCombined(browser, tables[19], page, open, payments, errors);
         return;
       }
@@ -219,7 +219,7 @@ async function testClear(tables, page, button, errors) {
 
 async function testCombined(browser, table, staff, open, payments, errors) {
   const web = path.resolve('front/dist/front/browser');
-  async function phoneRound(name, category) {
+  async function phoneRound(name, category, extras = []) {
     const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
     phone.setDefaultTimeout(10000);
     phone.on('pageerror', e => errors.push(e.message));
@@ -240,6 +240,9 @@ async function testCombined(browser, table, staff, open, payments, errors) {
     await phone.goto('https://phone.invalid/menu/' + table.token + '?qr_access=' + table.qr);
     const menu = category ? phone.getByRole('region', {name:category, exact:true}) : phone;
     await menu.getByRole('button', {name:'Add ' + name + ' to cart', exact:true}).first().click();
+    for (const extra of extras) {
+      await phone.getByRole('button', {name:'Add ' + extra + ' to cart', exact:true}).first().click();
+    }
     await phone.getByRole('button', {name:'Review current cart'}).click();
     if (name === 'Ajitama Egg') {
       const egg = phone.locator('.cart-expanded-content .cart-item-card').filter({hasText:name});
@@ -250,6 +253,66 @@ async function testCombined(browser, table, staff, open, payments, errors) {
     await phone.getByRole('button', {name:'Pay at counter', exact:true}).first().click();
     await phone.getByText(/Your order has been sent to the kitchen/).waitFor();
     await phone.close();
+  }
+  if (process.argv.includes('--tickets')) {
+    const items = ['Sprite', 'D1 French Fries', 'Coca-Cola', 'D3 Cream Croquette'];
+    const checkBills = async (order, expected) => {
+      const bills = await rpc({lane:0});
+      assert.deepEqual(bills.map(j => j.payload.receipt_type), expected);
+      for (const j of bills) {
+        assert.equal(j.order_id, order);
+        assert.deepEqual(j.payload.items.map(i => i.name).sort(), [...items].sort());
+        await rpc({lane:0, finish:j.id, token:j.lease_token});
+      }
+      return bills[0]?.payload.total_cents;
+    };
+    const checkTickets = async (method) => {
+      const jobs = await rpc({lane:1});
+      assert.deepEqual(jobs.map(j => j.payload.station_name), ['FRIED FOOD', 'DRINKS']);
+      assert.equal(jobs[0].order_id, jobs[1].order_id);
+      assert.deepEqual(jobs.map(j => j.payload.items.map(i => i.name).sort()),
+        [[items[1], items[3]], [items[2], items[0]]]);
+      assert.deepEqual(await rpc({lane:0}), []);
+      for (const j of jobs) await rpc({lane:1, finish:j.id, token:j.lease_token});
+      const order = jobs[0].order_id;
+      if (method === 'hold') return checkBills(order, []);
+      if (method === 'counter') {
+        const total = await checkBills(order, ['UNPAID BILL']);
+        const paid = await rpc({staff:true, method:'PUT', path:'/orders/' + order + '/mark-paid',
+          body:JSON.stringify({payment_method:'cash', expected_total_cents:total})});
+        assert.equal(paid.status, 200, paid.body.slice(0, 120));
+        assert.deepEqual(await rpc({lane:1}), []);
+      }
+      await checkBills(order, ['CUSTOMER RECEIPT', 'CUSTOMER RECEIPT']);
+    };
+    for (const service of ['Lunch', 'Dinner']) {
+      await staff.goto('https://staff.sakorio.com/pos');
+      await staff.getByRole('button', {name:'Force ' + service, exact:true}).click();
+      await staff.locator('.meal-options button[aria-pressed=true]:enabled').filter({hasText:service}).waitFor();
+      await open();
+      for (const name of items) {
+        const category = name.startsWith('D') ? 'Izakaya Menu' : 'Drinks';
+        await staff.locator('.pos-service-categories button').filter({hasText:category}).first().click();
+        await staff.locator('.pos-service-product-card').filter({hasText:name}).first().click();
+      }
+      await staff.locator('.pos-service-tabs').getByRole('button', {name:/^Cart/}).click();
+      if (service === 'Lunch') {
+        await staff.locator('.pos-service-cart-actions').getByText('Pay bill').click();
+        await staff.locator('.mode-card').filter({hasText:'Use terminal'}).click();
+        await Promise.all([staff.waitForResponse(r => r.url().includes('/mark-paid')),
+          staff.locator('#pos-drawer-settlement-submit').click()]);
+        await checkTickets('terminal');
+      } else {
+        await staff.locator('.pos-service-cart-actions').getByText('Hold Bill').click();
+        await staff.locator('.service-status').filter({hasText:'Held bill'}).waitFor();
+        await checkTickets('hold');
+      }
+      await phoneRound(items[0], null, items.slice(1));
+      await checkTickets('counter');
+      console.log('PASS', service, 'staff and QR: separate same-table food and drinks, whole bills only');
+    }
+    assert.deepEqual(errors, []);
+    return;
   }
   if (process.argv.includes('--stir-fry')) {
     const toggle = staff.getByRole('switch', {name:/Stir Fry/});

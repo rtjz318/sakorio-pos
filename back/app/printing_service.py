@@ -199,9 +199,22 @@ def enqueue_kitchen_receipts(
     }
     # Once commissioned, the two physical destinations do not depend on which
     # tablet is online. Cover new products as well as the migrated catalogue.
-    lanes = {s.name: s for s in stations} if is_morinaga(tenant) else {}
+    morinaga = is_morinaga(tenant)
+    lanes = {s.name: s for s in stations} if morinaga else {}
     split = EPSON_STATION in lanes and XPRINTER_STATION in lanes
     ramen = _paired_ramen_station(session, tenant, stations) if noodles and not split else None
+    # Catalog checkout may create a linked Product with no local category.
+    # Recover the menu classification in one lookup, without changing the product.
+    uncategorized = [p.id for p in products if not (p.category or "").strip()]
+    catalog_drinks = set()
+    if morinaga and uncategorized:
+        linked = session.exec(
+            select(models.TenantProduct.product_id, models.ProductCatalog)
+            .join(models.ProductCatalog, models.ProductCatalog.id == models.TenantProduct.catalog_id)
+            .where(models.TenantProduct.tenant_id == tenant.id,
+                   models.TenantProduct.product_id.in_(uncategorized))
+        ).all()
+        catalog_drinks = {pid for pid, catalog in linked if product_uses_bar_route(catalog)}
 
     grouped: dict[tuple[int | None, str, str], list[dict]] = defaultdict(list)
     for line in lines:
@@ -214,15 +227,20 @@ def enqueue_kitchen_receipts(
             grouped[(lanes[XPRINTER_STATION].id, XPRINTER_STATION, "kitchen")].append(line)
             continue
         if split:
-            # Separate cuts on the same Epson agent, not a new bar station.
-            label = "DRINKS" if product_uses_bar_route(product) else "FRIED FOOD"
-            grouped[(lanes[EPSON_STATION].id, label, "kitchen")].append(line)
-            continue
-        station_id, station_name, route = resolve_order_item_kds(product, tenant, station_by_id)
-        if (ramen and product and product.id in noodles and route == "kitchen"
-                and (station_id is None or (station_name or "").strip().casefold() == "kitchen")):
-            station_id, station_name = ramen.id, ramen.name
-        label = station_name or ("Bar" if route == "bar" else "Kitchen")
+            station_id, label, route = lanes[EPSON_STATION].id, "FRIED FOOD", "kitchen"
+        else:
+            station_id, station_name, route = resolve_order_item_kds(product, tenant, station_by_id)
+            if (ramen and product and product.id in noodles and route == "kitchen"
+                    and (station_id is None or (station_name or "").strip().casefold() == "kitchen")):
+                station_id, station_name = ramen.id, ramen.name
+            label = station_name or ("Bar" if route == "bar" else "Kitchen")
+        # The physical destination can be shared. Always reserve a distinct cut
+        # for drinks, including during single-printer setup or station renames.
+        if morinaga:
+            if product_uses_bar_route(product) or (product and product.id in catalog_drinks):
+                label = "DRINKS"
+            elif label in (EPSON_STATION, "DRINKS"):
+                label = "FRIED FOOD"
         grouped[(station_id, label, route)].append(line)
 
     batch_id = staff_round_id or ("paid-release" if order.payment_before_prep else uuid4().hex)
@@ -230,10 +248,10 @@ def enqueue_kitchen_receipts(
     jobs: list[models.PrintJob] = []
     sequence = 0
     # Keep food ahead of drinks even when the guest selected drinks first.
-    groups = sorted(grouped, key=lambda key: key[1] == "DRINKS") if split else grouped
+    groups = sorted(grouped, key=lambda key: key[1] == "DRINKS") if morinaga else grouped
     for station_id, station_name, route in groups:
         station_lines = grouped[(station_id, station_name, route)]
-        for items in _prep_slips(station_lines, grouped=is_morinaga(tenant)):
+        for items in _prep_slips(station_lines, grouped=morinaga):
             sequence += 1
             job = models.PrintJob(
                 tenant_id=tenant.id,

@@ -92,6 +92,29 @@ def test_morinaga_epson_groups_food_and_drinks_per_submission():
                for job in jobs)
 
 
+def test_morinaga_separates_drinks_even_without_the_exact_station_pair():
+    tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False,
+                           default_kitchen_station_id=10)
+    products = [models.Product(id=i, tenant_id=3, name=name, category=category,
+                               price_cents=500, kitchen_station_id=10)
+                for i, name, category in [(1, "Sprite", "Drinks"), (2, "D1 Fries", "Izakaya Menu"),
+                                          (3, "Asahi", "Drinks"), (4, "A1 Kimchi", "Quick Bites")]]
+    for names in [(EPSON_STATION,), ("Shared kitchen", XPRINTER_STATION), ("DRINKS",), ()]:
+        stations = [models.KitchenStation(id=i * 10, tenant_id=3, name=name)
+                    for i, name in enumerate(names, 1)]
+        food, drinks = enqueue_kitchen_receipts(
+            _Session(stations, products), tenant=tenant, table=models.Table(id=7, tenant_id=3, name="C10"),
+            order=models.Order(id=55, tenant_id=3, table_id=7),
+            lines=[{"name": p.name, "product_id": p.id, "quantity": 1} for p in products],
+        )
+        assert food.kitchen_station_id == drinks.kitchen_station_id == (10 if names else None)
+        assert food.dedupe_key != drinks.dedupe_key
+        assert food.payload["station_name"] != "DRINKS"
+        assert drinks.payload["station_name"] == "DRINKS"
+        assert [row["name"] for row in food.payload["items"]] == ["D1 Fries", "A1 Kimchi"]
+        assert [row["name"] for row in drinks.payload["items"]] == ["Sprite", "Asahi"]
+
+
 def test_only_morinaga_aburi_chashu_overrides_the_epson_route():
     for tenant_id, demo, expected in [(3, False, 20), (3, True, 10), (4, False, 10)]:
         tenant = models.Tenant(id=tenant_id, name="Morinaga Ramen Izakaya", is_demo=demo)

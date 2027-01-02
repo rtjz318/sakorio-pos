@@ -26,7 +26,7 @@ _BAR_CATEGORY_TERMS = (
 )
 
 
-def product_uses_bar_route(product: models.Product | None) -> bool:
+def product_uses_bar_route(product: models.Product | models.ProductCatalog | None) -> bool:
     """Return whether a product category belongs on the beverage production lane.
 
     Imported restaurant menus do not consistently use the legacy exact category

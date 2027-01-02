@@ -613,6 +613,38 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(len(self._prep_jobs(first)), 2)
         self.assertEqual(self._all_print_jobs(second), [])
 
+    def test_catalog_drinks_share_the_drinks_cut_not_the_food_cut(self):
+        fries = self.session.get(models.Product, self.product_id)
+        tenant = self.session.get(models.Tenant, fries.tenant_id)
+        tenant.name = "Morinaga Ramen Izakaya"
+        self.enterContext(patch("app.printing_service.MORINAGA_TENANT_ID", tenant.id))
+        fries.name, fries.category = "D1 French Fries", "Izakaya Menu"
+        from app.printing_service import EPSON_STATION, XPRINTER_STATION
+        self.session.add_all([models.KitchenStation(tenant_id=tenant.id, name=name)
+                              for name in (EPSON_STATION, XPRINTER_STATION)])
+        catalog = models.ProductCatalog(name="Cola", normalized_name=uuid4().hex, category="Drinks")
+        tea = models.Product(tenant_id=tenant.id, name="Tea", category="Drinks", price_cents=200)
+        self.session.add_all([catalog, tea])
+        self.session.flush()
+        cola = models.TenantProduct(tenant_id=tenant.id, catalog_id=catalog.id, name="Cola", price_cents=300)
+        self.session.add(cola)
+        self.session.commit()
+        self._set_online_payment(False)
+        result = self.client.post(f"/menu/{self.token}/order", json={
+            "qr_access": self.qr, "table_session_started_at": self.visit, "session_id": "catalog-phone",
+            "items": [{"source": "tenant_product", "product_id": cola.id, "quantity": 1},
+                      {"source": "product", "product_id": fries.id, "quantity": 1},
+                      {"source": "product", "product_id": tea.id, "quantity": 2}],
+        })
+        assert result.status_code == 200, result.text
+        oid = result.json()["order_id"]
+        assert self._request_counter_payment(oid, owner="catalog-phone").status_code == 200
+        jobs = self._prep_jobs(oid)
+        assert len(jobs) == 2
+        assert {j.payload["station_name"]: [i["name"] for i in j.payload["items"]] for j in jobs} == {
+            "FRIED FOOD": ["D1 French Fries"], "DRINKS": ["Cola", "Tea"],
+        }
+
     def test_morinaga_cutover_and_tablet_pairing(self):
         ramen = self.session.get(models.Product, self.product_id)
         tenant = self.session.get(models.Tenant, ramen.tenant_id)

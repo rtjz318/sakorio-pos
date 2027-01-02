@@ -97,6 +97,97 @@ class TestPaidFirstOrders(PgClientTestCase):
             "payment_method": "cash", "expected_total_cents": total,
         }, headers=self.headers)
 
+    def _hold_body(self, bill_id=None, **changes):
+        return {"table_id": self.table_id, "bill_id": bill_id, "round_id": str(uuid4()),
+                "items": [{"product_id": self.product_id, "quantity": 1}], **changes}
+
+    def _hold(self, body, status=200):
+        response = self.client.post("/orders/staff/hold", json=body, headers=self.headers)
+        assert response.status_code == status, response.text
+        return response.json()
+
+    def test_dinner_held_rounds_only_print_new_items_then_one_terminal_bill(self):
+        self._permanent_qr()
+        tenant = self.session.get(models.Tenant, self.session.get(models.Table, self.table_id).tenant_id)
+        tenant.prices_include_tax, tenant.service_charge_percent = False, 10
+        gst = models.Tax(tenant_id=tenant.id, name="GST", rate_percent=9, valid_from=datetime(2025, 1, 1).date())
+        self.session.add(gst)
+        self.session.flush()
+        tenant.default_tax_id = gst.id
+        self.session.commit()
+        assert self.client.get("/tables/with-status", headers=self.headers).json()[0]["staff_dinner_holds"]
+        first = self._hold_body()
+        oid = self._hold(first)["order_id"]
+        assert self._hold(first)["duplicate"]
+        assert oid in self._kitchen_ids()
+        assert len(self._all_print_jobs(oid)) == 1
+        line = self.session.get(models.Order, oid).items[0]
+        served = self.client.put(f"/orders/{oid}/items/{line.id}/status", headers=self.headers,
+                                 json={"status": "delivered"})
+        assert served.status_code == 200, served.text
+        second = self._hold_body(oid)
+        assert self._hold(second)["order_id"] == oid
+        assert self._hold(first)["duplicate"]
+        third = self._hold_body(oid, items=[{"source": "open_item", "name": "Special", "price_cents": 1580, "quantity": 1}])
+        assert self._hold(third)["order_id"] == oid
+        self.session.expire_all()
+        bill = self.client.get("/orders", headers=self.headers).json()[0]
+        assert bill["staff_bill_held"] and not bill["paid_at"] and not bill["counter_payment_requested"]
+        assert len(bill["items"]) == 3 and bill["subtotal_cents"] == 4140
+        assert bill["service_charge_cents"] == 414 and bill["tax_cents"] == 409
+        assert bill["total_cents"] == 4963
+        assert len(self._all_print_jobs(oid)) == 3
+        assert sorted(j.payload["items"][0]["name"] for j in self._prep_jobs(oid)) == ["QA ramen", "QA ramen", "Special"]
+        assert self._take_cash(oid, total=1535).status_code == 409
+        paid = self.client.put(f"/orders/{oid}/mark-paid", headers=self.headers,
+                               json={"payment_method": "card_terminal", "expected_total_cents": 4963})
+        assert paid.status_code == 200, paid.text
+        assert self._hold(second)["duplicate"]
+        self._hold(self._hold_body(oid), 409)
+        assert self._take_cash(oid, total=4963).status_code != 200
+        jobs = self._all_print_jobs(oid)
+        assert len(jobs) == 5
+        copies = [j.payload for j in jobs if j.job_type == "customer_receipt"]
+        assert {j["station_name"] for j in copies} == {"Customer Copy", "Restaurant Copy"}
+        assert all(j["total_cents"] == 4963 and len(j["items"]) == 3 for j in copies)
+        assert self._hold(self._hold_body())["order_id"] != oid
+
+    def test_dinner_hold_is_staff_only_and_never_merges_qr_orders(self):
+        menu = self._permanent_qr()
+        body = self._hold_body()
+        assert self.client.post("/orders/staff/hold", json=body).status_code in (401, 403)
+        with patch.object(main, "lunch_menu_active", return_value=True):
+            self._hold(body, 409)
+            assert not self.client.get("/tables/with-status", headers=self.headers).json()[0]["staff_dinner_holds"]
+        qr = self._draft(owner="guest")
+        self._hold(self._hold_body(qr), 409)
+        oid = self._hold(body)["order_id"]
+        self._hold(self._hold_body(), 409)
+        self._hold({**body, "items": [{"product_id": self.product_id, "quantity": 2}]}, 409)
+        other = self._draft("qr-2", owner="other")
+        assert self._hold(self._hold_body(oid))["order_id"] == oid
+        for owner, expected in [("guest", qr), ("other", other), ("unknown", None)]:
+            current = self.client.get(menu + "/order", params={"qr_access": self.qr, "session_id": owner})
+            assert (current.json()["order"] or {}).get("id") == expected
+        assert self._take_cash(oid).status_code == 200
+        for draft in (qr, other):
+            assert not self._all_print_jobs(draft)
+            assert self.session.get(models.Order, draft).paid_at is None
+        assert len(self._all_print_jobs(oid)) == 4
+
+    def test_dinner_hold_remove_item_before_cash_and_reject_stale_table(self):
+        self._permanent_qr()
+        oid = self._hold(self._hold_body())["order_id"]
+        self._hold(self._hold_body(oid, items=[{"source": "open_item", "name": "Side", "quantity": 1, "price_cents": 500}]))
+        self.session.expire_all()
+        side = next(i for i in self.session.get(models.Order, oid).items if i.product_name == "Side")
+        removed = self.client.delete(f"/orders/{oid}/items/{side.id}", headers=self.headers)
+        assert removed.status_code == 200 and removed.json()["new_total_cents"] == 1280
+        assert len(self._prep_jobs(oid)) == 1
+        assert self._take_cash(oid, total=1280).status_code == 200
+        self._hold(self._hold_body(oid), 409)
+        assert len(self._all_print_jobs(oid)) == 3
+
     def test_staff_open_item_lunch_checkout(self):
         self._check_staff_open_item_checkout(lunch=True)
 

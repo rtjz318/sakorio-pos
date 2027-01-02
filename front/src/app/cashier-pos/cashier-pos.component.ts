@@ -1243,7 +1243,8 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   <div>
                     <h2>{{ serviceTable.name }}</h2>
                     <span class="service-status" [class.service-status--live]="!!serviceTable.active_order_id">
-                      {{ serviceTable.active_order_id ? 'Live order #' + serviceTable.active_order_id : getTableStateLabel(serviceTable) }}
+                      {{ heldBill() ? 'Held bill #' + heldBill()?.id + ' · ' + formatPrice(heldBill()?.total_cents || 0) :
+                        serviceTable.active_order_id ? 'Live order #' + serviceTable.active_order_id : getTableStateLabel(serviceTable) }}
                     </span>
                     @if (serviceTable.seated_queue_entry; as seatedQueue) {
                       <p class="pos-service-queue-context">
@@ -1412,7 +1413,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                       @if (cartLines().length === 0) {
                         @if (payableLiveBillOrder(); as liveBill) {
                           <div class="pos-service-live-bill">
-                            <strong>Bill #{{ liveBill.id }}</strong>
+                            <strong>{{ liveBill.staff_bill_held ? 'Held bill' : 'Bill' }} #{{ liveBill.id }}</strong>
                             <span>{{ liveBill.items.length }} items · {{ formatPrice(liveBill.total_cents || 0) }}</span>
                           </div>
                           @if (customerPaymentNote(liveBill); as paymentNote) {
@@ -1453,6 +1454,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         }
                       } @else {
                         <div class="pos-service-cart-lines">
+                          @if (heldBill(); as held) {
+                            <div class="pos-service-live-bill">
+                              <strong>Already sent · #{{ held.id }}</strong>
+                              <span>{{ formatPrice(held.total_cents || 0) }}</span>
+                            </div>
+                          }
                           @for (line of cartLines(); track line.lineKey) {
                             <article class="pos-service-cart-line">
                               <div class="pos-service-line-main">
@@ -1489,7 +1496,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <strong>{{ checkoutSummaryTotalCopy() }}</strong>
                         </div>
                         <div class="pos-service-cart-actions">
-                          @if (cartLines().length > 0 && !paymentBeforePrep()) {
+                          @if (cartLines().length > 0 && (!paymentBeforePrep() || dinnerHoldAvailable())) {
                             <button
                               type="button"
                               class="pos-service-submit pos-service-submit--secondary"
@@ -1502,9 +1509,9 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                             type="button"
                             class="pos-service-submit"
                             [attr.aria-label]="'Review bill and pay ' + checkoutSummaryTableCopy()"
-                            (click)="setPosDrawerView('checkout')"
-                            [disabled]="!hasCheckoutWork()">
-                            Pay bill
+                            (click)="heldBill() && cartItemCount() ? sendOrderToKitchen(true) : setPosDrawerView('checkout')"
+                            [disabled]="!hasCheckoutWork() || processingCheckout() || needsReview()">
+                            {{ heldBill() && cartItemCount() ? 'Send & review bill' : 'Pay bill' }}
                           </button>
                         </div>
                       </div>
@@ -1614,17 +1621,22 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                         }
                       </div>
                     } @else {
-                      @if (cartItemCount() > 0 && !paymentBeforePrep()) {
+                      @if (cartItemCount() > 0 && (!paymentBeforePrep() || dinnerHoldAvailable())) {
                           <div class="action-row action-row--secondary">
                             <button
                               type="button"
                               class="btn btn-primary btn-sm"
                               (click)="sendOrderToKitchen()"
                               [disabled]="!canSendOrderToKitchen()">
-                              {{ processingCheckout() ? 'Sending...' : 'Send order to kitchen' }}
+                              {{ processingCheckout() ? 'Sending...' : sendOrderButtonLabel() }}
                             </button>
+                            @if (heldBill()) {
+                              <button type="button" class="btn btn-secondary btn-sm"
+                                [disabled]="!canSendOrderToKitchen()" (click)="sendOrderToKitchen(true)">Send & review bill</button>
+                            }
                           </div>
                       }
+                      @if (!heldBill() || !cartItemCount()) {
                       @if (!billUsesHitPayOnly()) {
                       <div class="pos-service-payment-grid">
                         <button
@@ -1647,7 +1659,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           <strong>Use terminal</strong>
                           <small>Machine confirmed</small>
                         </button>
-                        @if (hitPayConfigured() && !separateStaffCart() && !payableLiveBillOrder()?.counter_payment_requested) {
+                        @if (hitPayConfigured() && !heldBill() && !separateStaffCart() && !payableLiveBillOrder()?.counter_payment_requested) {
                           <button
                             type="button"
                             class="mode-card"
@@ -1688,6 +1700,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                           </button>
                         }
                       </div>
+                      }
                     }
                   </div>
                 } @else if (posDrawerView() === 'orders') {
@@ -6670,6 +6683,12 @@ export class CashierPosComponent {
     return order;
   });
   paymentBeforePrep = computed(() => !!this.settings()?.payment_before_prep);
+  heldBill = computed(() => {
+    const order = this.payableLiveBillOrder();
+    return order?.staff_bill_held ? order : null;
+  });
+  dinnerHoldAvailable = computed(() => !!this.heldBill() ||
+    (!!this.effectiveCheckoutTable()?.staff_dinner_holds && !this.payableLiveBillOrder()));
   hitPayConfigured = computed(() => !!(this.settings()?.tenant_hitpay_configured || this.settings()?.hitpay_api_key?.trim()));
   checkoutItemCount = computed(() => {
     const liveBillItems = this.checkoutExistingOrderItemCount();
@@ -6826,7 +6845,7 @@ export class CashierPosComponent {
     if (this.payableLiveBillOrder()?.staff_terminal_checkout) return 'card_terminal';
     if (this.billUsesHitPayOnly()) return 'hitpay';
     const mode = this.selectedSettlementMode();
-    if (mode === 'hitpay' && (this.separateStaffCart() || !this.hitPayConfigured() || this.payableLiveBillOrder()?.counter_payment_requested)) {
+    if (mode === 'hitpay' && (this.heldBill() || this.separateStaffCart() || !this.hitPayConfigured() || this.payableLiveBillOrder()?.counter_payment_requested)) {
       return 'card_terminal';
     }
     return mode;
@@ -6856,7 +6875,7 @@ export class CashierPosComponent {
 
   canSendOrderToKitchen = computed(() =>
     !this.needsReview() &&
-    !this.paymentBeforePrep() &&
+    (!this.paymentBeforePrep() || this.dinnerHoldAvailable()) &&
     !!this.effectiveCheckoutTable() &&
     this.cartItemCount() > 0 &&
     !this.cartTableConflict() &&
@@ -7186,7 +7205,11 @@ export class CashierPosComponent {
       takeUntilDestroyed(this.destroyRef),
     ).subscribe(() => void this.refreshDraftPrices());
     this.api.orderUpdates$.pipe(
-      filter(event => ['payment_requested', 'item_removed', 'order_cancelled'].includes(event.type)),
+      filter(event => ['payment_requested', 'item_removed', 'order_cancelled'].includes(event.type) ||
+        (!this.processingCheckout() && (
+          (event.staff_bill_held && ['new_order', 'items_added'].includes(event.type)) ||
+          (event.type === 'order_paid' && this.orders().some(o => o.id === event.order_id && o.staff_bill_held))
+        ))),
       auditTime(200),
       takeUntilDestroyed(this.destroyRef),
     ).subscribe(() => void this.refreshPosData({
@@ -7470,7 +7493,7 @@ export class CashierPosComponent {
   private restoreParkedCart(table: CanvasTable): void {
     if (table.id == null || this.cartLines().length || this.processingCheckout()) return;
     const order = this.tableCurrentOrder(table);
-    if (order && !this.isPaid(order) && !this.isPendingPhoneBill(order) && (order.payment_before_prep || order.online_checkout_started)) return;
+    if (order && !this.isPaid(order) && !order.staff_bill_held && !this.isPendingPhoneBill(order) && (order.payment_before_prep || order.online_checkout_started)) return;
     const tableId = table.id;
     const draft = this.parkedCarts()[tableId];
     if (!draft) return;
@@ -7725,6 +7748,7 @@ export class CashierPosComponent {
   }
 
   settlementSummaryCaption(): string {
+    if (this.heldBill()) return this.cartItemCount() ? 'New items not yet sent' : 'All rounds · one payment';
     if (this.separateStaffCart()) return `New items only · unpaid QR #${this.pendingPhoneBill()?.id} not included.`;
     if (this.hasPayableLiveBill() && this.cartItemCount() > 0) {
       return 'Settle the live bill with the new items together.';
@@ -7739,6 +7763,7 @@ export class CashierPosComponent {
   }
 
   settlementActionSupportCopy(): string {
+    if (this.heldBill()) return 'Earlier rounds have already been sent to the kitchen.';
     if (this.qrOrderRequiresHitPay()) return 'HitPay must confirm this QR order before the kitchen receives it.';
     if (this.payableLiveBillOrder()?.payment_before_prep && this.cartItemCount() > 0) {
       return 'Pay the existing round separately before adding items. Clear the local cart to settle it here.';
@@ -7759,6 +7784,7 @@ export class CashierPosComponent {
   }
 
   sendOrderButtonLabel(): string {
+    if (this.dinnerHoldAvailable()) return 'Hold Bill';
     if (this.hasPayableLiveBill()) {
       return 'Send add-on round';
     }
@@ -8413,7 +8439,7 @@ export class CashierPosComponent {
     const table = this.cartTargetTable();
     const outstandingBill = this.payableLiveBillOrder();
     return !!table && !this.paidTableNeedsClose(table) &&
-      (!!this.pendingPhoneBill() || (!outstandingBill?.online_checkout_started && !outstandingBill?.payment_before_prep));
+      (!!this.heldBill() || !!this.pendingPhoneBill() || (!outstandingBill?.online_checkout_started && !outstandingBill?.payment_before_prep));
   }
 
   updateLineNotes(lineKey: string, notes: string): void {
@@ -8713,9 +8739,10 @@ export class CashierPosComponent {
     this.syncSelectionToQuery(tableId, orderId);
   }
 
-  async sendOrderToKitchen(): Promise<void> {
-    if (this.needsReview()) return;
-    if (this.paymentBeforePrep()) {
+  async sendOrderToKitchen(reviewAfter = false): Promise<void> {
+    if (this.needsReview() || this.processingCheckout() || this.cartTableConflict()) return;
+    const holding = this.dinnerHoldAvailable();
+    if (this.paymentBeforePrep() && !holding) {
       this.error.set('Collect and record payment before sending this round to the kitchen.');
       return;
     }
@@ -8744,20 +8771,31 @@ export class CashierPosComponent {
         notes: handoffPrefill?.note?.trim() || undefined,
       };
 
-      const orderResponse = await firstValueFrom(
-        this.api.createStaffOrder({
-          table_id: tableId,
-          ...payload,
-        }),
-      );
+      const request = { table_id: tableId, ...payload };
+      const orderResponse = await firstValueFrom(holding
+        ? this.api.holdStaffRound(request, liveBill?.id)
+        : this.api.createStaffOrder(request));
       const orderId = Number(orderResponse?.order_id);
       if (!Number.isFinite(orderId) || orderId <= 0) {
         throw new Error('The backend did not return a valid order id.');
       }
 
+      this.clearCart();
+      if (holding) {
+        this.dismissCheckoutOutcome();
+        if (this.isViewingTable(tableId)) {
+          this.selectSavedOrder(tableId, orderId);
+          this.posDrawerView.set(reviewAfter ? 'checkout' : 'menu');
+        }
+        this.notice.set(`${table.name} · Round sent to kitchen · Bill #${orderId} held`);
+        await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+        if (!this.orders().some(o => o.id === orderId && o.staff_bill_held)) {
+          this.error.set(`Round already submitted. Check bill #${orderId} before ordering again.`);
+        }
+        return;
+      }
       this.selectedOrderId.set(orderId);
       this.syncSelectionToQuery(tableId, orderId);
-      this.clearCart();
       this.posDrawerView.set('checkout');
       this.notice.set(
         liveBill
@@ -8766,11 +8804,11 @@ export class CashierPosComponent {
       );
       await this.refreshCreatedOrder(orderId);
     } catch (err) {
-      if (isMenuPriceChanged(err)) await this.refreshDraftPrices();
+      if (isMenuPriceChanged(err) || (holding && (err as {status?: number})?.status === 409)) await this.refreshDraftPrices();
       this.error.set(
         this.getRecoverableCashierErrorMessage(
           err,
-          'Unable to send the order to the kitchen. Your cart is still safe here; retry sending the ticket or refresh the board before taking payment.',
+          'Could not confirm this round. Check the table before sending again.',
         ),
       );
     } finally {
@@ -9258,7 +9296,7 @@ export class CashierPosComponent {
       this.scrollToPaymentDock();
       return;
     }
-    if (linkedOrder && !this.isPaid(linkedOrder) && this.isClosedOrder(linkedOrder)) {
+    if (linkedOrder && !linkedOrder.staff_bill_held && !this.isPaid(linkedOrder) && this.isClosedOrder(linkedOrder)) {
       this.notice.set(`${table.name} is ready for payment. Collect it from the checkout dock.`);
       this.scrollToPaymentDock();
       return;
@@ -9564,6 +9602,8 @@ export class CashierPosComponent {
   }
 
   getTableSaleSummary(table: CanvasTable): string {
+    const held = this.openOrders().find(o => o.table_id === table.id && o.staff_bill_held);
+    if (held) return `Held · ${this.formatPrice(held.total_cents || 0)}`;
     const serviceOrder = this.tableServiceOrder(table);
     if (serviceOrder && !this.isClosedOrder(serviceOrder) && !this.isPaid(serviceOrder)) {
       return `Bill #${serviceOrder.id} live`;
@@ -9778,6 +9818,7 @@ export class CashierPosComponent {
   }
 
   paymentLabel(order: Order): string {
+    if (order.staff_bill_held && !this.isPaid(order)) return 'Held · Unpaid';
     const normalizedMethod = this.orderPaymentMethodNormalized(order);
     const normalized =
       normalizedMethod === 'cash'
@@ -9930,6 +9971,8 @@ export class CashierPosComponent {
       const bills = this.ordersForCurrentVisit(table).filter(o => !this.isPaid(o));
       const selected = bills.find(o => o.id === this.selectedOrderId());
       if (selected) return selected;
+      const held = bills.find(o => o.staff_bill_held);
+      if (held) return held;
       if (bills.length) return bills.find(o => !this.isPendingPhoneBill(o)) ?? bills[0];
     }
     if (table.active_order_id != null) {

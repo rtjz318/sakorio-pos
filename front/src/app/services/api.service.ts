@@ -17,6 +17,9 @@ import {
   shareReplay,
   switchMap,
   takeUntil,
+  timeout,
+  retry,
+  throwError,
 } from 'rxjs';
 import { environment } from '../../environments/environment';
 import { isCustomerPublicHost } from '../shared/host-portal.util';
@@ -1114,6 +1117,7 @@ export interface TablePaymentSummary {
 }
 
 export interface CanvasTable extends Table {
+  staff_dinner_holds?: boolean;
   payment_before_prep?: boolean;
   status?: 'available' | 'occupied' | 'reserved';
   /** Finer state for floor canvas (order pipeline vs seated without order). From GET /tables/with-status. */
@@ -1444,6 +1448,7 @@ export interface Order {
   id: number;
   payment_before_prep?: boolean;
   prep_released_at?: string | null;
+  staff_bill_held?: boolean;
   online_checkout_started?: boolean;
   staff_terminal_checkout?: boolean;
   requires_hitpay?: boolean;
@@ -3033,6 +3038,29 @@ export class ApiService {
 
   createStaffOrder(order: StaffOrderCreate): Observable<any> {
     return this.http.post(`${this.apiUrl}/orders/staff`, order);
+  }
+
+  private readonly pendingRounds = new Map<number, { draft: string; id: string }>();
+
+  holdStaffRound(order: StaffOrderCreate, billId?: number) {
+    // Keep the same round ID for a manual retry after both responses were lost.
+    const draft = JSON.stringify([this.userSubject.value?.id, billId, order]);
+    const pending = this.pendingRounds.get(order.table_id);
+    const round = pending?.draft === draft ? pending : { draft, id: crypto.randomUUID() };
+    this.pendingRounds.set(order.table_id, round);
+    const body = { ...order, bill_id: billId, round_id: round.id };
+    return this.http.post<{ order_id: number; duplicate?: boolean }>(
+      `${this.apiUrl}/orders/staff/hold`, body,
+    ).pipe(
+      timeout(15000),
+      // Retry the identical round, never submit the same basket as a new order.
+      retry({ count: 1, delay: err => err.status === 0 || err.status >= 500 || err.name === 'TimeoutError'
+        ? of(null) : throwError(() => err) }),
+      tap(result => {
+        if (this.pendingRounds.get(order.table_id) === round) this.pendingRounds.delete(order.table_id);
+        this.printerWorker.wake(result.order_id);
+      }),
+    );
   }
 
   checkoutSeparateStaffOrder(order: StaffOrderCreate & {

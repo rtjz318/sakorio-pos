@@ -8426,6 +8426,7 @@ def list_tables_with_status(
     if not tenant:
         raise HTTPException(status_code=404, detail="Tenant not found")
     tenant_today = datetime.now(timezone.utc).astimezone(_tenant_timezone(tenant)).date()
+    dinner_holds = _always_open(tenant) and not lunch_menu_active(tenant, datetime.now(timezone.utc))
 
     waiter_ids = set()
     floor_ids = set()
@@ -8646,6 +8647,7 @@ def list_tables_with_status(
             "operational_status": operational_status,
             "payment_status": payment_status,
             "payment_before_prep": _paid_first_enabled(tenant),
+            "staff_dinner_holds": dinner_holds,
             "payment_summary": payment_summary,
             "is_active": table.is_active,
             "activated_at": table.activated_at.isoformat() if table.activated_at else None,
@@ -9619,6 +9621,11 @@ def _awaiting_prep_release(order: models.Order) -> bool:
 def _counter_payment_requested(order: models.Order) -> bool:
     return bool(order.payment_before_prep and not _order_is_settled(order) and not order.requires_hitpay
                 and order.bill_requested_at and order.payment_method == "terminal")
+
+
+def _staff_bill_held(order: models.Order) -> bool:
+    return bool(order.staff_hold_rounds and order.prep_released_at and not _order_is_settled(order)
+                and not order.deleted_at and order.status != models.OrderStatus.cancelled)
 
 
 def _guard_frozen_paid_first_order(order: models.Order) -> None:
@@ -14207,6 +14214,7 @@ def create_order(
 def _create_table_order(
     table_token: str, order_data: models.OrderCreate, session: Session, *, from_staff_pos: bool,
     separate_sale: tuple[models.SeparateStaffCheckout, models.User] | None = None,
+    dinner_round: tuple[models.StaffDinnerRound, models.User] | None = None,
     background_tasks: BackgroundTasks | None = None,
 ) -> dict:
     table = session.exec(
@@ -14250,6 +14258,36 @@ def _create_table_order(
         raise HTTPException(status_code=404, detail="Restaurant not found")
     paid_first = _paid_first_enabled(tenant)
     requires_hitpay = paid_first and not from_staff_pos
+    held_order = None
+    if dinner_round:
+        submission, staff = dinner_round
+        if not from_staff_pos or not always_open or staff.tenant_id != tenant.id:
+            raise HTTPException(403, "Dinner holds are not available for this restaurant.")
+        round_key = str(submission.round_id)
+        round_digest = hashlib.sha256(f"{staff.id}:{submission.model_dump_json()}".encode()).hexdigest()
+        # The table lock serializes new bills. Lock the bill too, against final payment.
+        candidates = session.exec(select(models.Order).where(
+            models.Order.table_id == table.id, models.Order.tenant_id == tenant.id,
+            (models.Order.staff_hold_rounds[round_key].as_string().is_not(None)) |
+            (models.Order.paid_at.is_(None) & models.Order.deleted_at.is_(None)
+             & (models.Order.status != models.OrderStatus.cancelled)
+             & models.Order.staff_hold_rounds.is_not(None)),
+        ).with_for_update().execution_options(populate_existing=True)).all()
+        for candidate in candidates:
+            rounds = candidate.staff_hold_rounds or {}
+            if round_key in rounds:
+                if rounds[round_key] != round_digest:
+                    raise HTTPException(409, "This round has already been submitted with different items.")
+                return {"status": "duplicate_ignored", "order_id": candidate.id, "duplicate": True}
+            if _staff_bill_held(candidate) and _live_round(session, candidate, table):
+                held_order = candidate
+        if submission.bill_id != (held_order.id if held_order else None):
+            raise HTTPException(409, "The held bill changed. Refresh the table and review it before sending.")
+        if held_order and (held_order.requires_hitpay or held_order.hitpay_checkout_started_at
+                           or held_order.staff_terminal_checkout or held_order.bill_requested_at):
+            raise HTTPException(409, "Payment has already started on this bill.")
+        if not held_order and lunch_menu_active(tenant, datetime.now(timezone.utc)):
+            raise HTTPException(409, "Lunch is active. Refresh the menu before ordering.")
     if requires_hitpay and tenant.customer_online_payment_enabled and (
         not _tenant_hitpay_api_key(tenant) or not _tenant_hitpay_webhook_salt(tenant)
     ):
@@ -14331,7 +14369,9 @@ def _create_table_order(
     ):
         raise HTTPException(409, "Counter checkout is unavailable. Refresh the menu before ordering.")
     order = None
-    if always_open and not from_staff_pos:
+    if dinner_round:
+        order = held_order
+    elif always_open and not from_staff_pos:
         # Serialize edits with payment. Retire the old order and insert the complete
         # replacement in one transaction, so a bad basket leaves its link intact.
         draft = _guest_draft(session, table, order_data.session_id, lock=True)
@@ -14423,7 +14463,8 @@ def _create_table_order(
         is_new_order = False
 
     payment_request_withdrawn = False
-    _guard_frozen_paid_first_order(order)
+    if not dinner_round:
+        _guard_frozen_paid_first_order(order)
     if order.hitpay_payment_request_id:
         raise HTTPException(
             status_code=409,
@@ -14485,6 +14526,7 @@ def _create_table_order(
     # Add order items. Keep only this request's lines for station receipt routing.
     order_date = order.created_at.date() if order.created_at else date.today()
     print_lines: list[dict] = []
+    round_items: list[models.OrderItem] = []
     price_time = datetime.now(timezone.utc)
     lunch_only = lunch_menu_active(tenant, price_time)
     service_day = price_time.astimezone(_tenant_timezone(tenant)).date()
@@ -14706,7 +14748,8 @@ def _create_table_order(
         # must never reprice an earlier line, including across lunch boundaries.
         raw_lm = getattr(item, "line_modifiers", None)
         norm_modifiers, lm_summary = validate_and_normalize_line_modifiers(raw_lm)
-        existing_items = session.exec(
+        # A new round is a fresh kitchen line even if a prior bowl is still cooking.
+        existing_items = [] if dinner_round else session.exec(
             select(models.OrderItem).where(
                 models.OrderItem.order_id == order.id,
                 models.OrderItem.product_id == effective_product_id,
@@ -14769,6 +14812,8 @@ def _create_table_order(
                 tax_amount_cents=line_tax_cents if effective_tax else None,
             )
             session.add(order_item)
+            if dinner_round:
+                round_items.append(order_item)
 
         print_lines.append(
             {
@@ -14805,6 +14850,14 @@ def _create_table_order(
             payment_method=checkout.payment_method, expected_total_cents=checkout.expected_total_cents,
         ), alongside_qr_id=checkout.qr_order_id)
 
+    if dinner_round:
+        order.staff_hold_rounds = {**(order.staff_hold_rounds or {}), round_key: round_digest}
+        order.prep_released_at = datetime.now(timezone.utc)
+        enqueue_kitchen_receipts(session, tenant=tenant, table=table, order=order,
+                                 lines=print_lines, staff_round_id=round_key)
+        if getattr(tenant, "inventory_tracking_enabled", False):
+            deduct_inventory_for_order(session, order, tenant, staff.id, items=round_items)
+
     if order_data.counter_checkout:
         # Save the entire dinner order and queue prep in the same transaction.
         # Do not depend on the phone staying online for two more round trips.
@@ -14831,13 +14884,14 @@ def _create_table_order(
 
     # Publish to Redis for real-time updates
     publish_order_update(table.tenant_id, {
-        "type": "payment_pending" if order.payment_before_prep else ("new_order" if is_new_order else "items_added"),
+        "type": "payment_pending" if order.payment_before_prep and not dinner_round else ("new_order" if is_new_order else "items_added"),
+        "staff_bill_held": bool(dinner_round),
         "order_id": order.id,
         "table_name": table.name,
         "status": order.status.value,
         "created_at": order.created_at.isoformat(),
         "payment_request_withdrawn": payment_request_withdrawn,
-    }, table_id=table.id)
+    }, table_id=None if dinner_round else table.id)
 
     return JSONResponse(content={
         "status": "created" if is_new_order else "updated",
@@ -14847,6 +14901,21 @@ def _create_table_order(
         "payment_request_withdrawn": payment_request_withdrawn,
         "payment_before_prep": order.payment_before_prep,
     })
+
+
+@app.post("/orders/staff/hold")
+def hold_staff_dinner_bill(
+    submission: models.StaffDinnerRound,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.TABLE_ACTIVATE, Permission.ORDER_READ))],
+    session: Session = Depends(get_session),
+):
+    table = session.get(models.Table, submission.table_id)
+    if not table or table.tenant_id != current_user.tenant_id:
+        raise HTTPException(404, "Table not found")
+    return _create_table_order(table.token, models.StaffTableOrder(
+        items=submission.items, customer_name=submission.customer_name, notes=submission.notes,
+        staff_access=_sign_staff_menu_token(table.token),
+    ), session, from_staff_pos=True, dinner_round=(submission, current_user))
 
 
 @app.post("/orders/staff/checkout")
@@ -15574,6 +15643,7 @@ def list_orders(
             "payment_before_prep": order.payment_before_prep,
             "requires_hitpay": order.requires_hitpay,
             "counter_payment_requested": _counter_payment_requested(order),
+            "staff_bill_held": _staff_bill_held(order),
             "prep_released_at": order.prep_released_at.isoformat() if order.prep_released_at else None,
             "online_checkout_started": bool(order.hitpay_checkout_started_at and not order.staff_terminal_checkout),
             "staff_terminal_checkout": order.staff_terminal_checkout,
@@ -16558,7 +16628,7 @@ def update_order_item_status(
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     if order.payment_before_prep and (
-        not order.prep_released_at or not (order.paid_at or _counter_payment_requested(order))
+        not order.prep_released_at or not (order.paid_at or _counter_payment_requested(order) or _staff_bill_held(order))
         or order.status == models.OrderStatus.cancelled or order.deleted_at
     ):
         raise HTTPException(status_code=409, detail="Preparation is unavailable until payment is confirmed.")
@@ -16956,7 +17026,7 @@ def _remove_unpaid_lines(
         ).with_for_update()).all()
         if any(a.verified_paid_at for a in attempts):
             raise HTTPException(409, "HitPay received a payment on an earlier link. Review it before removing items.")
-    if _counter_payment_requested(order) or (_awaiting_prep_release(order) and _always_open(tenant)):
+    if _staff_bill_held(order) or _counter_payment_requested(order) or (_awaiting_prep_release(order) and _always_open(tenant)):
         # Staff can remove a terminal handoff or an older guest's unpaid round.
         # Keep its old payment identity for reconciliation, never reuse the URL.
         if order.hitpay_checkout_started_at or order.hitpay_payment_request_id:
@@ -18282,7 +18352,7 @@ def create_hitpay_payment_request(
             raise HTTPException(status_code=409, detail="This round is not active for payment.")
         if order.staff_terminal_checkout:
             raise HTTPException(409, "Staff switched this bill to terminal payment. Do not pay online.")
-        if _counter_payment_requested(order):
+        if _staff_bill_held(order) or _counter_payment_requested(order):
             if check_only:
                 return {"status": "not_started", "order_id": order.id}
             raise HTTPException(409, "This bill is awaiting payment at the counter.")

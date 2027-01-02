@@ -974,6 +974,7 @@ class Order(TenantMixin, table=True):
     # protection without changing the one-live-bill-per-table model.
     last_submission_key: str | None = Field(default=None, max_length=128, index=True)
     last_submission_at: datetime | None = None
+    staff_hold_rounds: dict[str, str] | None = Field(default=None, sa_column=_json_column())
 
     # Payment tracking
     paid_at: datetime | None = None
@@ -1507,6 +1508,11 @@ class StaffOrderCreate(SQLModel):
     customer_name: str | None = None
     latitude: float | None = None
     longitude: float | None = None
+
+
+class StaffDinnerRound(StaffOrderCreate):
+    round_id: UUID
+    bill_id: int | None = Field(default=None, gt=0)
 
 
 class SeparateStaffCheckout(StaffOrderCreate):

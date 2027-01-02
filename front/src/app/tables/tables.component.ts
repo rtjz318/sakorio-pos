@@ -1119,11 +1119,22 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
                           {{ activatingTableId() === serviceTable.id ? 'Opening table…' : 'Open table for QR ordering' }}
                         </button>
                       } @else {
-                        <button type="button" class="quick-submit" (click)="submitQuickOrder()" [disabled]="!quickOrderCart().length || quickOrderSubmitting() || needsReview()">
-                          {{ serviceTable.payment_before_prep
-                            ? (quickOrderSubmitting() ? 'Saving…' : 'Save for payment')
-                            : (quickOrderSubmitting() ? 'Sending…' : (serviceTable.active_order_id ? 'Add to order & kitchen' : 'Open table & send')) }}
-                        </button>
+                        @if (quickDinnerHold()) {
+                          <button type="button" class="quick-submit quick-hold" (click)="submitQuickOrder(true)"
+                            [disabled]="!quickOrderCart().length || quickOrderLoading() || quickOrderSubmitting() || needsReview()">
+                            {{ quickOrderSubmitting() ? 'Sending…' : 'Hold Bill' }}
+                          </button>
+                        }
+                        @if (quickHeldBill(); as held) {
+                          <button type="button" class="quick-submit" [disabled]="quickOrderCart().length > 0 || quickOrderSubmitting()"
+                            (click)="openPosForTable(serviceTable, held.id)">Review bill · {{ formatQuickMoney(held.total_cents || 0) }}</button>
+                        } @else {
+                          <button type="button" class="quick-submit" (click)="submitQuickOrder()" [disabled]="!quickOrderCart().length || quickOrderSubmitting() || needsReview()">
+                            {{ serviceTable.payment_before_prep
+                              ? (quickOrderSubmitting() ? 'Saving…' : 'Save for payment')
+                              : (quickOrderSubmitting() ? 'Sending…' : (serviceTable.active_order_id ? 'Add to order & kitchen' : 'Open table & send')) }}
+                          </button>
+                        }
                       }
                     </div>
                   </aside>
@@ -2525,6 +2536,7 @@ function getInitialTablesViewMode(): 'tiles' | 'table' {
     .quick-cart-footer > div strong { color: #1f2b25; }
     .quick-submit { width: 100%; min-height: 3.25rem; margin-top: 0.75rem; border: 0; border-radius: 14px; background: #d75632; color: #fff; font-size: 0.98rem; font-weight: 850; cursor: pointer; }
     .quick-submit:disabled { opacity: 0.45; cursor: not-allowed; }
+    .quick-hold { background: #0f766e; }
     .quick-empty { padding: 3rem 1rem; color: #68736d; text-align: center; }
     .quick-orders-view { flex: 1; overflow: auto; padding: 1.25rem 1.5rem 1.5rem; }
     .quick-orders-heading { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: 1rem; }
@@ -2804,6 +2816,10 @@ export class TablesComponent implements OnInit {
   quickOrderView = signal<'menu' | 'orders' | 'history' | 'move' | 'qr'>('menu');
   quickOrderProducts = signal<Product[]>([]);
   quickTableOrders = signal<Order[]>([]);
+  quickHeldBill = computed(() => this.quickTableOrders().find(order =>
+    order.table_id === this.quickOrderTable()?.id && order.is_current_table_session && order.staff_bill_held));
+  quickDinnerHold = computed(() => !!this.quickHeldBill() ||
+    !!this.tables().find(t => t.id === this.quickOrderTable()?.id)?.staff_dinner_holds);
   quickOrderLoading = signal(false);
   quickOrderSubmitting = signal(false);
   quickMovingBill = signal(false);
@@ -3046,7 +3062,10 @@ export class TablesComponent implements OnInit {
     });
     this.api.orderUpdates$.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(event => {
       const tableId = this.quickOrderTable()?.id;
-      if (event.type === 'lunch_specials_changed' && tableId) this.refreshQuickMenu(tableId, true);
+      if (event.type === 'lunch_specials_changed') {
+        if (tableId) this.refreshQuickMenu(tableId, true);
+        else this.refreshDinnerAvailability();
+      }
     });
     this.tablesArea.setArea('list');
     const v = this.route.snapshot.queryParamMap.get('view');
@@ -3163,6 +3182,7 @@ export class TablesComponent implements OnInit {
   openQuickTable(table: CanvasTable, view: 'menu' | 'orders' | 'history' | 'move' | 'qr' = 'menu'): void {
     if (!table.id) return;
     this.quickOrderTable.set(table);
+    this.quickTableOrders.set([]);
     this.quickOrderView.set(view);
     this.quickOrderSearch.set('');
     this.quickOrderCategory.set('All items');
@@ -3209,6 +3229,7 @@ export class TablesComponent implements OnInit {
     });
     this.api.getOrders(true).subscribe({
       next: (orders) => {
+        if (this.quickOrderTable()?.id !== tableId) return;
         this.quickTableOrders.set(
           orders
             .filter((order) => order.table_id === tableId)
@@ -3225,7 +3246,16 @@ export class TablesComponent implements OnInit {
     });
   }
 
+  private refreshDinnerAvailability(): void {
+    const previous = this.tables();
+    this.api.getTablesWithStatus().subscribe({
+      next: tables => { if (this.tables() === previous) this.tables.set(tables); },
+      error: () => { /* Keep the last known state. The server checks eligibility on send. */ },
+    });
+  }
+
   private refreshQuickMenu(tableId: number, repriceCart = false, onDone?: () => void): void {
+    if (repriceCart) this.refreshDinnerAvailability();
     this.api.getProducts().subscribe({
       next: (products) => {
         if (this.quickOrderTable()?.id === tableId) {
@@ -3430,7 +3460,7 @@ export class TablesComponent implements OnInit {
     }));
   }
 
-  submitQuickOrder(): void {
+  submitQuickOrder(hold = false): void {
     if (this.needsReview()) return;
     const table = this.quickOrderTable();
     if (!table?.id || !this.quickOrderCart().length || this.quickOrderSubmitting()) return;
@@ -3445,7 +3475,9 @@ export class TablesComponent implements OnInit {
     this.quickOrderError.set('');
     this.quickOrderSuccess.set('');
 
-    const send = () => this.api.createStaffOrder({ table_id: table.id!, items }).subscribe({
+    const draft = { table_id: table.id, items };
+    const send = () => (hold ? this.api.holdStaffRound(draft, this.quickHeldBill()?.id)
+      : this.api.createStaffOrder(draft)).subscribe({
       next: (response) => {
         const orderId = Number(response?.order_id || table.active_order_id || 0) || null;
         const updatedTable = { ...table, is_active: true, active_order_id: orderId };
@@ -3454,7 +3486,7 @@ export class TablesComponent implements OnInit {
         this.quickOrderCart.set([]);
         this.quickOrderSubmitting.set(false);
         const itemCount = items.reduce((sum, item) => sum + item.quantity, 0);
-        this.quickOrderSuccess.set(response?.payment_before_prep
+        this.quickOrderSuccess.set(hold ? `Sent to kitchen · Bill #${orderId} held` : response?.payment_before_prep
           ? 'Order saved. Collect and record payment in POS to send it to the kitchen.'
           : `${itemCount} item${itemCount === 1 ? '' : 's'} sent to the kitchen.`);
         this.loadQuickTableData(table.id!);
@@ -3462,6 +3494,7 @@ export class TablesComponent implements OnInit {
       error: (err) => {
         this.quickOrderSubmitting.set(false);
         this.quickOrderError.set(this.apiErr.fromHttpError(err, 'Could not add items to this table.'));
+        if (hold && err.status === 409) this.loadQuickTableData(table.id!);
         if (isMenuPriceChanged(err)) this.refreshQuickMenu(table.id!, true);
       },
     });
@@ -3584,12 +3617,12 @@ export class TablesComponent implements OnInit {
     });
   }
 
-  openPosForTable(table: CanvasTable): void {
+  openPosForTable(table: CanvasTable, orderId?: number): void {
     if (!table.id) return;
     void this.router.navigate(['/pos'], {
       queryParams: {
         tableId: table.id,
-        orderId: table.active_order_id ?? null,
+        orderId: orderId ?? table.active_order_id ?? null,
       },
     });
   }

@@ -92,6 +92,33 @@ def test_morinaga_epson_groups_food_and_drinks_per_submission():
                for job in jobs)
 
 
+def test_only_morinaga_aburi_chashu_overrides_the_epson_route():
+    for tenant_id, demo, expected in [(3, False, 20), (3, True, 10), (4, False, 10)]:
+        tenant = models.Tenant(id=tenant_id, name="Morinaga Ramen Izakaya", is_demo=demo)
+        stations = [models.KitchenStation(id=i, tenant_id=tenant_id, name=name)
+                    for i, name in [(10, EPSON_STATION), (20, XPRINTER_STATION)]]
+        products = [
+            models.Product(id=i, tenant_id=tenant_id, name=name, category=category,
+                           price_cents=800, kitchen_station_id=10)
+            for i, name, category in [
+                (1, "Aburi Chashu (Seared)", "Izakaya Menu"),
+                (2, "A16 Aburi (Seared) Chashu (5 Slices)", "Quick Bites"),
+                (3, "A15 Spicy Negi Chashu", "Quick Bites"),
+                (4, "Pork Chashu Fried Rice", "Rice"),
+            ]
+        ]
+        jobs = enqueue_kitchen_receipts(
+            _Session(stations, products), tenant=tenant,
+            table=models.Table(id=7, tenant_id=tenant_id, name="C10"),
+            order=models.Order(id=55, tenant_id=tenant_id, table_id=7),
+            lines=[{"product_id": p.id, "name": p.name, "quantity": 1} for p in products],
+        )
+        assert [(i["name"], j.kitchen_station_id) for j in jobs for i in j.payload["items"]] == [
+            (products[0].name, expected), (products[1].name, expected),
+            (products[2].name, 10), (products[3].name, 10),
+        ]
+
+
 def test_morinaga_open_items_share_xprinter_slip_with_ramen_not_epson():
     tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False)
     stations = [models.KitchenStation(id=i, tenant_id=3, name=name)

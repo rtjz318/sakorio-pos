@@ -625,7 +625,12 @@ class TestPaidFirstOrders(PgClientTestCase):
         ]
         old_xp, old_epson = [models.KitchenStation(tenant_id=tenant.id, name=name)
                             for name in ("Ramen — Printer 1", "Other Food & Drinks — Printer 2")]
-        self.session.add_all([old_xp, old_epson, dry, food, drink])
+        aburi, a16 = [
+            models.Product(tenant_id=tenant.id, name=name, category=category, price_cents=800)
+            for name, category in [("Aburi Chashu (Seared)", "Izakaya Menu"),
+                                   ("A16 Aburi (Seared) Chashu (5 Slices)", "Quick Bites")]
+        ]
+        self.session.add_all([old_xp, old_epson, dry, food, drink, aburi, a16])
         self.session.commit()
         pair = "/printing/morinaga/pair"
         assert self.client.post(pair, headers=self.headers).status_code == 409
@@ -667,6 +672,14 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert [p.kitchen_station_id for p in (ramen, dry, food, drink)] == [
             old_xp.id, old_xp.id, old_epson.id, old_epson.id,
         ]
+        assert aburi.kitchen_station_id == a16.kitchen_station_id == old_epson.id
+        aburi_sql = (path / "20270102173000_morinaga_aburi_printer.sql").read_text(encoding="utf-8")
+        for expected_changes in (2, 0):
+            update = self.session.execute(text(aburi_sql.replace("t.id = 3", f"t.id = {tenant.id}")))
+            assert update.rowcount == expected_changes
+            self.session.commit()
+        assert aburi.kitchen_station_id == a16.kitchen_station_id == old_xp.id
+        assert food.kitchen_station_id == drink.kitchen_station_id == old_epson.id
         assert all(j.held_for_review == (j.job_type == "kitchen_receipt") for j in self._all_print_jobs(old))
         lease = "/printer-agent/jobs/lease?limit=10"
         assert self.client.post(lease, headers={"X-Printer-Agent-Token": legacy["token"]}).status_code == 401
@@ -687,16 +700,17 @@ class TestPaidFirstOrders(PgClientTestCase):
         dry.kitchen_station_id = old_epson.id
         self.session.commit()
         lines = [{"product_id": p.id, "quantity": qty}
-                 for p, qty in [(drink, 2), (ramen, 1), (dry, 1), (food, 1)]]
+                 for p, qty in [(drink, 2), (ramen, 1), (dry, 1), (food, 1), (a16, 1)]]
         lines.append({"source": "open_item", "name": "Special", "quantity": 1, "price_cents": 500})
         result = self.client.post("/orders/staff", headers=self.headers, json={
             "table_id": self.table_id, "items": lines,
         })
         order_id = result.json()["order_id"]
         assert self.client.put(f"/orders/{order_id}/mark-paid", headers=self.headers, json={
-            "payment_method": "card_terminal", "expected_total_cents": 5780,
+            "payment_method": "card_terminal", "expected_total_cents": 6580,
         }).status_code == 200
-        for index, expected in [(0, [[("C1", 1)], [("Tea", 2)]]), (1, [[("QA ramen", 1), ("T4", 1), ("Special", 1)]]),
+        ramen_slip = [("QA ramen", 1), ("T4", 1), (a16.name, 1), ("Special", 1)]
+        for index, expected in [(0, [[("C1", 1)], [("Tea", 2)]]), (1, [ramen_slip]),
                                 (0, []), (1, ["Restaurant Copy", "Customer Copy"]), (1, []), (0, [])]:
             jobs = self.client.post(lease, headers=auth[index]).json()
             if expected and isinstance(expected[0], list):
@@ -716,12 +730,12 @@ class TestPaidFirstOrders(PgClientTestCase):
         result = self.client.post(f"/menu/{self.token}/order", json={
             "qr_access": self.qr, "session_id": "mor-phone", "idempotency_key": "after-printer-change",
             "table_session_started_at": self.visit,
-            "items": [{"product_id": p.id, "quantity": 1} for p in (ramen, dry, food, drink)],
+            "items": [{"product_id": p.id, "quantity": 1} for p in (ramen, dry, food, drink, aburi)],
         })
         counter_id = result.json()["order_id"]
         assert self._request_counter_payment(counter_id, owner="mor-phone").status_code == 200
         xp, = self.client.post(lease, headers=auth[1]).json()
-        assert [i["name"] for i in xp["payload"]["items"]] == ["QA ramen", "T4"]
+        assert [i["name"] for i in xp["payload"]["items"]] == ["QA ramen", "T4", aburi.name]
         assert self.client.post(f"/printer-agent/jobs/{xp['id']}/complete", headers=auth[1],
                                 json={"lease_token": xp["lease_token"]}).status_code == 200
         assert self.client.post(lease, headers=auth[1]).json() == []
@@ -749,7 +763,7 @@ class TestPaidFirstOrders(PgClientTestCase):
         assert payload["print_profile"] == "morinaga-unpaid-v1"
         assert payload["order_number"] == f"#{tenant.id}-{counter_id}"
         assert payload["order_source"] == "Table QR" and payload["payment_method"] is None
-        assert payload["total_cents"] == 4280 and payload["items"][0]["unit_price_cents"] == 1280
+        assert payload["total_cents"] == 5080 and payload["items"][0]["unit_price_cents"] == 1280
         assert {"address", "registration", "phone", "logo_filename", "tax_rate_percent"} <= payload.keys()
         assert self.client.post(f"/printer-agent/jobs/{bill['id']}/complete", headers=auth[1],
                                 json={"lease_token": bill["lease_token"]}).status_code == 200

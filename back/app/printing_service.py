@@ -19,6 +19,10 @@ MAX_RECEIPT_ITEMS = 100
 MORINAGA_TENANT_ID = 3
 EPSON_STATION = "P1 Epson - Other Food & Drinks"
 XPRINTER_STATION = "P2 Xprinter - Ramen & Dry Ramen"
+MORINAGA_ABURI_CHASHU = frozenset({
+    "aburi chashu (seared)",
+    "a16 aburi (seared) chashu (5 slices)",
+})
 
 
 def is_morinaga(tenant: models.Tenant) -> bool:
@@ -202,10 +206,11 @@ def enqueue_kitchen_receipts(
     grouped: dict[tuple[int | None, str, str], list[dict]] = defaultdict(list)
     for line in lines:
         product = product_by_id.get(line.get("product_id"))
-        # Staff Open Items have an explicit null product ID, regardless of name or service.
-        # Keep them on the Xprinter even if the Epson station is being reconfigured.
+        # Both Aburi listings and staff Open Items belong to the ramen cook,
+        # even if the Epson station is being reconfigured.
         open_item = "product_id" in line and line["product_id"] is None
-        if (open_item and XPRINTER_STATION in lanes) or (split and product and product.id in noodles):
+        aburi = product is not None and (product.name or "").strip().casefold() in MORINAGA_ABURI_CHASHU
+        if XPRINTER_STATION in lanes and (open_item or aburi or (split and product and product.id in noodles)):
             grouped[(lanes[XPRINTER_STATION].id, XPRINTER_STATION, "kitchen")].append(line)
             continue
         if split:

@@ -219,7 +219,7 @@ async function testClear(tables, page, button, errors) {
 
 async function testCombined(browser, table, staff, open, payments, errors) {
   const web = path.resolve('front/dist/front/browser');
-  async function phoneRound(name) {
+  async function phoneRound(name, category) {
     const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, serviceWorkers: 'block' });
     phone.setDefaultTimeout(10000);
     phone.on('pageerror', e => errors.push(e.message));
@@ -238,7 +238,8 @@ async function testCombined(browser, table, staff, open, payments, errors) {
       await route.fulfill({status:result.status, body:result.body, contentType:result.type});
     });
     await phone.goto('https://phone.invalid/menu/' + table.token + '?qr_access=' + table.qr);
-    await phone.getByRole('button', {name:'Add ' + name + ' to cart', exact:true}).first().click();
+    const menu = category ? phone.getByRole('region', {name:category, exact:true}) : phone;
+    await menu.getByRole('button', {name:'Add ' + name + ' to cart', exact:true}).first().click();
     await phone.getByRole('button', {name:'Review current cart'}).click();
     if (name === 'Ajitama Egg') {
       const egg = phone.locator('.cart-expanded-content .cart-item-card').filter({hasText:name});
@@ -256,16 +257,19 @@ async function testCombined(browser, table, staff, open, payments, errors) {
     const cards = staff.locator('.pos-service-product-copy');
     for (const [category, names] of [
       ['Tsukumen & Mazesoba', ['T2 Spicy Tsukemen', 'M1 Mazesoba Dry Noodles', 'Ajitama Egg']],
+      ['Ramen', ['R3 Kotteri Collagen Ramen', 'Ajitama Egg']],
       ['Quick Bites', ['A1 Kimchi', 'A9 Cold Tofu']],
       ['Rice Category', ['Rice', 'Half Rice']],
     ]) {
-      await categories.filter({hasText:category}).click();
+      const chip = categories.filter({hasText:category});
+      await chip.click();
+      await staff.locator('.pos-service-categories button.active').filter({hasText:category}).waitFor();
       await cards.getByText(names[0], {exact:true}).waitFor();
       const labels = await cards.locator('strong').allTextContents();
       assert.deepEqual(labels.map(s => s.trim()).sort(), names.sort());
       if (names.includes('Ajitama Egg')) {
         assert((await cards.filter({hasText:'Ajitama Egg'}).locator('b').innerText()).includes('2.00'));
-        await phoneRound('Ajitama Egg');
+        await phoneRound('Ajitama Egg', category);
       }
     }
     assert.equal(await categories.filter({hasText:/Ready Quick Bites|Dry Noodle Menu/}).count(), 0);
@@ -274,10 +278,10 @@ async function testCombined(browser, table, staff, open, payments, errors) {
       await phoneRound(name);
     }
     const audit = await rpc({audit:true});
-    assert.equal(audit.orders.length, 3);
-    assert.equal(audit.jobs.filter(j => j.station === 'P2 Xprinter - Ramen & Dry Ramen').length, 1);
+    assert.equal(audit.orders.length, 4);
+    assert.equal(audit.jobs.filter(j => j.station === 'P2 Xprinter - Ramen & Dry Ramen').length, 2);
     assert.equal(audit.jobs.filter(j => j.station === 'FRIED FOOD').length, 2);
-    assert.equal(audit.jobs.filter(j => j.kind === 'UNPAID BILL').length, 3);
+    assert.equal(audit.jobs.filter(j => j.kind === 'UNPAID BILL').length, 4);
     assert.deepEqual(errors, []);
     console.log('PASS POS categories, prices, QR extra eggs and rice, kitchen tickets and counter bills');
     return;

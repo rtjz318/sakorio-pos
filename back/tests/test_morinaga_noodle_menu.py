@@ -36,10 +36,13 @@ class TestMorinagaNoodles(PgClientTestCase):
         self.session.add_all([table, xp, owner, rice, half, side])
         self.session.commit()
         path = Path(__file__).resolve().parents[1] / "migrations"
-        sql = (path / "20270102153000_morinaga_ajitama_rice_photos.sql").read_text(encoding="utf-8")
+        migrations = [SQL, (path / "20270102153000_morinaga_ajitama_rice_photos.sql").read_text(encoding="utf-8"),
+                      (path / "20270102160000_morinaga_ramen_ajitama.sql").read_text(encoding="utf-8")]
         for _ in range(2):
-            for stmt in MigrationRunner(path)._split_sql_statements(sql):
-                self.session.execute(text(stmt))
+            # Simulate the old Ramen-wide size backfill when migrations are replayed.
+            for sql in migrations:
+                for stmt in MigrationRunner(path)._split_sql_statements(sql):
+                    self.session.execute(text(stmt))
             self.session.commit()
         assert rice.image_filename == half.image_filename == "rice.jpg"
         assert side.category == "Quick Bites"
@@ -49,17 +52,19 @@ class TestMorinagaNoodles(PgClientTestCase):
             tenant.lunch_specials_enabled = tenant.force_lunch = lunch
             self.session.commit()
             rows = self.client.get(url, params=params).json()["products"]
-            egg, = [p for p in rows if p["name"] == "Ajitama Egg"]
-            assert egg["category"] == "Tsukumen & Mazesoba" and not egg.get("questions")
-            assert egg["image_filename"] == "egg.jpg" and egg["price_cents"] == 200
-            assert self.session.get(models.Product, egg["id"]).kitchen_station_id == xp.id
+            eggs = [p for p in rows if p["name"] == "Ajitama Egg"]
+            assert sorted(p["category"] for p in eggs) == ["Ramen", "Tsukumen & Mazesoba"]
+            for egg in eggs:
+                assert not egg.get("questions")
+                assert egg["image_filename"] == "egg.jpg" and egg["price_cents"] == 200
+                assert self.session.get(models.Product, egg["id"]).kitchen_station_id == xp.id
             response = self.client.post(url + "/order", json={**params, "items": [
-                {"product_id": egg["id"], "quantity": 3}]})
+                {"product_id": egg["id"], "quantity": 3} for egg in eggs]})
             assert response.status_code == 200, response.text
-            line = self.session.exec(select(models.OrderItem).where(
-                models.OrderItem.order_id == response.json()["order_id"])).one()
-            # The same table and session add three more to the existing unpaid line at dinner.
-            assert line.price_cents == 200 and line.quantity == (3 if lunch else 6)
+            lines = self.session.exec(select(models.OrderItem).where(
+                models.OrderItem.order_id == response.json()["order_id"])).all()
+            assert {line.product_id for line in lines} == {egg["id"] for egg in eggs}
+            assert all(line.price_cents == 200 and line.quantity == (3 if lunch else 6) for line in lines)
 
         token = security.create_access_token({"sub": owner.email, "tenant_id": 3, "token_version": owner.token_version})
         with TemporaryDirectory() as folder, patch.object(main, "UPLOADS_DIR", Path(folder)):

@@ -52,8 +52,10 @@ with Session(db.engine,expire_on_commit=False) as s:
         s.execute(text(query))
     add(m.Product,category='Ready Quick Bites',name='A1 Kimchi',price_cents=400,kitchen_station_id=st[1].id)
     add(m.Product,category='Quick Bites',name='A9 Cold Tofu',price_cents=500,kitchen_station_id=st[1].id)
+    for dish in ('Pork Chashu Fried Rice', 'R3 Kimchi Fried Rice', 'Shrimp Fried Rice'):
+        add(m.Product,category='Noodle & Rice Menu',name=dish,price_cents=1380,kitchen_station_id=st[1].id)
     for migration in ('20270102150000_morinaga_menu_categories.sql', '20270102153000_morinaga_ajitama_rice_photos.sql',
-                      '20270102160000_morinaga_ramen_ajitama.sql'):
+                      '20270102160000_morinaga_ramen_ajitama.sql', '20270102163000_morinaga_merge_rice.sql'):
         for query in MigrationRunner(root)._split_sql_statements((root/migration).read_text()):
             s.execute(text(query))
     s.commit()

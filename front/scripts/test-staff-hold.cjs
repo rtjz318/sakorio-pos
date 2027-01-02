@@ -259,12 +259,12 @@ async function testCombined(browser, table, staff, open, payments, errors) {
       ['Tsukumen & Mazesoba', ['T2 Spicy Tsukemen', 'M1 Mazesoba Dry Noodles', 'Ajitama Egg']],
       ['Ramen', ['R3 Kotteri Collagen Ramen', 'Ajitama Egg']],
       ['Quick Bites', ['A1 Kimchi', 'A9 Cold Tofu']],
-      ['Rice Category', ['Rice', 'Half Rice']],
+      ['Rice', ['Rice', 'Half Rice', 'Pork Chashu Fried Rice', 'R3 Kimchi Fried Rice', 'Shrimp Fried Rice']],
     ]) {
       const chip = categories.filter({hasText:category});
       await chip.click();
       await staff.locator('.pos-service-categories button.active').filter({hasText:category}).waitFor();
-      await cards.getByText(names[0], {exact:true}).waitFor();
+      await cards.locator('strong').first().waitFor();
       const labels = await cards.locator('strong').allTextContents();
       assert.deepEqual(labels.map(s => s.trim()).sort(), names.sort());
       if (names.includes('Ajitama Egg')) {
@@ -272,16 +272,18 @@ async function testCombined(browser, table, staff, open, payments, errors) {
         await phoneRound('Ajitama Egg', category);
       }
     }
-    assert.equal(await categories.filter({hasText:/Ready Quick Bites|Dry Noodle Menu/}).count(), 0);
-    for (const [name, price] of [['Rice', '3.00'], ['Half Rice', '1.50']]) {
-      assert((await cards.filter({has:staff.getByText(name, {exact:true})}).locator('b').innerText()).includes(price));
-      await phoneRound(name);
+    assert.equal(await categories.filter({hasText:/Ready Quick Bites|Dry Noodle Menu|Rice Category|Noodle & Rice Menu/}).count(), 0);
+    for (const [name, price] of [['Rice', '3.00'], ['Half Rice', '1.50'], ['Pork Chashu Fried Rice', '13.80'],
+      ['R3 Kimchi Fried Rice', '13.80'], ['Shrimp Fried Rice', '13.80']]) {
+      const card = cards.filter({has:staff.locator('strong').and(staff.getByText(name, {exact:true}))});
+      assert((await card.locator('b').innerText()).includes(price));
+      await phoneRound(name, 'Rice');
     }
     const audit = await rpc({audit:true});
-    assert.equal(audit.orders.length, 4);
+    assert.equal(audit.orders.length, 7);
     assert.equal(audit.jobs.filter(j => j.station === 'P2 Xprinter - Ramen & Dry Ramen').length, 2);
-    assert.equal(audit.jobs.filter(j => j.station === 'FRIED FOOD').length, 2);
-    assert.equal(audit.jobs.filter(j => j.kind === 'UNPAID BILL').length, 4);
+    assert.equal(audit.jobs.filter(j => j.station === 'FRIED FOOD').length, 5);
+    assert.equal(audit.jobs.filter(j => j.kind === 'UNPAID BILL').length, 7);
     assert.deepEqual(errors, []);
     console.log('PASS POS categories, prices, QR extra eggs and rice, kitchen tickets and counter bills');
     return;

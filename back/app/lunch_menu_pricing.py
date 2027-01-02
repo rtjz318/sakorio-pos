@@ -58,6 +58,9 @@ def lunch_category(category: str | None, name: str | None) -> str | None:
     if section in DRY_NOODLE_CATEGORIES or section in {"ramen", "drinks", "rice category"}:
         return category
     dish = (name or "").strip()
+    # The merged Rice section also contains dinner-only fried rice.
+    if section == "rice" and dish.casefold() in {"rice", "half rice"}:
+        return "Rice"
     code = dish.partition(" ")[0].upper()
     if section == "izakaya menu" and (code in _IZAKAYA_CODES or dish.casefold() == "aburi chashu (seared)"):
         return "Izakaya Menu"

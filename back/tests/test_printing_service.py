@@ -99,7 +99,7 @@ def test_morinaga_open_items_share_xprinter_slip_with_ramen_not_epson():
     products = [models.Product(id=i, tenant_id=3, name=name, category=category, price_cents=500)
                 for i, name, category in [(1, "Tea", "Drinks"), (2, "Chicken", "Deep Fried Menu"),
                                           (3, "Mazesoba", "Dry Ramen"), (4, "T1", "Tsukumen & Mazesoba"),
-                                          (5, "Half Rice", "Rice Category"), (6, "Kimchi", "Quick Bites")]]
+                                          (5, "Half Rice", "Rice"), (6, "Kimchi", "Quick Bites")]]
     special = {"product_id": None, "name": "Special drink", "quantity": 2}
 
     def send(stations, lines):

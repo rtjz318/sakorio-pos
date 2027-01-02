@@ -95,13 +95,15 @@ class TestMorinagaNoodles(PgClientTestCase):
         self.session.add_all([epson, table, rice, fried, *bites])
         self.session.commit()
         path = Path(__file__).resolve().parents[1] / "migrations"
-        sql = (path / "20270102150000_morinaga_menu_categories.sql").read_text(encoding="utf-8")
+        migrations = ("20270102150000_morinaga_menu_categories.sql", "20270102163000_morinaga_merge_rice.sql")
         for _ in range(2):
-            for statement in MigrationRunner(path)._split_sql_statements(sql):
-                self.session.execute(text(statement))
+            for filename in migrations:
+                sql = (path / filename).read_text(encoding="utf-8")
+                for statement in MigrationRunner(path)._split_sql_statements(sql):
+                    self.session.execute(text(statement))
             self.session.commit()
         assert rice.kitchen_station_id == epson.id and rice.available_until is None
-        assert fried.category == "Noodle & Rice Menu" and fried.price_cents == 1380
+        assert fried.category == "Rice" and fried.price_cents == 1380
         params = {"qr_access": _sign_public_table_qr_access(table.token)}
         url = f"/menu/{table.token}"
         for lunch in (True, False):
@@ -112,9 +114,14 @@ class TestMorinagaNoodles(PgClientTestCase):
             assert "Ready Quick Bites" not in sections
             assert {p["id"] for p in sections.get("Quick Bites", [])} == (set() if lunch else {p.id for p in bites})
             rows = self.client.get(url, params=params).json()["products"]
-            portions = [p for p in rows if p["category"] == "Rice Category"]
-            for items in (sections["Rice Category"], portions):
-                assert sorted((p["name"], p["price_cents"]) for p in items) == [("Half Rice", 150), ("Rice", 300)]
+            obsolete = {"Rice Category", "Noodle & Rice Menu"}
+            assert obsolete.isdisjoint(sections) and obsolete.isdisjoint(p["category"] for p in rows)
+            portions = [p for p in rows if p["category"] == "Rice"]
+            expected = [("Half Rice", 150), ("Rice", 300)]
+            if not lunch:
+                expected.append(("Shrimp Fried Rice", 1380))
+            for items in (sections["Rice"], portions):
+                assert sorted((p["name"], p["price_cents"]) for p in items) == expected
             assert rice.id in {p["id"] for p in portions}
             result = self.client.post(url + "/order", json={**params, "items": [
                 {"product_id": p["id"], "quantity": 1} for p in portions
@@ -122,7 +129,7 @@ class TestMorinagaNoodles(PgClientTestCase):
             assert result.status_code == 200, result.text
             prices = self.session.exec(select(models.OrderItem.price_cents).where(
                 models.OrderItem.order_id == result.json()["order_id"])).all()
-            assert sorted(prices) == [150, 300]
+            assert sorted(prices) == [price for _, price in expected]
 
     def test_tea_dry_sizes_and_existing_pair(self):
         if self.session.get(models.Tenant, 3):

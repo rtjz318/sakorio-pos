@@ -16,7 +16,7 @@ const menus={
  R:['R3 Kotteri Collagen Ramen',1380,'Regular'],U:['R3 Kotteri Collagen Ramen',1380,'Free Upsize'],L:['R3 Kotteri Collagen Ramen',1480,'Large'],X:['R3 Kotteri Collagen Ramen',1580,'Extra Large'],
  T:['T2 Spicy Tsukemen',1480,'Free Upsize'],M:['M1 Mazesoba Dry Noodles',1280,'Free Upsize'],Y:['T2 Spicy Tsukemen',1580,'Large'],Z:['M1 Mazesoba Dry Noodles',1480,'Extra Large'],A:['Ayataka Green Tea',280],H:['Genmaicha (Hot)',280],C:['C1 Deep Fried Chicken',600,'2 pcs'],K:['C1 Deep Fried Chicken',1100,'4 pcs'],D:['D1 French Fries',500],S:['Coca-Cola',280],P:['Sprite',280],G:['D3 Cream Croquette',1000]};
 const fs=require('node:fs'),path=require('node:path');
-const n=Number(process.argv[3]||200),dir=path.resolve('tmp/dinner-public');
+const n=Number(process.argv[3]||200),dir=path.resolve(process.env.QA_WEB_ROOT||'tmp/dinner-public');
 menus.E=[menus.R[0],1680,'Regular','Boiled seasoned egg','Spring onion'];
 menus.B=[menus.Y[0],1780,'Large','Kimchi'];
 menus.N=[menus.Z[0],1580,'Extra Large','Spring onion'];
@@ -198,7 +198,7 @@ async function main(){
   assert.equal(prints.length,before.jobs.length);
   const summary={results,prints,events,failed:[...failed],before};
   fs.writeFileSync('tmp/'+db+'.json',JSON.stringify(summary));
-  const settled=results.filter((v,i)=>i%8===0);
+  const settled=process.argv.includes('--settle-all')?results:results.filter((v,i)=>i%8===0);
   for(const [i,v] of settled.entries()){
    const pay=amount=>rpc({staff:true,method:'PUT',path:'/orders/'+v.order+'/mark-paid',body:JSON.stringify({payment_method:i%2?'card_terminal':'cash',expected_total_cents:amount})});
    assert.equal((await pay(v.total+1)).status,409);

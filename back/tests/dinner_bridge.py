@@ -100,5 +100,6 @@ def handle(d):
     except Exception as e:
         traceback.print_exc(limit=5)
         send(seq=d['seq'],error=type(e).__name__)
-with ThreadPoolExecutor(max_workers=12) as pool:
-    for line in sys.stdin:pool.submit(handle,json.loads(line))
+if __name__ == "__main__":
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        for line in sys.stdin:pool.submit(handle,json.loads(line))

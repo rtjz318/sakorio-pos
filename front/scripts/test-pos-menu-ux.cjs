@@ -31,6 +31,20 @@ const pendingBill = { id: 41, table_id: 9, status: 'pending', payment_before_pre
 async function pageFor(browser, viewport, pendingOrder = false, onlinePayment = true) {
   const page = await browser.newPage({ viewport });
   page.setDefaultTimeout(8000);
+  // Optionally exercise the release bundle without the dev server or live API.
+  // Register this first so the per-test API routes below take precedence.
+  if (process.env.QA_WEB_ROOT) {
+    const path = require('node:path');
+    const root = path.resolve(process.env.QA_WEB_ROOT);
+    await page.routeWebSocket(/.*/, () => {});
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== base.origin) return route.abort();
+      const file = path.resolve(root, path.extname(url.pathname) ? url.pathname.slice(1) : 'index.html');
+      return file.startsWith(root + path.sep) && require('node:fs').existsSync(file)
+        ? route.fulfill({ path: file }) : route.abort();
+    });
+  }
   await page.route('**/api/**', async route => {
     const req = route.request();
     const path = new URL(req.url()).pathname.replace(/^\/api/, '');

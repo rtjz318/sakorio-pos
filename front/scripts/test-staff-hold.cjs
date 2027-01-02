@@ -1,5 +1,5 @@
 // Local Docker bridge, real staff API + PostgreSQL. Run with production-static or extracted APK assets/public.
-// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined | --clear]
+// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined | --clear | --menu]
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
@@ -83,7 +83,7 @@ proc.on('exit', () => {
         await page.goto('https://staff.sakorio.com/pos');
         await page.locator('.table-card-main').filter({hasText:'C20'}).click();
       };
-      if (process.argv.includes('--combined')) {
+      if (process.argv.includes('--combined') || process.argv.includes('--menu')) {
         await testCombined(browser, tables[19], page, open, payments, errors);
         return;
       }
@@ -243,6 +243,33 @@ async function testCombined(browser, table, staff, open, payments, errors) {
     await phone.getByRole('button', {name:'Pay at counter', exact:true}).first().click();
     await phone.getByText(/Your order has been sent to the kitchen/).waitFor();
     await phone.close();
+  }
+  if (process.argv.includes('--menu')) {
+    await open();
+    const categories = staff.locator('.pos-service-categories button');
+    const cards = staff.locator('.pos-service-product-copy');
+    for (const [category, names] of [
+      ['Tsukumen & Mazesoba', ['T2 Spicy Tsukemen', 'M1 Mazesoba Dry Noodles']],
+      ['Quick Bites', ['A1 Kimchi', 'A9 Cold Tofu']],
+      ['Rice Category', ['Rice', 'Half Rice']],
+    ]) {
+      await categories.filter({hasText:category}).click();
+      await cards.getByText(names[0], {exact:true}).waitFor();
+      const labels = await cards.locator('strong').allTextContents();
+      assert.deepEqual(labels.map(s => s.trim()).sort(), names.sort());
+    }
+    assert.equal(await categories.filter({hasText:/Ready Quick Bites|Dry Noodle Menu/}).count(), 0);
+    for (const [name, price] of [['Rice', '3.00'], ['Half Rice', '1.50']]) {
+      assert((await cards.filter({has:staff.getByText(name, {exact:true})}).locator('b').innerText()).includes(price));
+      await phoneRound(name);
+    }
+    const audit = await rpc({audit:true});
+    assert.equal(audit.orders.length, 2);
+    assert.equal(audit.jobs.filter(j => j.station === 'FRIED FOOD').length, 2);
+    assert.equal(audit.jobs.filter(j => j.kind === 'UNPAID BILL').length, 2);
+    assert.deepEqual(errors, []);
+    console.log('PASS POS categories, prices, both QR rice checkouts, kitchen tickets and counter bills');
+    return;
   }
   for (const name of ['Sprite', 'D1 French Fries', 'Coca-Cola']) await phoneRound(name);
   await open();

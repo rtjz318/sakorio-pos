@@ -98,7 +98,8 @@ def test_morinaga_open_items_share_xprinter_slip_with_ramen_not_epson():
                 for i, name in [(10, EPSON_STATION), (20, XPRINTER_STATION)]]
     products = [models.Product(id=i, tenant_id=3, name=name, category=category, price_cents=500)
                 for i, name, category in [(1, "Tea", "Drinks"), (2, "Chicken", "Deep Fried Menu"),
-                                          (3, "Mazesoba", "Dry Ramen")]]
+                                          (3, "Mazesoba", "Dry Ramen"), (4, "T1", "Tsukumen & Mazesoba"),
+                                          (5, "Half Rice", "Rice Category"), (6, "Kimchi", "Quick Bites")]]
     special = {"product_id": None, "name": "Special drink", "quantity": 2}
 
     def send(stations, lines):
@@ -114,8 +115,8 @@ def test_morinaga_open_items_share_xprinter_slip_with_ramen_not_epson():
         (i["name"], i["quantity"]) for i in j.payload["items"]
     ] for j in jobs} == {
         (10, "DRINKS"): [("Tea", 1)],
-        (10, "FRIED FOOD"): [("Chicken", 1)],
-        (20, XPRINTER_STATION): [("Mazesoba", 1), ("Special drink", 2)],
+        (10, "FRIED FOOD"): [("Chicken", 1), ("Half Rice", 1), ("Kimchi", 1)],
+        (20, XPRINTER_STATION): [("Mazesoba", 1), ("T1", 1), ("Special drink", 2)],
     }
     standalone, = send(stations[1:], [special])
     assert standalone.kitchen_station_id == 20

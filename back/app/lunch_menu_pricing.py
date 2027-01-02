@@ -6,6 +6,7 @@ from typing import Literal
 from zoneinfo import ZoneInfo
 
 from . import models
+from .kitchen_stations_util import DRY_NOODLE_CATEGORIES
 from .settings import settings
 
 _SINGAPORE = ZoneInfo("Asia/Singapore")
@@ -54,7 +55,7 @@ def lunch_menu_active(tenant: models.Tenant | None, now: datetime) -> bool:
 def lunch_category(category: str | None, name: str | None) -> str | None:
     """Project existing products into lunch sections without copying or changing them."""
     section = (category or "").strip().casefold()
-    if section in {"ramen", "dry noodle menu", "dry ramen", "drinks"}:
+    if section in DRY_NOODLE_CATEGORIES or section in {"ramen", "drinks", "rice category"}:
         return category
     dish = (name or "").strip()
     code = dish.partition(" ")[0].upper()
@@ -130,7 +131,7 @@ def lunch_menu_price(
     category = (product.category or "").strip().casefold()
     group = (product.subcategory or "").strip().casefold()
     noodle = category == "ramen" or (
-        category in {"dry noodle menu", "dry ramen"} and tenant.id == 3
+        category in DRY_NOODLE_CATEGORIES and tenant.id == 3
         and not tenant.is_demo and tenant.name.strip().casefold() == "morinaga ramen izakaya"
     )
     if noodle:

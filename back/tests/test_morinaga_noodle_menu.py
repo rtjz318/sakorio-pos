@@ -1,3 +1,4 @@
+from datetime import date
 from pathlib import Path
 
 from sqlalchemy import text
@@ -15,6 +16,52 @@ SQL = (Path(__file__).resolve().parents[1] / "migrations" /
 
 
 class TestMorinagaNoodles(PgClientTestCase):
+    def test_menu_categories_restore_rice_without_duplicating_or_changing_other_food(self):
+        if self.session.get(models.Tenant, 3):
+            self.skipTest("Local fixtures already occupy the launch ID")
+        tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False,
+                               lunch_specials_enabled=True, force_lunch=True)
+        self.session.add(tenant)
+        self.session.flush()
+        epson = models.KitchenStation(tenant_id=3, name=EPSON_STATION)
+        table = models.Table(tenant_id=3, name="Rice QA", is_active=True)
+        rice = models.Product(tenant_id=3, category="Noodle & Rice Menu", name="Rice",
+                              price_cents=200, available_until=date(2025, 1, 1))
+        fried = models.Product(tenant_id=3, category="Noodle & Rice Menu", name="Shrimp Fried Rice", price_cents=1380)
+        bites = [models.Product(tenant_id=3, category="Ready Quick Bites" if i <= 8 else "Quick Bites",
+                                name=f"A{i} Dish", price_cents=400 + i) for i in range(1, 17)]
+        self.session.add_all([epson, table, rice, fried, *bites])
+        self.session.commit()
+        path = Path(__file__).resolve().parents[1] / "migrations"
+        sql = (path / "20270102150000_morinaga_menu_categories.sql").read_text(encoding="utf-8")
+        for _ in range(2):
+            for statement in MigrationRunner(path)._split_sql_statements(sql):
+                self.session.execute(text(statement))
+            self.session.commit()
+        assert rice.kitchen_station_id == epson.id and rice.available_until is None
+        assert fried.category == "Noodle & Rice Menu" and fried.price_cents == 1380
+        params = {"qr_access": _sign_public_table_qr_access(table.token)}
+        url = f"/menu/{table.token}"
+        for lunch in (True, False):
+            tenant.lunch_specials_enabled = tenant.force_lunch = lunch
+            self.session.commit()
+            public = self.client.get("/public/tenants/3/menu").json()["categories"]
+            sections = {c["name"]: c["products"] for c in public}
+            assert "Ready Quick Bites" not in sections
+            assert {p["id"] for p in sections.get("Quick Bites", [])} == (set() if lunch else {p.id for p in bites})
+            rows = self.client.get(url, params=params).json()["products"]
+            portions = [p for p in rows if p["category"] == "Rice Category"]
+            for items in (sections["Rice Category"], portions):
+                assert sorted((p["name"], p["price_cents"]) for p in items) == [("Half Rice", 150), ("Rice", 300)]
+            assert rice.id in {p["id"] for p in portions}
+            result = self.client.post(url + "/order", json={**params, "items": [
+                {"product_id": p["id"], "quantity": 1} for p in portions
+            ]})
+            assert result.status_code == 200, result.text
+            prices = self.session.exec(select(models.OrderItem.price_cents).where(
+                models.OrderItem.order_id == result.json()["order_id"])).all()
+            assert sorted(prices) == [150, 300]
+
     def test_tea_dry_sizes_and_existing_pair(self):
         if self.session.get(models.Tenant, 3):
             self.skipTest("Local fixtures already occupy the launch ID")
@@ -107,7 +154,8 @@ class TestMorinagaNoodles(PgClientTestCase):
         path = Path(__file__).resolve().parents[1] / "migrations"
         for filename in ("20261217205000_morinaga_tea_sizes_and_paid_copies.sql",
                          "20261218070000_morinaga_dry_toppings.sql",
-                         "20261218070000_morinaga_dry_toppings.sql"):
+                         "20261218070000_morinaga_dry_toppings.sql",
+                         "20270102150000_morinaga_menu_categories.sql"):
             for statement in MigrationRunner(path)._split_sql_statements((path / filename).read_text(encoding="utf-8")):
                 self.session.execute(text(statement))
             self.session.commit()
@@ -120,6 +168,7 @@ class TestMorinagaNoodles(PgClientTestCase):
             current = {p["name"].split()[0]: p for p in rows}
             assert any(q["label"] == "Seasoning" for q in current["T1"]["questions"])
             for code in ("T1", "T4"):
+                assert current[code]["category"] == "Tsukumen & Mazesoba"
                 extras, = [q for q in current[code]["questions"] if q["label"] == "Additional toppings"]
                 assert not extras["required"] and extras["options"] == products["R9"]["questions"][1]["options"]
             size, extras = current["T4"]["questions"]

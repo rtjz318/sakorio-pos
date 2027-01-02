@@ -5,6 +5,9 @@ from __future__ import annotations
 from . import models
 
 
+DRY_NOODLE_CATEGORIES = frozenset({"dry noodle menu", "dry ramen", "tsukumen & mazesoba"})
+
+
 _BAR_CATEGORY_TERMS = (
     "beverage",
     "drink",

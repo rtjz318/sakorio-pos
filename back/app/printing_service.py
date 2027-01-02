@@ -9,7 +9,7 @@ from uuid import uuid4
 from sqlmodel import Session, select
 
 from . import models
-from .kitchen_stations_util import product_uses_bar_route, resolve_order_item_kds
+from .kitchen_stations_util import DRY_NOODLE_CATEGORIES, product_uses_bar_route, resolve_order_item_kds
 from .order_pricing import OrderTotals, calculate_order_totals
 
 
@@ -191,7 +191,7 @@ def enqueue_kitchen_receipts(
     product_by_id = {product.id: product for product in products if product.id is not None}
     noodles = {
         product.id for product in products
-        if (product.category or "").strip().casefold() in {"ramen", "dry noodle menu", "dry ramen"}
+        if (product.category or "").strip().casefold() in DRY_NOODLE_CATEGORIES | {"ramen"}
     }
     # Once commissioned, the two physical destinations do not depend on which
     # tablet is online. Cover new products as well as the migrated catalogue.

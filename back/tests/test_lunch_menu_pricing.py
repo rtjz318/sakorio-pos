@@ -65,7 +65,7 @@ def test_lunch_menu_scope_and_selection():
     noon = datetime(2026, 12, 16, 12, tzinfo=SGT)
     for change in ({"id": 4}, {"name": "Other"}, {"is_demo": True}, {"lunch_specials_enabled": False}):
         assert not lunch.lunch_menu_active(tenant.model_copy(update=change), noon)
-    for category in ("Ramen", "Dry Noodle Menu", "Drinks"):
+    for category in ("Ramen", "Dry Noodle Menu", "Tsukumen & Mazesoba", "Drinks", "Rice Category"):
         assert lunch.lunch_category(category, "Any") == category
     for category in ("Ready Quick Bites", "Quick Bites", "Stir Fried Menu", "Other", None):
         assert lunch.lunch_category(category, "C1 Chicken") is None
@@ -86,7 +86,7 @@ def test_service_mode_controls_menu_drinks_and_sizes_together(clock, mode):
     assert lunch.lunch_menu_active(tenant, now) is active
     ramen = lunch.lunch_menu_price(tenant, models.Product(category="Ramen"), 1280, now)
     assert ramen.noodle_lunch is active and ramen.refresh_after_ms > 0
-    for category in ("Dry Noodle Menu", "Dry Ramen"):
+    for category in ("Dry Noodle Menu", "Dry Ramen", "Tsukumen & Mazesoba"):
         dry = lunch.lunch_menu_price(tenant, models.Product(category=category), 1480, now)
         assert dry.noodle_lunch is active and dry.refresh_after_ms == ramen.refresh_after_ms
         assert dry.options(None, "Noodle size")["prices_cents"] == (

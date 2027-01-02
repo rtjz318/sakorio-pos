@@ -5504,8 +5504,7 @@ async def upload_product_image(
     tenant_dir = UPLOADS_DIR / str(current_user.tenant_id) / "products"
     tenant_dir.mkdir(parents=True, exist_ok=True)
 
-    # Delete old image if exists (tenant path or catalog providers/... path)
-    _delete_product_image_on_disk(product.image_filename, current_user.tenant_id)
+    previous_image = product.image_filename
 
     # Generate unique filename
     ext = Path(file.filename or "image.jpg").suffix.lower()
@@ -5522,6 +5521,13 @@ async def upload_product_image(
     session.add(product)
     session.commit()
     session.refresh(product)
+
+    # Two portions can share a photo. Keep the file until the last product replaces it.
+    if previous_image and not session.exec(select(models.Product.id).where(
+        models.Product.tenant_id == current_user.tenant_id,
+        models.Product.image_filename == previous_image,
+    ).limit(1)).first():
+        _delete_product_image_on_disk(previous_image, current_user.tenant_id)
 
     # Get file size for response
     image_size = get_file_size(file_path)

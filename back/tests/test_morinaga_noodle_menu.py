@@ -1,10 +1,12 @@
 from datetime import date
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from sqlalchemy import text
 from sqlmodel import select
 
-from app import models
+from app import main, models, security
 from app.main import _sign_public_table_qr_access
 from app.migrate import MigrationRunner
 from app.printing_service import EPSON_STATION, XPRINTER_STATION
@@ -16,6 +18,61 @@ SQL = (Path(__file__).resolve().parents[1] / "migrations" /
 
 
 class TestMorinagaNoodles(PgClientTestCase):
+    def test_a_la_carte_eggs_and_shared_rice_photo(self):
+        if self.session.get(models.Tenant, 3):
+            self.skipTest("Local fixtures already occupy the launch ID")
+        tenant = models.Tenant(id=3, name="Morinaga Ramen Izakaya", is_demo=False)
+        self.session.add(tenant)
+        self.session.flush()
+        table = models.Table(tenant_id=3, name="Egg QA", is_active=True)
+        xp = models.KitchenStation(tenant_id=3, name=XPRINTER_STATION)
+        owner = models.User(tenant_id=3, email="egg-qa@sakorio.sg", hashed_password="unused",
+                            full_name="QA Owner", role=models.UserRole.owner)
+        rice = models.Product(tenant_id=3, name="Rice", category="Rice Category", price_cents=300)
+        half = models.Product(tenant_id=3, name="Half Rice", category="Rice Category",
+                              price_cents=150, image_filename="rice.jpg")
+        side = models.Product(tenant_id=3, name="A11 Boiled Seasoned Egg", category="Quick Bites",
+                              price_cents=200, image_filename="egg.jpg")
+        self.session.add_all([table, xp, owner, rice, half, side])
+        self.session.commit()
+        path = Path(__file__).resolve().parents[1] / "migrations"
+        sql = (path / "20270102153000_morinaga_ajitama_rice_photos.sql").read_text(encoding="utf-8")
+        for _ in range(2):
+            for stmt in MigrationRunner(path)._split_sql_statements(sql):
+                self.session.execute(text(stmt))
+            self.session.commit()
+        assert rice.image_filename == half.image_filename == "rice.jpg"
+        assert side.category == "Quick Bites"
+        url = f"/menu/{table.token}"
+        params = {"qr_access": _sign_public_table_qr_access(table.token)}
+        for lunch in (True, False):
+            tenant.lunch_specials_enabled = tenant.force_lunch = lunch
+            self.session.commit()
+            rows = self.client.get(url, params=params).json()["products"]
+            egg, = [p for p in rows if p["name"] == "Ajitama Egg"]
+            assert egg["category"] == "Tsukumen & Mazesoba" and not egg.get("questions")
+            assert egg["image_filename"] == "egg.jpg" and egg["price_cents"] == 200
+            assert self.session.get(models.Product, egg["id"]).kitchen_station_id == xp.id
+            response = self.client.post(url + "/order", json={**params, "items": [
+                {"product_id": egg["id"], "quantity": 3}]})
+            assert response.status_code == 200, response.text
+            line = self.session.exec(select(models.OrderItem).where(
+                models.OrderItem.order_id == response.json()["order_id"])).one()
+            # The same table and session add three more to the existing unpaid line at dinner.
+            assert line.price_cents == 200 and line.quantity == (3 if lunch else 6)
+
+        token = security.create_access_token({"sub": owner.email, "tenant_id": 3, "token_version": owner.token_version})
+        with TemporaryDirectory() as folder, patch.object(main, "UPLOADS_DIR", Path(folder)):
+            image = Path(folder) / "3/products/rice.jpg"
+            image.parent.mkdir(parents=True)
+            photo = (path.parent / "app/catalog_images/morinaga/morinaga-noodles-mapo.jpeg").read_bytes()
+            image.write_bytes(photo)
+            for product in (rice, half):
+                response = self.client.post(f"/products/{product.id}/image", headers={"Authorization": f"Bearer {token}"},
+                                            files={"file": ("new.jpg", photo, "image/jpeg")})
+                assert response.status_code == 200, response.text
+                assert image.exists() == (product is rice)
+
     def test_menu_categories_restore_rice_without_duplicating_or_changing_other_food(self):
         if self.session.get(models.Tenant, 3):
             self.skipTest("Local fixtures already occupy the launch ID")

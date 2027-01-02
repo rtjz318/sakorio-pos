@@ -240,6 +240,12 @@ async function testCombined(browser, table, staff, open, payments, errors) {
     await phone.goto('https://phone.invalid/menu/' + table.token + '?qr_access=' + table.qr);
     await phone.getByRole('button', {name:'Add ' + name + ' to cart', exact:true}).first().click();
     await phone.getByRole('button', {name:'Review current cart'}).click();
+    if (name === 'Ajitama Egg') {
+      const egg = phone.locator('.cart-expanded-content .cart-item-card').filter({hasText:name});
+      await egg.locator('.plus').click();
+      await egg.getByText('2', {exact:true}).waitFor();
+      await phone.locator('.cart-expanded-content').getByText(/4\.00/).first().waitFor();
+    }
     await phone.getByRole('button', {name:'Pay at counter', exact:true}).first().click();
     await phone.getByText(/Your order has been sent to the kitchen/).waitFor();
     await phone.close();
@@ -249,7 +255,7 @@ async function testCombined(browser, table, staff, open, payments, errors) {
     const categories = staff.locator('.pos-service-categories button');
     const cards = staff.locator('.pos-service-product-copy');
     for (const [category, names] of [
-      ['Tsukumen & Mazesoba', ['T2 Spicy Tsukemen', 'M1 Mazesoba Dry Noodles']],
+      ['Tsukumen & Mazesoba', ['T2 Spicy Tsukemen', 'M1 Mazesoba Dry Noodles', 'Ajitama Egg']],
       ['Quick Bites', ['A1 Kimchi', 'A9 Cold Tofu']],
       ['Rice Category', ['Rice', 'Half Rice']],
     ]) {
@@ -257,6 +263,10 @@ async function testCombined(browser, table, staff, open, payments, errors) {
       await cards.getByText(names[0], {exact:true}).waitFor();
       const labels = await cards.locator('strong').allTextContents();
       assert.deepEqual(labels.map(s => s.trim()).sort(), names.sort());
+      if (names.includes('Ajitama Egg')) {
+        assert((await cards.filter({hasText:'Ajitama Egg'}).locator('b').innerText()).includes('2.00'));
+        await phoneRound('Ajitama Egg');
+      }
     }
     assert.equal(await categories.filter({hasText:/Ready Quick Bites|Dry Noodle Menu/}).count(), 0);
     for (const [name, price] of [['Rice', '3.00'], ['Half Rice', '1.50']]) {
@@ -264,11 +274,12 @@ async function testCombined(browser, table, staff, open, payments, errors) {
       await phoneRound(name);
     }
     const audit = await rpc({audit:true});
-    assert.equal(audit.orders.length, 2);
+    assert.equal(audit.orders.length, 3);
+    assert.equal(audit.jobs.filter(j => j.station === 'P2 Xprinter - Ramen & Dry Ramen').length, 1);
     assert.equal(audit.jobs.filter(j => j.station === 'FRIED FOOD').length, 2);
-    assert.equal(audit.jobs.filter(j => j.kind === 'UNPAID BILL').length, 2);
+    assert.equal(audit.jobs.filter(j => j.kind === 'UNPAID BILL').length, 3);
     assert.deepEqual(errors, []);
-    console.log('PASS POS categories, prices, both QR rice checkouts, kitchen tickets and counter bills');
+    console.log('PASS POS categories, prices, QR extra eggs and rice, kitchen tickets and counter bills');
     return;
   }
   for (const name of ['Sprite', 'D1 French Fries', 'Coca-Cola']) await phoneRound(name);

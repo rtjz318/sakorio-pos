@@ -61,7 +61,7 @@ from .printing_service import (
 )
 from .public_tenant_menu import sort_menu_drinks
 from .lunch_menu_pricing import (
-    LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting, override_deadline,
+    LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting,
 )
 from .order_pricing import (
     calculate_order_totals,
@@ -3657,7 +3657,7 @@ class ServiceToggle(_BaseModel):
 
 def _lunch_service_settings(tenant: models.Tenant) -> dict:
     now = datetime.now(timezone.utc)
-    mode = lunch_mode(tenant, now)
+    mode = lunch_mode(tenant)
     return {
         "lunch_specials_enabled": None if mode is None else mode != "force_dinner",
         "lunch_mode": mode,
@@ -3693,7 +3693,7 @@ def update_lunch_specials(
     )
     tenant.lunch_specials_enabled = mode != "force_dinner"
     tenant.force_lunch = mode == "force_lunch"
-    tenant.lunch_override_until = override_deadline(datetime.now(timezone.utc)) if mode != "auto" else None
+    tenant.lunch_override_until = None
     session.commit()
     publish_service_setting(tenant.id, session, "lunch_specials_changed", tenant.lunch_specials_enabled)
     if isinstance(setting, LegacyLunchToggle):

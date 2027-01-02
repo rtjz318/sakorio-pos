@@ -28,20 +28,11 @@ def lunch_setting(tenant: models.Tenant | None) -> bool | None:
 LunchMode = Literal["auto", "force_lunch", "force_dinner"]
 
 
-def override_deadline(now: datetime) -> datetime:
-    """A short manual preview never survives a change of service."""
-    local = now.astimezone(_SINGAPORE)
-    boundary = next((datetime.combine(local.date(), t, _SINGAPORE)
-                     for t in (LUNCH_START, LUNCH_END) if local.time() < t), None)
-    return min(now + timedelta(minutes=15), boundary) if boundary else now + timedelta(minutes=15)
-
-
-def lunch_mode(tenant: models.Tenant | None, now: datetime | None = None) -> LunchMode | None:
+def lunch_mode(tenant: models.Tenant | None) -> LunchMode | None:
+    """Manual modes persist. Only Auto consults the Singapore service clock."""
     enabled = lunch_setting(tenant)
     if tenant is None or enabled is None:
         return None
-    if tenant.lunch_override_until and (now or datetime.now(timezone.utc)) >= tenant.lunch_override_until:
-        return "auto"
     if not enabled:
         return "force_dinner"
     return "force_lunch" if tenant.force_lunch else "auto"
@@ -57,7 +48,7 @@ def lunch_menu_active(tenant: models.Tenant | None, now: datetime) -> bool:
     """Only Morinaga's menu has the photographed Izakaya selection."""
     return bool(tenant and tenant.id == 3 and not tenant.is_demo
                 and tenant.name.strip().casefold() == "morinaga ramen izakaya"
-                and lunch_active(lunch_mode(tenant, now), now))
+                and lunch_active(lunch_mode(tenant), now))
 
 
 def lunch_category(category: str | None, name: str | None) -> str | None:
@@ -133,7 +124,7 @@ def lunch_menu_price(
     tenant: models.Tenant | None, product: models.Product | models.ProductCatalog | None,
     base_cents: int | None, now: datetime,
 ) -> LunchMenuPrice | None:
-    mode = lunch_mode(tenant, now)
+    mode = lunch_mode(tenant)
     if mode is None or not product or base_cents is None:
         return None
     category = (product.category or "").strip().casefold()
@@ -144,7 +135,7 @@ def lunch_menu_price(
     )
     if noodle:
         offer = base_cents
-    elif (mode == "force_dinner" and not tenant.lunch_override_until) or category != "drinks":
+    elif mode == "force_dinner" or category != "drinks":
         return None
     elif group == "soft drinks" and base_cents >= 200:
         offer = 200
@@ -161,8 +152,6 @@ def lunch_menu_price(
         boundary = datetime.combine(local.date(), LUNCH_END, _SINGAPORE)
     else:
         boundary = datetime.combine(local.date() + timedelta(days=1), LUNCH_START, _SINGAPORE)
-    if mode != "auto" and tenant.lunch_override_until:
-        boundary = min(boundary, tenant.lunch_override_until)
     remaining = boundary.astimezone(timezone.utc) - now
     # Round up to prevent a client request being scheduled just before the boundary.
     remaining_ms = (remaining // timedelta(microseconds=1) + 999) // 1000

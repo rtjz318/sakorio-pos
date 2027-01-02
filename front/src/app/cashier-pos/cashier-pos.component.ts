@@ -138,7 +138,7 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                 <div class="meal-panel">
                   <div class="meal-status" aria-live="polite">
                     <strong>{{ lunchToggleSaving() ? 'Updating…' : settings()?.lunch_active ? 'Lunch live' : 'Dinner live' }}</strong>
-                    <small>{{ mode === 'auto' ? 'Lunch 10:30 am – 5:30 pm' : 'Auto resumes within 15 min' }}</small>
+                    <small>{{ mode === 'auto' ? 'Lunch 10:30 am – 5:30 pm' : 'Until you select Auto' }}</small>
                   </div>
                   <div class="meal-options" role="group" aria-label="Lunch Menu">
                     @for (option of mealOptions; track option.mode) {

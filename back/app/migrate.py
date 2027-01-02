@@ -382,6 +382,10 @@ class MigrationRunner:
         with Session(engine) as session:
             self.ensure_version_table(session)
         for version, file_path in migration_files:
+            # The preview migration's one-time reset would undo staff selections.
+            # Its replacement also repairs the column if it is missing.
+            if version == 20261216221500:
+                continue
             version_type = "timestamp" if len(str(version)) == 14 else "sequential"
             logger.info(f"Sync (idempotent): {file_path.name} (version: {version}, type: {version_type})")
             sql = file_path.read_text(encoding="utf-8")

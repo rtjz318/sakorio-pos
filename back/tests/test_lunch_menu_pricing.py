@@ -1,15 +1,18 @@
 """Morinaga's clock, storefront parity and order-line price guarantees."""
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
+from sqlalchemy import text
 from sqlmodel import select
 
 from pg_client_mixin import PgClientTestCase
 from app import lunch_menu_pricing as lunch, main, models, security
+from app.migrate import MigrationRunner
 
 
 SGT = ZoneInfo("Asia/Singapore")
@@ -95,22 +98,37 @@ def test_service_mode_controls_menu_drinks_and_sizes_together(clock, mode):
         assert (price.effective_cents if price else normal) == (deal if active else normal)
 
 
-@pytest.mark.parametrize("clock,expiry", [
-    ("10:29", "10:30"), ("12:00", "12:15"), ("15:59", "16:14"), ("17:29", "17:30"), ("19:00", "19:15"),
-])
-def test_override_returns_to_schedule_without_another_write(clock, expiry):
-    now = datetime.fromisoformat(f"2026-12-16T{clock}:00+08:00")
-    until = lunch.override_deadline(now)
-    assert until == datetime.fromisoformat(f"2026-12-16T{expiry}:00+08:00")
-    for force in (False, True):
-        tenant = models.Tenant(lunch_specials_enabled=force, force_lunch=force, lunch_override_until=until)
-        assert lunch.lunch_mode(tenant, now) == ("force_lunch" if force else "force_dinner")
-        assert lunch.lunch_mode(tenant, until) == "auto"
-        drink = models.Product(category="Drinks", subcategory="Soft Drinks")
-        assert lunch.lunch_menu_price(tenant, drink, 280, now).refresh_after_ms == (until - now).total_seconds() * 1000
-        assert lunch.lunch_menu_price(tenant, drink, 280, until).effective_cents == (
-            200 if "10:30" <= expiry < "17:30" else 280
-        )
+class TestLunchMigration(PgClientTestCase):
+    def test_expired_previews_stay_auto_and_active_modes_survive_replay(self):
+        # Shadow tenant so that even a full reset here cannot affect local data.
+        self.session.execute(text("""
+            CREATE TEMP TABLE tenant (
+                id int, name text DEFAULT 'Morinaga Ramen Izakaya', is_demo boolean DEFAULT FALSE,
+                lunch_specials_enabled boolean, force_lunch boolean, lunch_override_until timestamptz
+            ) ON COMMIT DROP
+        """))
+        self.session.execute(text("""
+            INSERT INTO tenant (id, lunch_specials_enabled, force_lunch, lunch_override_until) VALUES
+            (3, FALSE, FALSE, now() + interval '1 minute'),
+            (4, TRUE, TRUE, now() + interval '1 minute'),
+            (5, FALSE, FALSE, now()),
+            (6, TRUE, TRUE, now() - interval '1 minute'),
+            (7, NULL, FALSE, NULL)
+        """))
+        path = Path(__file__).resolve().parents[1] / "migrations"
+        runner = MigrationRunner(path)
+        files = [(v, p) for v, p in runner.get_migration_files() if v in (20261216221500, 20270102010000)]
+        assert len(files) == 2
+        for stmt in runner._split_sql_statements(files[-1][1].read_text(encoding="utf-8")):
+            self.session.execute(text(stmt))
+        with patch.object(runner, "get_migration_files", return_value=files), \
+                patch.object(runner, "ensure_version_table"), \
+                patch("app.migrate.engine", self.connection):
+            runner.run_sync_idempotent()
+        assert self.session.execute(text("""
+            SELECT lunch_specials_enabled, force_lunch, lunch_override_until FROM tenant ORDER BY id
+        """)).all() == [(False, False, None), (True, True, None), (True, False, None),
+                       (True, False, None), (None, False, None)]
 
 
 class TestLunchOrders(PgClientTestCase):
@@ -266,23 +284,36 @@ class TestLunchOrders(PgClientTestCase):
         self.session.commit()
         assert self.client.put(url, headers=self.headers, json={"enabled": True}).status_code == 403
 
-    def test_expired_manual_mode_is_automatic_on_pos_and_guest_menu(self):
-        # Start a preview after dinner, then advance both API and menu clocks.
-        self.now = datetime(2026, 12, 16, 19, 0, tzinfo=SGT)
+    def test_manual_modes_survive_time_and_reload_until_auto(self):
+        url = "/tenant/service-settings"
         with patch.object(main, "datetime", wraps=datetime) as clock:
             clock.now.side_effect = lambda tz: self.now.astimezone(tz)
-            saved = self.client.put("/tenant/service-settings/lunch-specials",
-                                    headers=self.headers, json={"mode": "force_lunch"})
-            assert saved.json()["lunch_active"] is True
-            def drink():
-                return self.client.get(self.menu_url, params={"qr_access": self.qr_access}).json()["products"][0]
-            assert drink()["price_refresh_after_ms"] == 900000
-            assert drink()["price_cents"] == 200
-            self.now += timedelta(minutes=15)
-            settings = self.client.get("/tenant/service-settings", headers=self.headers).json()
-            assert settings["lunch_mode"] == "auto"
-            assert settings["lunch_active"] is False
-            assert drink()["price_cents"] == 280
+
+            def check(mode, active):
+                self.session.expire_all()
+                settings = self.client.get(url, headers=self.headers).json()
+                assert settings["lunch_mode"] == mode
+                assert settings["lunch_active"] is active
+                qr = self.client.get(self.menu_url, params={"qr_access": self.qr_access}).json()
+                staff = self.client.get("/products", headers=self.headers).json()[0]
+                expected = 200 if active else 280
+                assert qr["products"][0]["price_cents"] == expected
+                assert (staff.get("effective_price_cents") or staff["price_cents"]) == expected
+
+            for mode, hour in [("force_dinner", 12), ("force_lunch", 19)]:
+                start = datetime(2027, 1, 2, hour, tzinfo=SGT)
+                self.now = start
+                saved = self.client.put(url + "/lunch-specials", headers=self.headers, json={"mode": mode})
+                assert saved.json()["lunch_mode"] == mode
+                assert self.session.get(models.Tenant, self.tenant_id).lunch_override_until is None
+                for minutes in (0, 15, 16, 360, 960, 1440, 2880):
+                    self.now = start + timedelta(minutes=minutes)
+                    check(mode, mode == "force_lunch")
+                self.client.put(url + "/lunch-specials", headers=self.headers, json={"mode": "auto"})
+                check("auto", hour == 12)
+                for hour_sgt, active in [(10, True), (17, False)]:
+                    self.now = self.now.replace(hour=hour_sgt, minute=30) + timedelta(days=1)
+                    check("auto", active)
 
     def test_manual_mode_change_and_legacy_recovery(self):
         url = "/tenant/service-settings/lunch-specials"

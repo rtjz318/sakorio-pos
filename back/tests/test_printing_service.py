@@ -98,7 +98,7 @@ def test_morinaga_separates_drinks_even_without_the_exact_station_pair():
     products = [models.Product(id=i, tenant_id=3, name=name, category=category,
                                price_cents=500, kitchen_station_id=10)
                 for i, name, category in [(1, "Sprite", "Drinks"), (2, "D1 Fries", "Izakaya Menu"),
-                                          (3, "Asahi", "Drinks"), (4, "A1 Kimchi", "Quick Bites")]]
+                                          (3, "Asahi", "Drinks"), (4, "A9 Cold Tofu", "Quick Bites")]]
     for names in [(EPSON_STATION,), ("Shared kitchen", XPRINTER_STATION), ("DRINKS",), ()]:
         stations = [models.KitchenStation(id=i * 10, tenant_id=3, name=name)
                     for i, name in enumerate(names, 1)]
@@ -111,7 +111,7 @@ def test_morinaga_separates_drinks_even_without_the_exact_station_pair():
         assert food.dedupe_key != drinks.dedupe_key
         assert food.payload["station_name"] != "DRINKS"
         assert drinks.payload["station_name"] == "DRINKS"
-        assert [row["name"] for row in food.payload["items"]] == ["D1 Fries", "A1 Kimchi"]
+        assert [row["name"] for row in food.payload["items"]] == ["D1 Fries", "A9 Cold Tofu"]
         assert [row["name"] for row in drinks.payload["items"]] == ["Sprite", "Asahi"]
 
 

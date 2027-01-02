@@ -645,6 +645,63 @@ class TestPaidFirstOrders(PgClientTestCase):
             "FRIED FOOD": ["D1 French Fries"], "DRINKS": ["Cola", "Tea"],
         }
 
+    def test_morinaga_quick_bites_station_and_mixed_order_tickets(self):
+        from app.printing_service import EPSON_STATION, XPRINTER_STATION
+
+        ramen = self.session.get(models.Product, self.product_id)
+        tenant = self.session.get(models.Tenant, ramen.tenant_id)
+        tenant.name = "Morinaga Ramen Izakaya"
+        self.enterContext(patch("app.printing_service.MORINAGA_TENANT_ID", tenant.id))
+        ramen.category = "Ramen"
+        epson, xp = [models.KitchenStation(tenant_id=tenant.id, name=name)
+                     for name in (EPSON_STATION, XPRINTER_STATION)]
+        self.session.add_all([epson, xp])
+        self.session.flush()
+        sides = [models.Product(tenant_id=tenant.id, name=f"A{i} Side", category="Quick Bites",
+                                price_cents=100, kitchen_station_id=epson.id) for i in range(1, 17)]
+        tea = models.Product(tenant_id=tenant.id, name="A1 Tea", category="Drinks",
+                             price_cents=200, kitchen_station_id=epson.id)
+        self.session.add_all([*sides, tea])
+        self.session.commit()
+        xp_codes = {1, 2, 3, 4, 5, 6, 7, 8, 11, 13, 16}
+        sql = (Path(__file__).resolve().parents[1] / "migrations" /
+               "20270102180000_morinaga_quick_bites_printer.sql").read_text(encoding="utf-8")
+        for count in (11, 0):
+            assert self.session.execute(text(sql.replace("t.id = 3", f"t.id = {tenant.id}"))).rowcount == count
+            self.session.commit()
+        assert tea.kitchen_station_id == epson.id
+        for i, side in enumerate(sides, 1):
+            assert side.kitchen_station_id == (xp.id if i in xp_codes else epson.id)
+
+        self._set_online_payment(False)
+        items = [{"source": "product", "product_id": p.id, "quantity": 1} for p in [tea, ramen, *sides]]
+        for staff in (True, False):
+            if staff:
+                result = self.client.post("/orders/staff", headers=self.headers,
+                                          json={"table_id": self.table_id, "items": items})
+            else:
+                result = self.client.post(f"/menu/{self.token}/order", json={
+                    "qr_access": self.qr, "session_id": "sides", "table_session_started_at": self.visit,
+                    "items": items,
+                })
+            assert result.status_code == 200, result.text
+            oid = result.json()["order_id"]
+            if staff:
+                assert self._take_cash(oid, total=3080).status_code == 200
+                # A stale local mapping must not undo the kitchen split for QR orders.
+                sides[0].kitchen_station_id = epson.id
+                self.session.commit()
+            else:
+                assert self._request_counter_payment(oid, owner="sides").status_code == 200
+            jobs = self._prep_jobs(oid)
+            assert len(jobs) == 3
+            assert {(j.kitchen_station_id, j.payload["station_name"]):
+                    [i["name"] for i in j.payload["items"]] for j in jobs} == {
+                (xp.id, XPRINTER_STATION): [ramen.name] + [f"A{i} Side" for i in sorted(xp_codes)],
+                (epson.id, "FRIED FOOD"): [f"A{i} Side" for i in (9, 10, 12, 14, 15)],
+                (epson.id, "DRINKS"): ["A1 Tea"],
+            }
+
     def test_morinaga_cutover_and_tablet_pairing(self):
         ramen = self.session.get(models.Product, self.product_id)
         tenant = self.session.get(models.Tenant, ramen.tenant_id)

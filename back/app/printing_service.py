@@ -23,6 +23,21 @@ MORINAGA_ABURI_CHASHU = frozenset({
     "aburi chashu (seared)",
     "a16 aburi (seared) chashu (5 slices)",
 })
+RAMEN_QUICK_BITES = frozenset({
+    "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a11", "a13", "a16",
+})
+
+
+def _ramen_side(product: models.Product | None) -> bool:
+    if not product:
+        return False
+    name = (product.name or "").strip().casefold()
+    if name in MORINAGA_ABURI_CHASHU:
+        return True
+    # Match the whole menu code: A1 must not catch A10, A12, A14 or A15.
+    if not name or (product.category or "").strip().casefold() != "quick bites":
+        return False
+    return name.split(maxsplit=1)[0] in RAMEN_QUICK_BITES
 
 
 def is_morinaga(tenant: models.Tenant) -> bool:
@@ -219,11 +234,12 @@ def enqueue_kitchen_receipts(
     grouped: dict[tuple[int | None, str, str], list[dict]] = defaultdict(list)
     for line in lines:
         product = product_by_id.get(line.get("product_id"))
-        # Both Aburi listings and staff Open Items belong to the ramen cook,
+        # Selected sides and staff Open Items belong to the ramen cook,
         # even if the Epson station is being reconfigured.
         open_item = "product_id" in line and line["product_id"] is None
-        aburi = product is not None and (product.name or "").strip().casefold() in MORINAGA_ABURI_CHASHU
-        if XPRINTER_STATION in lanes and (open_item or aburi or (split and product and product.id in noodles)):
+        if XPRINTER_STATION in lanes and (
+            open_item or _ramen_side(product) or (split and product and product.id in noodles)
+        ):
             grouped[(lanes[XPRINTER_STATION].id, XPRINTER_STATION, "kitchen")].append(line)
             continue
         if split:

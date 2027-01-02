@@ -1,5 +1,5 @@
 // Local Docker bridge, real staff API + PostgreSQL. Run with production-static or extracted APK assets/public.
-// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined]
+// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined | --clear]
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
@@ -87,6 +87,10 @@ proc.on('exit', () => {
         await testCombined(browser, tables[19], page, open, payments, errors);
         return;
       }
+      if (process.argv.includes('--clear')) {
+        await testClear(tables, page, button, errors);
+        return;
+      }
       const round = async (name, price, action) => {
         await button('Open Item').click();
         const dialog=page.locator('dialog[open]');
@@ -139,6 +143,79 @@ proc.on('exit', () => {
     } catch(e) { console.error((await page.locator('body').innerText()).slice(-900), errors); throw e; }
   } finally { await browser.close(); }
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(()=>proc.stdin.end());
+
+async function testClear(tables, page, button, errors) {
+  const draft = async (table, key) => {
+    const result = await rpc({method:'POST', path:'/menu/' + table.token + '/order',
+      body:JSON.stringify({items:[{product_id:5,quantity:1}], qr_access:table.qr,
+        session_id:key, idempotency_key:key})});
+    assert.equal(result.status, 200, result.body.slice(0,100));
+    return JSON.parse(result.body).order_id;
+  };
+  const first = await draft(tables[19], 'phone-one');
+  const second = await draft(tables[19], 'phone-two');
+  const other = await draft(tables[18], 'other-table');
+  await page.goto('https://staff.sakorio.com/pos');
+  const clear = button('Clear Table C20');
+  const dialog = page.locator('.table-reset-dialog[open]');
+  const confirm = dialog.getByRole('button', {name:'Confirm Clear Table'});
+  const posted = [];
+  page.on('request', req => {
+    if (req.method() === 'POST' && req.url().includes('abandoned-carts')) posted.push(req.postDataJSON());
+  });
+  await clear.click();
+  await confirm.waitFor();
+  assert.equal(await dialog.locator('.pos-service-order-head').count(), 2);
+  assert.equal(posted.length, 0);
+  await dialog.getByRole('button', {name:'Cancel'}).click();
+  await clear.click();
+  await confirm.waitFor();
+  assert.equal(posted.length, 0);
+  await confirm.click();
+  await dialog.waitFor({state:'hidden'});
+  const c20 = page.locator('.table-card').filter({has:clear});
+  await c20.getByRole('button', {name:'Start order', exact:true}).waitFor();
+  assert.equal(posted.length, 1);
+  const states = await rpc({staff:true, method:'GET', path:'/orders'});
+  const ids = JSON.parse(states.body).map(o => o.id);
+  assert(ids.includes(other) && !ids.includes(first) && !ids.includes(second));
+  await c20.locator('.table-card-main').click();
+  await button('Open Item').click();
+  const openItem = page.locator('.open-item-dialog[open]');
+  await openItem.getByLabel('Menu Item').fill('Unsent special');
+  await openItem.getByLabel('Price').fill('5');
+  await openItem.getByRole('button',{name:'Add to cart'}).click();
+  await button('Back to tables').click();
+  await clear.click();
+  await dialog.getByText('Unsent cart on this device').waitFor();
+  await confirm.click();
+  await dialog.waitFor({state:'hidden'});
+  await c20.locator('.table-card-main').click();
+  await page.locator('.pos-service-tabs').getByRole('button',{name:/Cart.*0/}).waitFor();
+  await button('Back to tables').click();
+  await clear.click();
+  await dialog.getByText('No abandoned carts to clear.').waitFor();
+  assert.equal(await confirm.count(), 0);
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(posted.length, 2);
+  const fresh = await draft(tables[19], 'new-party');
+  assert(fresh > second);
+  await clear.click();
+  await confirm.waitFor();
+  const late = await draft(tables[19], 'late-arrival');
+  await confirm.click();
+  await dialog.getByRole('alert').filter({hasText:/carts changed/i}).waitFor();
+  assert.equal(await confirm.count(), 0);
+  const after = await rpc({staff:true, method:'GET', path:'/orders'});
+  const retained = JSON.parse(after.body).map(o => o.id);
+  assert(retained.includes(fresh) && retained.includes(late) && retained.includes(other));
+  const audit = await rpc({audit:true});
+  assert.equal(audit.jobs.length, 0);
+  assert.equal(audit.cents, 0);
+  assert.deepEqual(errors, []);
+  console.log('PASS Clear Table: preview, cancel, confirmation, multiple QR carts, other table, local cart, empty table, QR reuse and stale review');
+}
 
 async function testCombined(browser, table, staff, open, payments, errors) {
   const web = path.resolve('front/dist/front/browser');

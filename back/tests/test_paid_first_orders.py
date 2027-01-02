@@ -1582,6 +1582,73 @@ class TestPaidFirstOrders(PgClientTestCase):
         self.assertEqual(self.client.delete(f"/orders/{oid}/items/{ids[0]}", headers=self.headers).status_code, 409)
         self.assertEqual(len([j for j in self._all_print_jobs(oid) if j.job_type == "kitchen_receipt"]), 1)
 
+    def test_clear_table_drafts_reviews_every_cart_and_preserves_permanent_qr(self):
+        menu = self._permanent_qr()
+        first = self._draft(owner="phone")
+        url = f"/tables/{self.table_id}/abandoned-carts"
+        assert self.client.get(url).status_code in (401, 403)
+        preview = self.client.get(url, headers=self.headers).json()
+        assert [row["order_id"] for row in preview["orders"]] == [first]
+        assert self.session.get(models.Order, first).status == models.OrderStatus.pending
+        second = self._draft("second", owner="second")
+        assert self.client.post(url, json=preview, headers=self.headers).status_code == 409
+        review = self.client.get(url, headers=self.headers).json()
+        assert [row["order_id"] for row in review["orders"]] == [first, second]
+        body = {"revision": review["revision"]}
+        assert self.client.post(url, json=body).status_code in (401, 403)
+        result = self.client.post(url, json=body, headers=self.headers)
+        assert result.status_code == 200, result.text
+        assert result.json()["cleared_order_ids"] == [first, second]
+        self.session.expire_all()
+        for oid in (first, second):
+            order = self.session.get(models.Order, oid)
+            assert order.status == models.OrderStatus.cancelled and order.cancelled_by == "staff"
+            assert all(i.removed_by_user_id and i.removed_reason for i in order.items)
+            assert not self._all_print_jobs(oid)
+        table = self.session.get(models.Table, self.table_id)
+        assert table.token == self.token and not table.is_active and table.active_order_id is None
+        assert not self.client.get(menu + "/order", params={"session_id":"phone","qr_access":self.qr}).json()["order"]
+        fresh = self._draft("fresh", owner="next")
+        assert self.client.post(url, json=body, headers=self.headers).status_code == 409
+        assert self.session.get(models.Order, fresh).status == models.OrderStatus.pending
+
+    def test_clear_table_drafts_preserves_kitchen_counter_held_and_paid(self):
+        self._permanent_qr()
+        self._set_online_payment(False)
+        counter = self._counter_round("one")
+        paid = self._counter_round("two")
+        assert self._take_cash(paid).status_code == 200
+        held = self._hold(self._hold_body())["order_id"]
+        old_jobs = {oid: len(self._all_print_jobs(oid)) for oid in (counter, paid, held)}
+        draft = self._draft("draft", owner="three")
+        url = f"/tables/{self.table_id}/abandoned-carts"
+        preview = self.client.get(url, headers=self.headers).json()
+        assert [r["order_id"] for r in preview["orders"]] == [draft]
+        assert self.client.post(url, json=preview, headers=self.headers).status_code == 200
+        self.session.expire_all()
+        assert self.session.get(models.Table, self.table_id).active_order_id in (counter, held)
+        assert main._counter_payment_requested(self.session.get(models.Order, counter))
+        assert main._staff_bill_held(self.session.get(models.Order, held))
+        assert self.session.get(models.Order, paid).paid_at
+        assert {oid: len(self._all_print_jobs(oid)) for oid in old_jobs} == old_jobs
+
+    def test_clear_table_drafts_rechecks_hitpay_before_cancelling(self):
+        self._permanent_qr()
+        oid = self._draft(owner="phone")
+        url = f"/tables/{self.table_id}/abandoned-carts"
+        old = self.client.get(url, headers=self.headers).json()
+        with patch.object(main, "_hitpay_create_payment_request", return_value={"id": "req-paid-first", "url": HOSTED_URL}):
+            assert self.client.post(f"/orders/{oid}/create-hitpay-payment-request",
+                params={"table_token":self.token}, json={"qr_access":self.qr, "session_id":"phone"}).status_code == 200
+        assert self.client.post(url, json=old, headers=self.headers).status_code == 409
+        preview = self.client.get(url, headers=self.headers).json()
+        assert preview["orders"][0]["online_checkout"]
+        with patch.object(main, "_close_archived_hitpay_link") as cleanup:
+            assert self.client.post(url, json=preview, headers=self.headers).status_code == 200
+            cleanup.assert_called_once()
+        assert self.session.get(models.RetiredHitPayCheckout, cleanup.call_args.args[0]).order_id == oid
+        assert not self._all_print_jobs(oid)
+
     def test_clear_unpaid_checks_reviewed_lines_and_staff_then_cancels_pending_prints(self):
         oid, ids, _ = self._counter_override_bill()
         url = f"/orders/{oid}/clear-unpaid"

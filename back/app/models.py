@@ -1589,6 +1589,10 @@ class ReceiptVoidRequest(SQLModel):
     reason: str = Field(min_length=3, max_length=500)
 
 
+class ClearTableDraftsRequest(SQLModel):
+    revision: str = Field(min_length=64, max_length=64)
+
+
 class ClearUnpaidOrderRequest(SQLModel):
     reason: str = Field(min_length=3, max_length=500)
     expected_item_ids: list[int] = Field(min_length=1)

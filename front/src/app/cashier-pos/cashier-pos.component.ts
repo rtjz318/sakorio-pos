@@ -15,6 +15,7 @@ import {
   Product,
   ProductQuestion,
   StaffOrderCreate,
+  TableCartReview,
   TablePaymentStatus,
   TenantProduct,
   TenantSettings,
@@ -383,6 +384,11 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                     </button>
 
                     <div class="table-card-actions" [class.has-qr-print]="qrPrint.native">
+                      @if (table.always_open && canRemoveUnpaid()) {
+                        <button type="button" class="btn btn-sm btn-table-reset" [disabled]="tableActionBusy()"
+                          [attr.aria-label]="'Clear Table ' + table.name"
+                          (click)="reviewTableReset(table, resetDialog)">Clear Table</button>
+                      }
                       @if (qrPrint.native) {
                         <button type="button" class="btn btn-secondary btn-sm btn-qr-print"
                           [attr.aria-label]="'Print QR for ' + table.name"
@@ -1850,6 +1856,44 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
           }
         }
 
+        <dialog #resetDialog class="open-item-dialog table-reset-dialog" aria-labelledby="reset-table-title"
+          (cancel)="resetSaving() ? $event.preventDefault() : null" (close)="resetTarget.set(null)">
+          @if (resetTarget(); as target) {
+            <div class="pos-service-order-list">
+            <h2 id="reset-table-title">Clear Table {{ target.table.name }}?</h2>
+            @if (resetError()) {
+              <p role="alert">{{ resetError() }}</p>
+            } @else if (target.review; as review) {
+              @if (review.orders.length || target.localCount) {
+                <p>Remove these unpaid carts? This can’t be undone.</p>
+                  @for (cart of review.orders; track cart.order_id) {
+                    <div class="pos-service-order-head"><span>Order #{{ cart.order_id }} · {{ cart.quantity }} {{ cart.quantity === 1 ? 'item' : 'items' }}</span>
+                      <strong>{{ formatPrice(cart.total_cents) }}</strong></div>
+                  }
+                  @if (target.localCount) {
+                    <div class="pos-service-order-head"><span>Unsent cart on this device</span><strong>{{ target.localCount }} {{ target.localCount === 1 ? 'item' : 'items' }}</strong></div>
+                  }
+                @if (target.online) {
+                  <p class="error-banner">A HitPay checkout was started. Confirm the customer hasn’t paid before clearing.</p>
+                }
+              } @else {
+                <p>No abandoned carts to clear.</p>
+              }
+              <p>Paid orders and orders already sent to the kitchen stay on record.</p>
+            } @else {
+              <p role="status">Checking unpaid carts…</p>
+            }
+            <div class="modal-actions-buttons">
+              <button type="button" class="btn btn-secondary" autofocus [disabled]="resetSaving()" (click)="resetDialog.close()">Cancel</button>
+              @if (!resetError() && target.review && (target.review.orders.length || target.localCount)) {
+                <button type="button" class="btn btn-primary" [disabled]="resetSaving()" (click)="confirmTableReset(resetDialog)">
+                  {{ resetSaving() ? 'Clearing…' : 'Confirm Clear Table' }}
+                </button>
+              }
+            </div>
+            </div>
+          }
+        </dialog>
         <dialog #openItemDialog class="open-item-dialog" aria-labelledby="open-item-title">
           <form (ngSubmit)="addOpenItem(openItemDialog)">
             <div>
@@ -3662,7 +3706,12 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
     }
 
     .table-card-actions.has-qr-print .btn-table-session { grid-column: auto; }
-    .table-card-actions .btn-qr-print:not(:has(+ .btn-table-session)) { grid-column: 1 / -1; }
+    .table-card-actions .btn-qr-print:first-child:not(:has(+ .btn-table-session)) { grid-column: 1 / -1; }
+    .table-card-actions .btn-table-reset {
+      order: 2; color: #a42b1c; background: #fff7f5; border: 1px solid #efc3bb;
+    }
+    .table-card-actions:not(.has-qr-print) .btn-table-reset { grid-column: 1 / -1; }
+    .table-card-actions .btn-table-reset + .btn-qr-print { order: 1; }
 
     .table-card-actions .btn {
       width: 100%;
@@ -3675,13 +3724,6 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
       text-overflow: ellipsis;
       font-size: 0.72rem;
       line-height: 1.1;
-    }
-
-    .btn-table-clear {
-      border-style: dashed;
-      color: var(--color-text-muted);
-      min-width: 0;
-      grid-column: 1 / -1;
     }
 
     .order-id,
@@ -6428,6 +6470,11 @@ export class CashierPosComponent {
   private api = inject(ApiService);
   private permissions = inject(PermissionService);
   canRemoveUnpaid = computed(() => this.permissions.hasPermission(this.api.getCurrentUser(), 'order:remove_item'));
+  resetTarget = signal<{
+    table: CanvasTable; localCount: number; review?: TableCartReview; online?: boolean;
+  } | null>(null);
+  resetSaving = signal(false);
+  resetError = signal('');
   removal = signal<{ order: Order; item?: OrderItem } | null>(null);
   removing = signal(false);
   removalReason = '';
@@ -9221,6 +9268,50 @@ export class CashierPosComponent {
     );
   }
 
+  async reviewTableReset(table: CanvasTable, dialog: HTMLDialogElement): Promise<void> {
+    if (!table.id || !table.always_open || !this.canRemoveUnpaid() || this.tableActionBusy()) return;
+    const parked = this.parkedCarts()[table.id];
+    const local = this.cartTableId() === table.id ? this.cartLines()
+      : parked?.activatedAt === (table.activated_at ?? null) ? parked.lines : [];
+    const target = { table, localCount: local.reduce((n, line) => n + line.quantity, 0) };
+    this.resetTarget.set(target);
+    this.resetError.set('');
+    this.error.set(null);
+    this.notice.set(null);
+    dialog.showModal();
+    try {
+      const review = await firstValueFrom(this.api.reviewTableCarts(table.id).pipe(timeout(10000)));
+      if (this.resetTarget() === target) {
+        this.resetTarget.set({ ...target, review, online: review.orders.some(o => o.online_checkout) });
+      }
+    } catch (err) {
+      if (this.resetTarget() === target) this.resetError.set(this.getErrorMessage(err, 'Could not check the carts. Nothing was cleared.'));
+    }
+  }
+
+  async confirmTableReset(dialog: HTMLDialogElement): Promise<void> {
+    const target = this.resetTarget();
+    const id = target?.table.id;
+    if (!id || !target?.review || this.resetSaving() || this.resetError() || !dialog.open) return;
+    this.resetSaving.set(true);
+    try {
+      const result = await firstValueFrom(this.api.clearTableCarts(id, target.review.revision).pipe(timeout(15000)));
+      if (this.cartTableId() === id) this.clearCart();
+      this.parkedCarts.update(({ [id]: _, ...others }) => others);
+      if (result.cleared_order_ids.includes(this.selectedOrderId() ?? -1)) {
+        this.selectedOrderId.set(null);
+        this.syncSelectionToQuery(this.selectedTableId(), null);
+      }
+      this.notice.set(`Table ${target.table.name} · Abandoned carts cleared.`);
+      dialog.close();
+    } catch (err) {
+      this.resetError.set(this.getErrorMessage(err, 'Could not confirm the reset. Refresh the table before retrying.'));
+    } finally {
+      this.resetSaving.set(false);
+      await this.refreshPosData({ setLoading: false, clearError: false, applyRouteFocus: false, processHitPayReturn: false });
+    }
+  }
+
   reviewRemoval(order: Order, item?: OrderItem): void {
     if (this.tableActionBusy() || !this.canRemoveUnpaid()) return;
     this.removalReason = '';
@@ -9254,7 +9345,7 @@ export class CashierPosComponent {
   }
 
   tableActionBusy(): boolean {
-    return this.pendingTableId() != null || this.processingCheckout() || !!this.pendingClearTable() || !!this.removal();
+    return this.pendingTableId() != null || this.processingCheckout() || !!this.pendingClearTable() || !!this.removal() || !!this.resetTarget();
   }
 
   hasUnsentTableCart(table: CanvasTable): boolean {

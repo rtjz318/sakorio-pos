@@ -17038,6 +17038,84 @@ def remove_order_item_staff(
     return _remove_unpaid_lines(session, background_tasks, current_user, order_id, reason, item_id=item_id)
 
 
+def _table_draft_review(session: Session, tenant_id: int, table_id: int, *, lock: bool = False):
+    """Review only unsubmitted rounds. A counter request or held bill is a real sale in progress."""
+    table_query = select(models.Table).where(models.Table.id == table_id, models.Table.tenant_id == tenant_id)
+    table = session.exec(table_query.with_for_update() if lock else table_query).first()
+    if not table or not _always_open(session.get(models.Tenant, tenant_id)):
+        raise HTTPException(404, "Table not found.")
+    query = select(models.Order).where(
+        models.Order.table_id == table_id, models.Order.tenant_id == tenant_id,
+        models.Order.payment_before_prep.is_(True), models.Order.prep_released_at.is_(None),
+        models.Order.bill_requested_at.is_(None), models.Order.deleted_at.is_(None),
+        models.Order.paid_at.is_(None), models.Order.status == models.OrderStatus.pending,
+        models.Order.hitpay_charge_id.is_(None),
+    ).order_by(models.Order.id)
+    if table.activated_at:
+        query = query.where((models.Order.created_at >= table.activated_at) |
+                            (models.Order.id == table.active_order_id))
+    candidates = session.exec(query.with_for_update() if lock else query).all() if table.is_active else []
+    drafts = []
+    preview = []
+    revisions = []
+    for order in candidates:
+        if order.refund_basis or order.staff_hold_rounds or order.counter_payment_group:
+            continue
+        lines = select(models.OrderItem).where(models.OrderItem.order_id == order.id).order_by(models.OrderItem.id)
+        items = session.exec(lines.with_for_update() if lock else lines).all()
+        active = [item for item in items if _order_item_is_active(item)]
+        if not active or any(item.status != models.OrderItemStatus.pending for item in active):
+            continue
+        if session.exec(select(models.RetiredHitPayCheckout.reference).where(
+            models.RetiredHitPayCheckout.order_id == order.id,
+            models.RetiredHitPayCheckout.verified_paid_at.is_not(None),
+        ).limit(1)).first():
+            continue
+        drafts.append((order, active))
+        revisions.append((_draft_revision(order), order.hitpay_checkout_reference, order.hitpay_payment_request_id,
+                          order.hitpay_checkout_started_at, order.staff_terminal_checkout))
+        preview.append({"order_id": order.id, "quantity": sum(i.quantity for i in active),
+                        "total_cents": _order_total_cents_for_items(session, order, active),
+                        "online_checkout": bool(order.hitpay_checkout_started_at or order.hitpay_payment_request_id)})
+    revision = hashlib.sha256(repr((tenant_id, table.id, table.activated_at, revisions, preview)).encode()).hexdigest()
+    return table, drafts, {"revision": revision, "orders": preview}
+
+
+@app.get("/tables/{table_id}/abandoned-carts")
+def preview_table_drafts(
+    table_id: int,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_REMOVE_ITEM))],
+    session: Session = Depends(get_session),
+):
+    return _table_draft_review(session, current_user.tenant_id, table_id)[2]
+
+
+@app.post("/tables/{table_id}/abandoned-carts")
+def clear_table_drafts(
+    table_id: int, body: models.ClearTableDraftsRequest, background_tasks: BackgroundTasks,
+    current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_REMOVE_ITEM))],
+    session: Session = Depends(get_session),
+):
+    tenant_id = current_user.tenant_id
+    table, drafts, preview = _table_draft_review(session, tenant_id, table_id, lock=True)
+    if preview["revision"] != body.revision:
+        raise HTTPException(409, "The carts changed. Review the table again before clearing.")
+    ids = [order.id for order, _ in drafts]
+    for order, items in drafts:
+        _remove_unpaid_lines(session, background_tasks, current_user, order.id, "Abandoned cart · Clear Table",
+                             expected_item_ids=[i.id for i in items], clearing_table=True)
+    if ids:
+        _finish_served_visit(session, table, automatic=True)
+        name = table.name
+        session.commit()
+        for oid in ids:
+            publish_order_update(tenant_id, {
+                "type": "order_cancelled", "order_id": oid, "table_id": table_id,
+                "table_name": name, "removed_by": "staff", "new_total_cents": 0,
+            }, table_id=table_id)
+    return {"cleared_order_ids": ids}
+
+
 @app.post("/orders/{order_id}/clear-unpaid")
 def clear_unpaid_order(
     background_tasks: BackgroundTasks,
@@ -17056,7 +17134,7 @@ def clear_unpaid_order(
 def _remove_unpaid_lines(
     session: Session, background_tasks: BackgroundTasks, current_user: models.User,
     order_id: int, reason: str | None, *, item_id: int | None = None,
-    expected_item_ids: list[int] | None = None,
+    expected_item_ids: list[int] | None = None, clearing_table: bool = False,
 ) -> dict:
     table = _lock_paid_first_table_for_staff_edit(session, order_id, current_user.tenant_id)
     order = session.exec(
@@ -17121,13 +17199,16 @@ def _remove_unpaid_lines(
         order.status = models.OrderStatus.cancelled
         order.cancelled_at, order.cancelled_by = now, "staff"
         order.bill_requested_at = order.payment_method = order.session_id = None
-        if table and table.active_order_id == order.id:
+        if not clearing_table and table and table.active_order_id == order.id:
             if _always_open(tenant):
                 _finish_served_visit(session, table, automatic=True)
             else:
                 table.active_order_id = None
     session.flush()
     revise_unpaid_print_queue(session, tenant, table, order, removed, empty=not remaining)
+    if clearing_table:
+        # The table action commits and publishes only after every reviewed order has succeeded.
+        return {"order_id": order_id, "order_cancelled": True}
     event_type = "item_removed" if item_id is not None else "order_cancelled"
     new_total = _commit_staff_item_edit(session, order, all_items, {
         "type": event_type, "item_id": item_id, "removed_by": "staff",

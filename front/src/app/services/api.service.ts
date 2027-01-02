@@ -1711,6 +1711,11 @@ export interface OrderCreate {
   longitude?: number | null;  // Optional GPS longitude for location verification
 }
 
+export interface TableCartReview {
+  revision: string;
+  orders: { order_id: number; quantity: number; total_cents: number; online_checkout: boolean }[];
+}
+
 export interface StaffOrderCreate {
   table_id: number;
   items: (OrderItemCreate | { source: 'open_item'; name: string; price_cents: number; quantity: number; notes?: string })[];
@@ -2950,6 +2955,17 @@ export class ApiService {
     },
   ): Observable<any> {
     return this.http.put(`${this.apiUrl}/orders/${orderId}/items/${itemId}`, body);
+  }
+
+  // Always fetch a fresh review before staff confirm; never reuse a stale table-card snapshot.
+  reviewTableCarts(tableId: number): Observable<TableCartReview> {
+    return this.http.get<TableCartReview>(`${this.apiUrl}/tables/${tableId}/abandoned-carts`);
+  }
+
+  clearTableCarts(tableId: number, revision: string) {
+    return this.http.post<{ cleared_order_ids: number[] }>(
+      `${this.apiUrl}/tables/${tableId}/abandoned-carts`, { revision },
+    );
   }
 
   clearUnpaidOrder(order: Order, reason: string): Observable<{ order_cancelled: boolean }> {

@@ -1621,6 +1621,7 @@ export interface TenantSettings {
   lunch_specials_enabled?: boolean | null;
   lunch_mode?: LunchMode | null;
   lunch_active?: boolean;
+  lunch_stir_fry_enabled?: boolean | null;
   /** Safe configured/not-configured indicator; never contains the API key. */
   tenant_hitpay_configured?: boolean;
   logo_size_bytes?: number | null;
@@ -3260,9 +3261,9 @@ export class ApiService {
     );
   }
 
-  updateLunchMode(mode: LunchMode) {
-    return this.http.put<Pick<TenantSettings, 'lunch_specials_enabled' | 'lunch_mode' | 'lunch_active'>>(
-      `${this.apiUrl}/tenant/service-settings/lunch-specials`, { mode },
+  updateLunchSettings(change: { mode: LunchMode } | { stir_fry: boolean }) {
+    return this.http.put<Pick<TenantSettings, 'lunch_specials_enabled' | 'lunch_mode' | 'lunch_active' | 'lunch_stir_fry_enabled'>>(
+      `${this.apiUrl}/tenant/service-settings/lunch-specials`, change,
     );
   }
 

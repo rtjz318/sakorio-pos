@@ -10,7 +10,7 @@ from sqlmodel import Session, select
 
 from . import models
 from .category_codes import get_public_category_display_label
-from .lunch_menu_pricing import lunch_category, lunch_menu_active, lunch_menu_price
+from .lunch_menu_pricing import lunch_category, lunch_menu_active, lunch_menu_price, singapore_day
 from .tenant_currency import normalize_tenant_currency_fields
 from .translation_service import TranslationService
 
@@ -175,6 +175,7 @@ def _load_flat_products(
     today = _tenant_today(tenant)
     price_time = datetime.now(timezone.utc)
     lunch_only = lunch_menu_active(tenant, price_time)
+    stir_fry = lunch_only and tenant.lunch_stir_fry_day == singapore_day(price_time)
 
     tenant_products = [
         tp
@@ -197,7 +198,7 @@ def _load_flat_products(
         catalog_item = session.get(models.ProductCatalog, tp.catalog_id)
         category = catalog_item.category if catalog_item else None
         if lunch_only:
-            category = lunch_category(category, tp.name)
+            category = lunch_category(category, tp.name, stir_fry=stir_fry)
             if not category:
                 continue
         subcategory = catalog_item.subcategory if catalog_item else None
@@ -247,7 +248,7 @@ def _load_flat_products(
     for lp in legacy_products:
         if lp.id in linked_legacy_product_ids:
             continue
-        category = lunch_category(lp.category, lp.name) if lunch_only else lp.category
+        category = lunch_category(lp.category, lp.name, stir_fry=stir_fry) if lunch_only else lp.category
         if lunch_only and not category:
             continue
         name = _translated_name(

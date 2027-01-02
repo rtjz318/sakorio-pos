@@ -1,5 +1,5 @@
 // Local Docker bridge, real staff API + PostgreSQL. Run with production-static or extracted APK assets/public.
-// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined | --clear | --menu]
+// node front/scripts/test-staff-hold.cjs front/dist/front/browser [--android] [--combined | --clear | --menu | --stir-fry]
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const assert = require('node:assert/strict');
 const { spawn, execFileSync } = require('node:child_process');
@@ -83,7 +83,7 @@ proc.on('exit', () => {
         await page.goto('https://staff.sakorio.com/pos');
         await page.locator('.table-card-main').filter({hasText:'C20'}).click();
       };
-      if (process.argv.includes('--combined') || process.argv.includes('--menu')) {
+      if (process.argv.includes('--combined') || process.argv.includes('--menu') || process.argv.includes('--stir-fry')) {
         await testCombined(browser, tables[19], page, open, payments, errors);
         return;
       }
@@ -250,6 +250,48 @@ async function testCombined(browser, table, staff, open, payments, errors) {
     await phone.getByRole('button', {name:'Pay at counter', exact:true}).first().click();
     await phone.getByText(/Your order has been sent to the kitchen/).waitFor();
     await phone.close();
+  }
+  if (process.argv.includes('--stir-fry')) {
+    const toggle = staff.getByRole('switch', {name:/Stir Fry/});
+    const mode = label => staff.getByRole('button', {name:label, exact:true});
+    const check = async (enabled, visible) => {
+      await staff.locator('.meal-options button[aria-pressed=true]:enabled')
+        .filter({hasText:visible && !enabled ? 'Force Dinner' : 'Force Lunch'}).waitFor();
+      await staff.locator('.meal-panel [role=switch][aria-checked="' + enabled + '"]:enabled').waitFor();
+      const response = await rpc({method:'GET', path:'/menu/' + table.token + '?qr_access=' + table.qr});
+      const dishes = JSON.parse(response.body).products.filter(p => p.category === 'Stir Fried Menu');
+      assert.equal(dishes.length, visible ? 6 : 0);
+      await staff.locator('.table-card-main').filter({hasText:'C20'}).click();
+      await mode('Open Item').waitFor();
+      const chip = staff.locator('.pos-service-categories button').filter({hasText:'Stir Fried Menu'});
+      assert.equal(await chip.count(), Number(visible));
+      if (visible) {
+        await chip.click();
+        await staff.locator('.pos-service-categories button.active').filter({hasText:'Stir Fried Menu'}).waitFor();
+        await staff.locator('.pos-service-product-copy').getByText('B2 Mapo Tofu', {exact:true}).waitFor();
+        assert.equal(await staff.locator('.pos-service-product-copy strong').count(), 6);
+      }
+      await mode('Back to tables').click();
+    };
+    await staff.goto('https://staff.sakorio.com/pos');
+    await check(false, true);
+    await mode('Force Lunch').click();
+    await check(false, false);
+    await toggle.click();
+    await check(true, true);
+    await staff.reload();
+    await check(true, true);
+    await phoneRound('B1 Stir-Fried Bean Sprouts', 'Stir Fried Menu');
+    await toggle.click();
+    await check(false, false);
+    await mode('Force Dinner').click();
+    await check(false, true);
+    const audit = await rpc({audit:true});
+    assert.equal(audit.orders.length, 1);
+    assert.equal(audit.jobs.filter(j => j.station === 'FRIED FOOD').length, 1);
+    assert.deepEqual(errors, []);
+    console.log('PASS lunch Stir Fry: dinner, lunch off/on, reload, QR checkout, kitchen ticket, off and dinner restore');
+    return;
   }
   if (process.argv.includes('--menu')) {
     await open();

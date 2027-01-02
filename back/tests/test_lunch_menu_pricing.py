@@ -267,6 +267,69 @@ class TestLunchOrders(PgClientTestCase):
             assert menu["C3 Gyoza"] == "Deep Fried Menu"
         assert self._submit(280, staff=True).status_code == 200
 
+    def test_daily_stir_fry_availability_on_all_menus_and_checkout(self):
+        endpoint = "/tenant/service-settings/lunch-specials"
+        change = {"stir_fry": True}
+        assert self.client.put(endpoint, json=change).status_code in (401, 403)
+        assert self.client.put(endpoint, json=change, headers=self.headers).status_code == 403
+        self._use_morinaga_menu()
+        self.enterContext(patch.object(main, "is_morinaga", return_value=True))
+        for module in ("app.main", "app.public_tenant_menu"):
+            clock = self.enterContext(patch(module + ".datetime", wraps=datetime))
+            clock.now.side_effect = lambda tz: self.now.astimezone(tz)
+        dish = self.session.get(models.Product, self.product_id)
+        dish.category, dish.name, dish.subcategory = "Stir Fried Menu", "B2 Mapo Tofu", None
+        catalog = models.ProductCatalog(name="B6 Gyoza", category=dish.category)
+        self.session.add(catalog)
+        self.session.flush()
+        self.session.add(models.TenantProduct(tenant_id=self.tenant_id, catalog_id=catalog.id,
+                                             name=catalog.name, price_cents=900))
+        self.session.commit()
+
+        def save(**body):
+            with patch.object(main, "publish_service_setting") as notify:
+                response = self.client.put(endpoint, headers=self.headers, json=body)
+                assert response.status_code == 200, response.text
+                assert notify.call_args.args[2] == "lunch_specials_changed"
+                return response.json()
+
+        def check(enabled, visible):
+            self.session.expire_all()
+            settings = self.client.get("/tenant/service-settings", headers=self.headers).json()
+            assert settings["lunch_stir_fry_enabled"] is enabled
+            qr = self.client.get(self.menu_url, params={"qr_access": self.qr_access}).json()["products"]
+            public = self.client.get(f"/public/tenants/{self.tenant_id}/menu").json()["categories"]
+            for rows in (qr, [p for group in public for p in group["products"]]):
+                assert {p["name"] for p in rows} == ({"B2 Mapo Tofu", "B6 Gyoza"} if visible else set())
+            for url in ("/products", "/tenant-products"):
+                rows = self.client.get(url, headers=self.headers).json()
+                assert rows and all((row.get("ordering_category", "Stir Fried Menu") == "Stir Fried Menu")
+                                    is visible for row in rows)
+
+        check(False, False)
+        assert save(stir_fry=True)["lunch_mode"] == "auto"
+        check(True, True)
+        for staff in (False, True):
+            assert self._submit(280, staff=staff).status_code == 200
+        save(stir_fry=False)
+        check(False, False)
+        for staff in (False, True):
+            assert self._submit(280, staff=staff).status_code == 409
+            self.session.rollback()
+        self.now += timedelta(seconds=1)
+        check(False, True)
+        save(mode="force_lunch")
+        check(False, False)
+        assert save(stir_fry=True)["lunch_mode"] == "force_lunch"
+        self.now = self.now.replace(hour=23, minute=59, second=59)
+        check(True, True)
+        tenant = self.session.get(models.Tenant, self.tenant_id)
+        assert lunch.lunch_menu_price(tenant, models.Product(category="Ramen"), 1200, self.now).refresh_after_ms == 1000
+        self.now += timedelta(seconds=1)
+        check(False, False)
+        save(mode="force_dinner")
+        check(False, True)
+
     def test_toggle_restores_base_and_rejects_stale_cart(self):
         url = "/tenant/service-settings/lunch-specials"
         assert self.client.put(url, json={"enabled": False}).status_code in (401, 403)

@@ -144,11 +144,24 @@ type QueueResolutionAction = 'cancelled' | 'no_show';
                   <div class="meal-options" role="group" aria-label="Lunch Menu">
                     @for (option of mealOptions; track option.mode) {
                       <button type="button" [attr.aria-pressed]="mode === option.mode"
-                        [disabled]="lunchToggleSaving()" (click)="setLunchMode(option.mode)">
+                        [disabled]="lunchToggleSaving()" (click)="saveLunchSettings({ mode: option.mode })">
                         {{ option.label }}
                       </button>
                     }
                   </div>
+                  @if (settings()?.lunch_stir_fry_enabled != null) {
+                    <div class="meal-status">
+                      <strong>Stir Fry · Today’s lunch</strong>
+                      <span>{{ settings()?.lunch_stir_fry_enabled ? 'On' : 'Off' }}</span>
+                      <button type="button" class="payment-toggle" role="switch" aria-label="Stir Fry for today’s lunch"
+                        [class.payment-toggle--on]="settings()?.lunch_stir_fry_enabled"
+                        [attr.aria-checked]="settings()?.lunch_stir_fry_enabled"
+                        [disabled]="lunchToggleSaving()"
+                        (click)="saveLunchSettings({ stir_fry: !settings()?.lunch_stir_fry_enabled })">
+                        <span></span>
+                      </button>
+                    </div>
+                  }
                 </div>
               }
               <div class="customer-payment-control">
@@ -7528,13 +7541,13 @@ export class CashierPosComponent {
     void this.refreshPosData({ setLoading: true, clearError: true });
   }
 
-  async setLunchMode(mode: LunchMode): Promise<void> {
+  async saveLunchSettings(change: { mode: LunchMode } | { stir_fry: boolean }): Promise<void> {
     const currentMode = this.settings()?.lunch_mode;
-    if (!currentMode || currentMode === mode || this.lunchToggleSaving()) return;
+    if (!currentMode || ('mode' in change && currentMode === change.mode) || this.lunchToggleSaving()) return;
     this.lunchToggleSaving.set(true);
     this.error.set(null);
     try {
-      const saved = await firstValueFrom(this.api.updateLunchMode(mode));
+      const saved = await firstValueFrom(this.api.updateLunchSettings(change));
       this.settings.update(current => current ? { ...current, ...saved } : current);
       await this.refreshDraftPrices();
     } catch (err) {

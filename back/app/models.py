@@ -142,6 +142,7 @@ class Tenant(SQLModel, table=True):
     )  # "sandbox" or "live"
     lunch_specials_enabled: bool | None = None  # NULL: not enrolled
     force_lunch: bool = False
+    lunch_stir_fry_day: date | None = Field(default=None, sa_column=Column(Date, nullable=True))
     lunch_override_until: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     customer_online_payment_enabled: bool = Field(
         default=True

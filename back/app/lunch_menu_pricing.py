@@ -1,7 +1,7 @@
 """Server clock and explicit eligibility for Morinaga's lunch specials."""
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -52,9 +52,15 @@ def lunch_menu_active(tenant: models.Tenant | None, now: datetime) -> bool:
                 and lunch_active(lunch_mode(tenant), now))
 
 
-def lunch_category(category: str | None, name: str | None) -> str | None:
+def singapore_day(now: datetime) -> date:
+    return now.astimezone(_SINGAPORE).date()
+
+
+def lunch_category(category: str | None, name: str | None, *, stir_fry: bool = False) -> str | None:
     """Project existing products into lunch sections without copying or changing them."""
     section = (category or "").strip().casefold()
+    if stir_fry and section == "stir fried menu":
+        return "Stir Fried Menu"
     if section in DRY_NOODLE_CATEGORIES or section in {"ramen", "drinks", "rice category"}:
         return category
     dish = (name or "").strip()
@@ -156,6 +162,9 @@ def lunch_menu_price(
         boundary = datetime.combine(local.date(), LUNCH_END, _SINGAPORE)
     else:
         boundary = datetime.combine(local.date() + timedelta(days=1), LUNCH_START, _SINGAPORE)
+    if tenant.lunch_stir_fry_day == local.date():
+        # Refresh open tablets and QR menus even when Force Lunch stays on overnight.
+        boundary = min(boundary, datetime.combine(local.date() + timedelta(days=1), time.min, _SINGAPORE))
     remaining = boundary.astimezone(timezone.utc) - now
     # Round up to prevent a client request being scheduled just before the boundary.
     remaining_ms = (remaining // timedelta(microseconds=1) + 999) // 1000

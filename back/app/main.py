@@ -61,7 +61,7 @@ from .printing_service import (
 )
 from .public_tenant_menu import sort_menu_drinks
 from .lunch_menu_pricing import (
-    LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting,
+    LunchMode, lunch_active, lunch_category, lunch_menu_active, lunch_menu_price, lunch_mode, lunch_setting, singapore_day,
 )
 from .order_pricing import (
     calculate_order_totals,
@@ -3662,11 +3662,16 @@ def _lunch_service_settings(tenant: models.Tenant) -> dict:
         "lunch_specials_enabled": None if mode is None else mode != "force_dinner",
         "lunch_mode": mode,
         "lunch_active": lunch_active(mode, now),
+        "lunch_stir_fry_enabled": tenant.lunch_stir_fry_day == singapore_day(now) if is_morinaga(tenant) else None,
     }
 
 
 class LunchModeUpdate(_BaseModel, extra="forbid"):
     mode: LunchMode
+
+
+class LunchStirFryUpdate(_BaseModel, extra="forbid"):
+    stir_fry: bool = Field(strict=True)
 
 
 class LegacyLunchToggle(ServiceToggle, extra="forbid"):
@@ -3681,19 +3686,24 @@ class LegacyLunchToggle(ServiceToggle, extra="forbid"):
 def update_lunch_specials(
     request: Request,
     response: Response,
-    setting: LunchModeUpdate | LegacyLunchToggle,
+    setting: LunchModeUpdate | LegacyLunchToggle | LunchStirFryUpdate,
     current_user: Annotated[models.User, Depends(require_permission(Permission.ORDER_MARK_PAID))],
     session: Session = Depends(get_session),
 ) -> dict:
     tenant = session.get(models.Tenant, current_user.tenant_id)
     if lunch_setting(tenant) is None:
         raise HTTPException(status_code=403, detail="Lunch specials are not available")
-    mode = setting.mode if isinstance(setting, LunchModeUpdate) else (
-        "auto" if setting.enabled else "force_dinner"
-    )
-    tenant.lunch_specials_enabled = mode != "force_dinner"
-    tenant.force_lunch = mode == "force_lunch"
-    tenant.lunch_override_until = None
+    if isinstance(setting, LunchStirFryUpdate):
+        if not is_morinaga(tenant):
+            raise HTTPException(status_code=403, detail="Lunch stir fry is not available")
+        tenant.lunch_stir_fry_day = singapore_day(datetime.now(timezone.utc)) if setting.stir_fry else None
+    else:
+        mode = setting.mode if isinstance(setting, LunchModeUpdate) else (
+            "auto" if setting.enabled else "force_dinner"
+        )
+        tenant.lunch_specials_enabled = mode != "force_dinner"
+        tenant.force_lunch = mode == "force_lunch"
+        tenant.lunch_override_until = None
     session.commit()
     publish_service_setting(tenant.id, session, "lunch_specials_changed", tenant.lunch_specials_enabled)
     if isinstance(setting, LegacyLunchToggle):
@@ -5269,10 +5279,11 @@ def list_products(
     price_time = datetime.now(timezone.utc)
     tenant = session.get(models.Tenant, current_user.tenant_id)
     lunch_only = lunch_menu_active(tenant, price_time)
+    stir_fry = lunch_only and tenant.lunch_stir_fry_day == singapore_day(price_time)
     for product in products:
         product_data = product.model_dump(mode="json")
         if lunch_only:
-            product_data["ordering_category"] = lunch_category(product.category, product.name)
+            product_data["ordering_category"] = lunch_category(product.category, product.name, stir_fry=stir_fry)
         scheduled_price = lunch_menu_price(tenant, product, product.price_cents, price_time)
         product_data["questions"] = questions_by_product.get(product.id, [])
         if scheduled_price:
@@ -6822,6 +6833,7 @@ def list_tenant_products(
     price_time = datetime.now(timezone.utc)
     tenant = session.get(models.Tenant, current_user.tenant_id)
     lunch_only = lunch_menu_active(tenant, price_time)
+    stir_fry = lunch_only and tenant.lunch_stir_fry_day == singapore_day(price_time)
     for tp in tenant_products:
         # Get catalog item info
         catalog_item = session.exec(
@@ -6858,7 +6870,7 @@ def list_tenant_products(
                 "name": tp.name,
                 "price_cents": tp.price_cents,
                 **(scheduled_price.presentation() if scheduled_price else {}),
-                **({"ordering_category": lunch_category(catalog_item.category if catalog_item else None, tp.name)}
+                **({"ordering_category": lunch_category(catalog_item.category if catalog_item else None, tp.name, stir_fry=stir_fry)}
                    if lunch_only else {}),
                 "image_filename": tp.image_filename,
                 "ingredients": tp.ingredients,
@@ -13446,6 +13458,7 @@ def get_menu(
     products_list = []
     price_time = datetime.now(timezone.utc)
     lunch_only = lunch_menu_active(tenant, price_time)
+    stir_fry = lunch_only and tenant.lunch_stir_fry_day == singapore_day(price_time)
 
     # Add TenantProducts (from catalog)
     for tp in tenant_products:
@@ -13463,7 +13476,7 @@ def get_menu(
 
         section = catalog_item.category if catalog_item else None
         if lunch_only:
-            section = lunch_category(section, tp.name)
+            section = lunch_category(section, tp.name, stir_fry=stir_fry)
             if not section:
                 continue
 
@@ -13716,7 +13729,7 @@ def get_menu(
 
     # Add legacy Products
     for lp in legacy_products:
-        section = lunch_category(lp.category, lp.name) if lunch_only else lp.category
+        section = lunch_category(lp.category, lp.name, stir_fry=stir_fry) if lunch_only else lp.category
         if lunch_only and not section:
             continue
         product_data = {
@@ -14692,7 +14705,10 @@ def _create_table_order(
             session.get(models.ProductCatalog, line_tenant_product.catalog_id)
             if line_tenant_product else product
         )
-        if lunch_only and not lunch_category(menu_product.category if menu_product else None, product_name):
+        if lunch_only and not lunch_category(
+            menu_product.category if menu_product else None, product_name,
+            stir_fry=tenant.lunch_stir_fry_day == singapore_day(price_time),
+        ):
             raise HTTPException(status_code=409, detail={
                 "code": "MENU_PRICE_CHANGED",
                 "message": f"{product_name} is dinner only. Remove it from the cart to continue.",
